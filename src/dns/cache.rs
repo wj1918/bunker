@@ -17,13 +17,22 @@ struct DnsCacheEntry {
 pub struct DnsCache {
     entries: HashMap<String, DnsCacheEntry>,
     config: DnsCacheConfig,
+    /// When `put` last scanned for expired entries to make room.
+    last_full_scan: Option<Instant>,
 }
+
+/// Minimum gap between the expired-entry scans `put` runs on a full cache.
+///
+/// A full cache of unexpired entries gains nothing from a scan, and the scan
+/// is O(max_entries) under the cache lock, so it must not run per insert.
+const FULL_SCAN_INTERVAL: Duration = Duration::from_secs(1);
 
 impl DnsCache {
     pub fn new(config: DnsCacheConfig) -> Self {
         DnsCache {
             entries: HashMap::new(),
             config,
+            last_full_scan: None,
         }
     }
 
@@ -87,13 +96,24 @@ impl DnsCache {
             return;
         }
 
-        // Enforce max entries limit (simple eviction: remove oldest expired first, then any)
-        if self.entries.len() >= self.config.max_entries {
-            self.cleanup();
-            // If still at limit after cleanup, remove one entry
+        let key = Self::make_key(name, query_type);
+
+        // Enforce max entries limit. Replacing an existing entry needs no room.
+        if self.entries.len() >= self.config.max_entries && !self.entries.contains_key(&key) {
+            // Drop expired entries first, but scan at most once per interval:
+            // on a cache full of live entries the scan frees nothing.
+            let now = Instant::now();
+            let scan_due = self
+                .last_full_scan
+                .is_none_or(|t| now.duration_since(t) >= FULL_SCAN_INTERVAL);
+            if scan_due {
+                self.last_full_scan = Some(now);
+                self.cleanup();
+            }
+            // If still at limit, remove one arbitrary entry
             if self.entries.len() >= self.config.max_entries {
-                if let Some(key) = self.entries.keys().next().cloned() {
-                    self.entries.remove(&key);
+                if let Some(evict) = self.entries.keys().next().cloned() {
+                    self.entries.remove(&evict);
                 }
             }
         }
@@ -103,7 +123,6 @@ impl DnsCache {
             .max(self.config.min_ttl_seconds)
             .min(self.config.max_ttl_seconds);
 
-        let key = Self::make_key(name, query_type);
         self.entries.insert(
             key,
             DnsCacheEntry {
@@ -271,6 +290,49 @@ mod tests {
         let cache = DnsCache::new(default_config());
         let result = cache.get_stale("nonexistent.com", RecordType::A, 0);
         assert!(result.is_none());
+    }
+
+    #[test]
+    fn test_cache_stays_at_cap_under_unique_names() {
+        let config = DnsCacheConfig {
+            enabled: true,
+            max_entries: 50,
+            min_ttl_seconds: 30,
+            max_ttl_seconds: 300,
+        };
+        let mut cache = DnsCache::new(config);
+
+        // Far more unique live names than the cap: the size must never exceed
+        // it, and the newest entry must always be retrievable.
+        for i in 0..1000u16 {
+            let name = format!("host{i}.example.com");
+            cache.put(&name, RecordType::A, vec![0, 0, 1], 300);
+            assert!(cache.stats().0 <= 50);
+            assert!(cache.get(&name, RecordType::A, i).is_some());
+        }
+        assert_eq!(cache.stats().0, 50);
+    }
+
+    #[test]
+    fn test_cache_replace_when_full_does_not_evict() {
+        let config = DnsCacheConfig {
+            enabled: true,
+            max_entries: 3,
+            min_ttl_seconds: 30,
+            max_ttl_seconds: 300,
+        };
+        let mut cache = DnsCache::new(config);
+        cache.put("one.com", RecordType::A, vec![1, 1], 300);
+        cache.put("two.com", RecordType::A, vec![2, 2], 300);
+        cache.put("three.com", RecordType::A, vec![3, 3], 300);
+
+        // Refreshing an existing name must not push another entry out.
+        cache.put("two.com", RecordType::A, vec![9, 9], 300);
+
+        assert_eq!(cache.stats().0, 3);
+        for name in ["one.com", "two.com", "three.com"] {
+            assert!(cache.get(name, RecordType::A, 0).is_some());
+        }
     }
 
     #[test]
