@@ -18,7 +18,7 @@ A lightweight HTTP/HTTPS forward proxy with built-in DNS server, written in Rust
 ## Quick Start
 
 ```powershell
-winget install bunker
+winget install Bunker.Bunker
 bunker --init     # writes %USERPROFILE%\.bunker\config.yaml
 bunker            # auto-loads %USERPROFILE%\.bunker\config.yaml
 ```
@@ -40,7 +40,7 @@ At runtime, all configuration comes from the YAML file — there are no CLI over
 **Option A: Install via [winget](https://learn.microsoft.com/en-us/windows/package-manager/winget/)**
 
 ```powershell
-winget install bunker
+winget install Bunker.Bunker
 ```
 
 **Option B: Install via [Scoop](https://scoop.sh)**
