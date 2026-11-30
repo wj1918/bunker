@@ -186,7 +186,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // lines still in the writer's buffer.
     tokio::spawn(async {
         wait_for_stop_signal().await;
-        println!("Stop requested, shutting down");
+        say("Stop requested, shutting down");
         tracing::info!("Stop requested, shutting down");
         logging::shutdown();
         std::process::exit(0);
@@ -220,16 +220,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             while let Ok(msg) = rx.recv() {
                 match msg {
                     TrayMessage::Quit => {
-                        println!("Quit requested from tray");
+                        say("Quit requested from tray");
                         logging::shutdown();
                         std::process::exit(0);
                     }
                     TrayMessage::Minimize => {
-                        println!("Minimize requested from tray");
+                        say("Minimize requested from tray");
                         hide_window();
                     }
                     TrayMessage::BringToFront => {
-                        println!("Bring to front requested from tray");
+                        say("Bring to front requested from tray");
                         show_window();
                     }
                 }
@@ -452,6 +452,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
 /// Resolves when the process is asked to stop: Ctrl-C everywhere, and
 /// SIGTERM on Unix (what service managers and `kill` send).
+/// Prints a status line to stdout, ignoring a failed write.
+///
+/// `println!` panics when stdout is a pipe whose reader has gone away
+/// (`bunker | head`, a supervisor that closed its end). On the paths that use
+/// this, a panic is worse than a lost line: in the stop handler it killed the
+/// task before `process::exit`, leaving a process that had taken over SIGTERM
+/// and then never exited on it.
+fn say(msg: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stdout(), "{msg}");
+}
+
 async fn wait_for_stop_signal() {
     #[cfg(unix)]
     {
