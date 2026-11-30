@@ -11,7 +11,7 @@ A lightweight HTTP/HTTPS forward proxy with built-in DNS server, written in Rust
 - **DNS Server** - Optional DNS forwarding with caching and failover
 - **Lightweight** - Single binary, minimal resource usage
 - **Secure** - SSRF protection, rate limiting, IP allowlists
-- **Windows Optimized** - System tray icon, auto-start support
+- **Windows Optimized** - System tray icon, auto-start support, manages its own firewall rules
 
 ![Starting bunker on Windows](docs/start_bunker_win.gif)
 
@@ -205,32 +205,48 @@ app:
 
 ### Step 3: Windows Firewall
 
-Open **PowerShell as Administrator**:
+Let Bunker create its own rules:
 
 ```powershell
-# Allow HTTP Proxy (TCP 8080)
-New-NetFirewallRule -DisplayName "Bunker HTTP Proxy" `
-    -Direction Inbound -Protocol TCP -LocalPort 8080 `
-    -Action Allow -Profile Private,Domain
-
-# Allow DNS Server (UDP 53) - only if using DNS feature
-New-NetFirewallRule -DisplayName "Bunker DNS Server" `
-    -Direction Inbound -Protocol UDP -LocalPort 53 `
-    -Action Allow -Profile Private,Domain
-
-# Allow DNS over TCP (TCP 53) - used for answers too large for UDP
-New-NetFirewallRule -DisplayName "Bunker DNS Server (TCP)" `
-    -Direction Inbound -Protocol TCP -LocalPort 53 `
-    -Action Allow -Profile Private,Domain
+bunker --firewall add
 ```
 
-Verify: `Get-NetFirewallRule -DisplayName "Bunker*" | Select-Object DisplayName, Enabled, Profile`
+This asks for administrator rights (one UAC prompt) and creates rules from your config file:
 
-Remove: `Get-NetFirewallRule -DisplayName "Bunker*" | Remove-NetFirewallRule`
+| Rule | Allows |
+|------|--------|
+| Bunker HTTP Proxy | Inbound TCP on the proxy port |
+| Bunker DNS Server | Inbound UDP on the DNS port (only if DNS is enabled) |
+| Bunker DNS Server (TCP) | Inbound TCP on the DNS port, used for answers too large for UDP |
+| Bunker outbound | Outbound traffic from `bunker.exe`, needed on hosts that block outbound by default |
 
-These rules cover **inbound** connections from your clients. Windows allows outbound traffic by default, but if your host uses a default-outbound-**block** policy, also add outbound TCP and UDP allow rules for `bunker.exe` — otherwise bunker starts normally but every upstream connection and DNS query fails:
+Every rule applies only to `bunker.exe`. Inbound rules are limited to the listen address and to `allowed_source_ips`, and apply on all network profiles. A listener on `127.0.0.1` gets no inbound rule.
 
 ```powershell
+bunker --firewall status   # show which rules exist (no administrator rights needed)
+bunker --firewall remove   # delete them
+```
+
+Run `bunker --firewall add` again after you:
+
+- change `listen` addresses, ports or `allowed_source_ips` in the config — the rules are a snapshot of it;
+- move `bunker.exe`, or update it with **Scoop**, which puts each version in a new folder. (winget keeps the same path across upgrades.)
+
+Bunker checks its rules at startup and tells you when they are missing or point at a different `bunker.exe`.
+
+`--firewall` and `--startup` are new after 0.1.5. On 0.1.5, create the rules by hand in **PowerShell as Administrator**, and use `--install` / `--uninstall` for startup:
+
+```powershell
+New-NetFirewallRule -DisplayName "Bunker HTTP Proxy" `
+    -Direction Inbound -Protocol TCP -LocalPort 8080 -Action Allow
+
+# Only if using the DNS feature
+New-NetFirewallRule -DisplayName "Bunker DNS Server" `
+    -Direction Inbound -Protocol UDP -LocalPort 53 -Action Allow
+New-NetFirewallRule -DisplayName "Bunker DNS Server (TCP)" `
+    -Direction Inbound -Protocol TCP -LocalPort 53 -Action Allow
+
+# Only if your host blocks outbound traffic by default
 New-NetFirewallRule -DisplayName "Bunker outbound" `
     -Direction Outbound -Program "C:\Bunker\bunker.exe" -Action Allow
 ```
@@ -255,9 +271,12 @@ To run headless on Windows, set `app.tray_enabled: false` in your config file. T
 Other options:
 
 ```powershell
-bunker --install     # Auto-start at Windows login
-bunker --uninstall   # Remove auto-start
+bunker --startup add      # Auto-start at Windows login
+bunker --startup remove   # Remove auto-start
+bunker --startup status   # Show the startup entry
 ```
+
+Add `-c C:\path\to\config.yaml` to `--startup add` to start with a config other than the default. `--install` and `--uninstall` still work as older names for `add` and `remove`.
 
 ### Step 5: Verify
 
@@ -427,7 +446,7 @@ HTTPS always goes through a CONNECT tunnel, which is what browsers, curl, git an
 **Proxy not accessible from LAN:**
 
 ```powershell
-Get-NetFirewallRule -DisplayName "Bunker*" | Format-List
+bunker --firewall status
 netstat -an | findstr ":8080"
 Get-NetConnectionProfile
 ```

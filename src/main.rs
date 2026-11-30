@@ -34,6 +34,9 @@ use tracing::{error, warn};
 use std::sync::mpsc;
 
 #[cfg(windows)]
+use platform::windows_firewall::{self, Action as FirewallAction};
+
+#[cfg(windows)]
 use platform::windows_tray::{hide_window, setup_tray, show_window, TrayMessage};
 
 #[tokio::main]
@@ -43,10 +46,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Parse command line arguments.
     //
     // Runtime CLI surface is intentionally minimal: only `-c <path>`, `--help`,
-    // `--version`, and (on Windows) `--install` / `--uninstall`. Everything
+    // `--version`, and (on Windows) `--startup` / `--firewall`. Everything
     // else (bind address, allowlist, DNS, tray) is configured via the YAML
     // file. `--listen` / `--dns` / `--dns-upstream` are only valid in
     // combination with `--init`, where they shape the generated file.
+    //
+    // `--startup` and `--firewall` are recorded here and run after the loop,
+    // so `-c <path>` applies to them wherever it appears on the line.
+    #[cfg(windows)]
+    let mut windows_command: Option<WindowsCommand> = None;
+    #[cfg(windows)]
+    let mut elevated_child = false;
     let mut config_path: Option<&str> = None;
     let mut cli_listen_addr: Option<String> = None;
     let mut cli_dns_addr: Option<String> = None;
@@ -95,12 +105,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 }
             }
             #[cfg(windows)]
+            flag @ ("--startup" | "--firewall") => {
+                i += 1;
+                let action = args.get(i).and_then(|s| FirewallAction::parse(s));
+                let Some(action) = action else {
+                    eprintln!("Error: {flag} needs an action: add, remove or status.");
+                    eprintln!("Try `bunker --help` for usage.");
+                    std::process::exit(1);
+                };
+                windows_command = Some(if flag == "--startup" {
+                    WindowsCommand::Startup(action)
+                } else {
+                    WindowsCommand::Firewall(action)
+                });
+            }
+            // Old names for `--startup add` / `--startup remove`, kept working.
+            #[cfg(windows)]
             "--install" => {
-                return install_startup(config_path);
+                eprintln!("Note: --install is now `bunker --startup add`.");
+                windows_command = Some(WindowsCommand::Startup(FirewallAction::Add));
             }
             #[cfg(windows)]
             "--uninstall" => {
-                return uninstall_startup();
+                eprintln!("Note: --uninstall is now `bunker --startup remove`.");
+                windows_command = Some(WindowsCommand::Startup(FirewallAction::Remove));
+            }
+            // Internal: set on the relaunch behind the UAC prompt.
+            #[cfg(windows)]
+            "--elevated" => {
+                elevated_child = true;
             }
             _ => {
                 eprintln!("Unknown argument: {}", args[i]);
@@ -109,6 +142,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             }
         }
         i += 1;
+    }
+
+    #[cfg(windows)]
+    if let Some(command) = windows_command {
+        if do_init {
+            eprintln!("Error: --init cannot be combined with --startup or --firewall.");
+            std::process::exit(1);
+        }
+        return run_windows_command(command, config_path, elevated_child);
     }
 
     if do_init {
@@ -193,6 +235,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     });
 
     tracing::debug!(config = ?config, "Configuration loaded");
+
+    // Check Bunker's firewall rules off the main path: it runs netsh a few
+    // times, and startup should not wait for that.
+    #[cfg(windows)]
+    {
+        let config = config.clone();
+        std::thread::spawn(move || {
+            if let Some(hint) = windows_firewall::startup_hint(&config) {
+                eprintln!("{hint}");
+                warn!("{hint}");
+            }
+        });
+    }
 
     // Setup tray on Windows
     #[cfg(windows)]
@@ -755,8 +810,17 @@ fn print_usage() {
     println!("  -V, --version           Print version and exit");
     #[cfg(windows)]
     {
-        println!("  --install               Add to Windows startup");
-        println!("  --uninstall             Remove from Windows startup");
+        println!();
+        println!("Windows options:");
+        println!("  --startup <action>      Start Bunker at Windows login");
+        println!("                            add       add the startup entry");
+        println!("                            remove    remove it");
+        println!("                            status    show the current entry");
+        println!("  --firewall <action>     Manage Bunker's Windows Firewall rules");
+        println!("                            add       create or replace the rules");
+        println!("                                      (asks for administrator rights)");
+        println!("                            remove    delete them (same)");
+        println!("                            status    show which rules exist");
     }
     println!();
     println!("Init: write a config file (refuses to overwrite an existing one).");
@@ -788,11 +852,148 @@ fn print_usage() {
     #[cfg(windows)]
     {
         println!();
-        println!("Windows startup examples:");
-        println!("  bunker --install                             # add to Windows startup");
-        println!("  bunker --install -c config.yaml              # add with explicit config");
-        println!("  bunker --uninstall                           # remove from Windows startup");
+        println!("Windows examples:");
+        println!("  bunker --startup add                         # start at Windows login");
+        println!("  bunker --startup add -c config.yaml          # same, with explicit config");
+        println!("  bunker --startup remove                      # stop starting at login");
+        println!(
+            "  bunker --firewall add                        # open the firewall for this config"
+        );
+        println!("  bunker --firewall status                     # check the rules");
     }
+}
+
+/// A Windows-only command that runs instead of the proxy.
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy)]
+enum WindowsCommand {
+    Startup(FirewallAction),
+    Firewall(FirewallAction),
+}
+
+#[cfg(windows)]
+fn run_windows_command(
+    command: WindowsCommand,
+    config_path: Option<&str>,
+    elevated_child: bool,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let action = match command {
+        WindowsCommand::Startup(FirewallAction::Add) => return install_startup(config_path),
+        WindowsCommand::Startup(FirewallAction::Remove) => return uninstall_startup(),
+        WindowsCommand::Startup(FirewallAction::Status) => return startup_status(),
+        WindowsCommand::Firewall(action) => action,
+    };
+
+    // `remove` deletes by name and needs no config; the others derive the
+    // rules from it.
+    let (config, config_abs) = if action == FirewallAction::Remove {
+        (None, None)
+    } else {
+        let Some(config) = load_config(config_path)? else {
+            eprintln!("Error: no config file found. Run 'bunker --init' to create one.");
+            std::process::exit(1);
+        };
+        if let Err(problem) = config.validate() {
+            eprintln!("Error: invalid configuration: {problem}");
+            std::process::exit(1);
+        }
+        // Absolute, because the elevated relaunch may run as another user
+        // with a different home directory.
+        let abs = match config_path {
+            Some(p) => Some(std::fs::canonicalize(p)?),
+            None => user_config_path(),
+        }
+        .map(|p| windows_firewall::strip_verbatim(&p.to_string_lossy()));
+        (Some(config), abs)
+    };
+
+    if let Err(problem) = windows_firewall::run(
+        action,
+        config.as_ref(),
+        config_abs.as_deref(),
+        elevated_child,
+    ) {
+        eprintln!("Error: {problem}");
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+/// Read Bunker's entry in the registry Run key, if there is one.
+#[cfg(windows)]
+fn read_startup_entry() -> Option<String> {
+    use registry::*;
+
+    unsafe {
+        let key_path = to_wide(RUN_KEY_PATH);
+        let value_name = to_wide(REGISTRY_APP_NAME);
+        let mut hkey: isize = 0;
+        if RegOpenKeyExW(HKEY_CURRENT_USER, key_path.as_ptr(), 0, KEY_READ, &mut hkey)
+            != ERROR_SUCCESS
+        {
+            return None;
+        }
+
+        let mut data_type: u32 = 0;
+        let mut data_size: u32 = 0;
+        let sized = RegQueryValueExW(
+            hkey,
+            value_name.as_ptr(),
+            std::ptr::null(),
+            &mut data_type,
+            std::ptr::null_mut(),
+            &mut data_size,
+        );
+        if sized != ERROR_SUCCESS || data_type != REG_SZ || data_size < 2 {
+            RegCloseKey(hkey);
+            return None;
+        }
+
+        let mut buf = vec![0u16; (data_size as usize).div_ceil(2)];
+        let read = RegQueryValueExW(
+            hkey,
+            value_name.as_ptr(),
+            std::ptr::null(),
+            &mut data_type,
+            buf.as_mut_ptr() as *mut u8,
+            &mut data_size,
+        );
+        RegCloseKey(hkey);
+        if read != ERROR_SUCCESS {
+            return None;
+        }
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        Some(String::from_utf16_lossy(&buf[..len]))
+    }
+}
+
+/// The quoted `.exe` path inside a startup command, if any.
+#[cfg(windows)]
+fn startup_exe_path(command: &str) -> Option<&str> {
+    command
+        .split('"')
+        .skip(1)
+        .step_by(2)
+        .find(|part| part.to_ascii_lowercase().ends_with(".exe"))
+}
+
+/// Show Bunker's Windows startup entry.
+#[cfg(windows)]
+fn startup_status() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let Some(command) = read_startup_entry() else {
+        println!("Bunker is not in Windows startup.");
+        println!("Run `bunker --startup add` to start it at login.");
+        return Ok(());
+    };
+    println!("Bunker is in Windows startup.");
+    println!("Registry value: {command}");
+    if let Some(exe) = startup_exe_path(&command) {
+        if !std::path::Path::new(exe).exists() {
+            println!("WARNING: {exe} no longer exists.");
+            println!("Run `bunker --startup add` to point the entry at this bunker.exe.");
+        }
+    }
+    Ok(())
 }
 
 // Windows Registry API declarations
