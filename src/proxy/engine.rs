@@ -1205,6 +1205,20 @@ pub async fn proxy_forward<K: Connect>(
             }
         };
 
+        // A 407 is about authenticating to a proxy, and the client's proxy
+        // is this one, which asks for nothing: relayed, it would have the
+        // client offer the origin (whoever runs it) its proxy credentials.
+        if started.status == 407 {
+            warn!(
+                client = %client_ip,
+                target = %format_args!("{}:{}", target.host, target.port),
+                reason = "upstream asked for proxy authentication (407)",
+                "Upstream request failed"
+            );
+            reply(&mut client, RESP_502).await;
+            break;
+        }
+
         // NTLM and Negotiate authenticate the connection, not the request:
         // once either has been offered or used on it, it belongs to this
         // client and is never put in the shared pool for another one.
@@ -1366,6 +1380,7 @@ struct ResponseStarted {
     head: usize,
     body: ResponseBody,
     keep_alive: bool,
+    status: u16,
     /// A 401 offering NTLM or Negotiate (see `framing::is_connection_auth`).
     connection_auth: bool,
 }
@@ -1605,6 +1620,7 @@ async fn read_response_head<C: ProxyIo>(
                 head,
                 keep_alive,
                 body,
+                status,
                 connection_auth,
                 ..
             } => {
@@ -1614,6 +1630,7 @@ async fn read_response_head<C: ProxyIo>(
                     head,
                     body,
                     keep_alive,
+                    status,
                     connection_auth,
                 })
             }
@@ -1656,23 +1673,71 @@ async fn read_response_head<C: ProxyIo>(
     }
 }
 
-/// A copy of a response head that tells the client the connection will close:
-/// any `Connection` header is replaced by `Connection: close`. `head` is a
-/// complete, already-validated head ending in an empty line.
-fn head_with_connection_close(head: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(head.len() + 24);
+/// Response headers that describe the upstream hop only and are not passed
+/// to the client (RFC 7230 §6.1). `Transfer-Encoding` is hop-by-hop too, but
+/// stays: the body is relayed as it came, so it keeps its framing.
+const HOP_BY_HOP_RESPONSE: &[&[u8]] = &[
+    b"connection",
+    b"keep-alive",
+    b"proxy-authenticate",
+    b"proxy-authentication-info",
+    b"proxy-connection",
+    b"te",
+    b"upgrade",
+];
+
+/// The response head as the client should get it, or `None` when it can go
+/// as it came: the upstream hop's own headers (see `HOP_BY_HOP_RESPONSE`, and
+/// any header named in `Connection`) removed, and, when `close`, a
+/// `Connection: close` telling the client this connection ends after it.
+/// `head` is a complete, already-validated head ending in an empty line.
+fn client_response_head(head: &[u8], close: bool) -> Option<Vec<u8>> {
     let lines = head.strip_suffix(b"\r\n\r\n").unwrap_or(head);
-    for line in lines.split_inclusive(|&b| b == b'\n') {
-        let name = line.split(|&b| b == b':').next().unwrap_or(&[]);
-        if !name.eq_ignore_ascii_case(b"connection") {
+    let mut lines = lines.split_inclusive(|&b| b == b'\n');
+    let status = lines.next().unwrap_or_default();
+    let fields: Vec<(&[u8], &[u8])> = lines
+        .map(|line| {
+            let name = line.split(|&b| b == b':').next().unwrap_or_default();
+            (name, line)
+        })
+        .collect();
+    let nominated: Vec<&[u8]> = fields
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case(b"connection"))
+        .flat_map(|(name, line)| {
+            let value = line.get(name.len() + 1..).unwrap_or_default();
+            value.split(|&b| b == b',')
+        })
+        .map(|token| token.trim_ascii())
+        .filter(|token| {
+            !token.eq_ignore_ascii_case(b"content-length")
+                && !token.eq_ignore_ascii_case(b"transfer-encoding")
+        })
+        .collect();
+    let dropped = |name: &[u8]| {
+        HOP_BY_HOP_RESPONSE
+            .iter()
+            .chain(nominated.iter())
+            .any(|h| name.eq_ignore_ascii_case(h))
+    };
+    if !close && !fields.iter().any(|(name, _)| dropped(name)) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(head.len() + 24);
+    out.extend_from_slice(status);
+    for (name, line) in &fields {
+        if !dropped(name) {
             out.extend_from_slice(line);
         }
     }
     if !out.ends_with(b"\n") {
         out.extend_from_slice(b"\r\n");
     }
-    out.extend_from_slice(b"Connection: close\r\n\r\n");
-    out
+    if close {
+        out.extend_from_slice(b"Connection: close\r\n");
+    }
+    out.extend_from_slice(b"\r\n");
+    Some(out)
 }
 
 /// What relaying a response left behind.
@@ -1721,11 +1786,11 @@ async fn relay_response<C: ProxyIo>(
             return Relayed::ABORTED;
         }
     }
-    // The proxy is about to close the client connection (request cap): say so
-    // in this response, so the client opens a new connection for its next
-    // request instead of sending it into a closed one.
-    if announce_close {
-        let rewritten = head_with_connection_close(&buf[..head]);
+    // The upstream hop's own headers are not passed on. And when the proxy
+    // is about to close the client connection (request cap, or the client
+    // asked), say so in this response, so the client opens a new connection
+    // for its next request instead of sending it into a closed one.
+    if let Some(rewritten) = client_response_head(&buf[..head], announce_close) {
         if write_client(client, &rewritten, client_timeout)
             .await
             .is_err()
@@ -3808,6 +3873,58 @@ mod tests {
         assert_eq!(pooled_after(ntlm, OK_2, true), (0, 1));
     }
 
+    /// Regression: the origin's hop-by-hop headers (Connection, Keep-Alive,
+    /// Proxy-Authenticate, ones named in Connection, ...) reached the client.
+    #[test]
+    fn hop_by_hop_response_headers_are_not_relayed() {
+        let resp: &[u8] = b"HTTP/1.1 200 OK\r\nConnection: keep-alive, X-Hop\r\n\
+            Keep-Alive: timeout=5\r\nX-Hop: 1\r\nProxy-Authenticate: Basic\r\nX-Kept: 2\r\n\
+            Transfer-Encoding: chunked\r\nUpgrade: h2c\r\n\r\n2\r\nOK\r\n0\r\n\r\n";
+        let upstream = SharedConn::new(vec![resp, OK_2]);
+        let (client, connector) = run_forward_test(vec![GET, GET], &[upstream]);
+        assert_eq!(
+            client,
+            format!(
+                "HTTP/1.1 200 OK\r\nX-Kept: 2\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nOK\r\n0\r\n\r\n{}",
+                std::str::from_utf8(OK_2).unwrap()
+            )
+        );
+        assert_eq!(connector.connects(), 1, "still reused");
+        // An ordinary head goes out as it came.
+        assert_eq!(
+            client_response_head(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n", false),
+            None
+        );
+        assert_eq!(
+            client_response_head(b"HTTP/1.1 204 No Content\r\n\r\n", false),
+            None
+        );
+        assert_eq!(
+            client_response_head(b"HTTP/1.1 204 No Content\r\n\r\n", true).unwrap(),
+            b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"
+        );
+        // A framing header can't be removed by naming it in Connection.
+        assert_eq!(
+            client_response_head(
+                b"HTTP/1.1 200 OK\r\nConnection: Content-Length\r\nContent-Length: 2\r\n\r\n",
+                false
+            )
+            .unwrap(),
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n"
+        );
+    }
+
+    /// Regression: an origin's 407 was relayed, inviting the client to send
+    /// its proxy credentials to whoever runs that origin. It is a 502.
+    #[test]
+    fn upstream_407_becomes_502() {
+        let resp: &[u8] = b"HTTP/1.1 407 Proxy Authentication Required\r\n\
+            Proxy-Authenticate: Basic realm=\"x\"\r\nContent-Length: 0\r\n\r\n";
+        let upstream = SharedConn::new(vec![resp]);
+        let (client, _) = run_forward_test(vec![GET, GET], &[upstream]);
+        assert_eq!(client.as_bytes(), RESP_502);
+    }
+
     /// Regression: an HTTP/1.0 request went upstream as HTTP/1.1, so the
     /// origin could answer with chunked encoding the client can't read, and
     /// the client's connection was kept open although HTTP/1.0 closes it.
@@ -3941,13 +4058,14 @@ mod tests {
 
     #[test]
     fn connection_close_replaces_any_existing_connection_header() {
-        let close = |head: &[u8]| String::from_utf8(head_with_connection_close(head)).unwrap();
+        let close =
+            |head: &[u8]| String::from_utf8(client_response_head(head, true).unwrap()).unwrap();
         assert_eq!(
             close(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n"),
             "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n"
         );
         assert_eq!(
-            close(b"HTTP/1.1 200 OK\r\nconnection: keep-alive\r\nX: 1\r\nConnection: x\r\n\r\n"),
+            close(b"HTTP/1.1 200 OK\r\nconnection: keep-alive\r\nX: 1\r\nConnection: y\r\n\r\n"),
             "HTTP/1.1 200 OK\r\nX: 1\r\nConnection: close\r\n\r\n"
         );
         assert_eq!(
