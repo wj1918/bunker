@@ -449,7 +449,7 @@ dig @192.168.1.1 google.com
 | HTTPS Only via CONNECT | An `https://` URL sent as a plain proxy request is refused (400) instead of being forwarded unencrypted |
 | Request Smuggling Defense | Ambiguous or malformed request framing is rejected (400) |
 | Config Validation | Invalid allowlist entries, listen addresses and DNS upstreams stop startup; an open listener is flagged |
-| Refusal Logging | Blocked targets, rate-limit and capacity rejections, malformed requests and upstream failures are logged at the default level |
+| Refusal Logging | Blocked targets, rate-limit and capacity rejections, malformed requests and upstream failures are logged at the default level; DNS writes each kind at most once a minute per client, with the number left out (`suppressed`) |
 | Idle Timeouts | Drops origins that stop sending and clients that stop reading or uploading |
 | Dead Peer Detection | TCP keep-alive closes tunnels whose peer vanished |
 | Request Size Limits | Configurable max request body size (a policy limit: uploads are forwarded as they arrive, not held in memory) |

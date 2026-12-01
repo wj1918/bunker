@@ -249,10 +249,11 @@ pub async fn run_dns_server_on(
         {
             let mut limiter = rate_limiter.lock().await;
             if !limiter.is_allowed(src.ip()) {
-                if enable_logging {
+                if let Some(suppressed) = throttled(enable_logging, "rate", src.ip()) {
                     warn!(
                         client = %src.ip(),
                         max_qps = security.max_qps,
+                        suppressed,
                         "DNS rate limit exceeded"
                     );
                 }
@@ -396,8 +397,8 @@ async fn serve_tcp_connection(mut stream: TcpStream, peer: SocketAddr, ctx: &Tcp
         };
 
         let response = if !ctx.rate_limiter.lock().await.is_allowed(peer.ip()) {
-            if ctx.enable_logging {
-                warn!(client = %peer.ip(), max_qps = ctx.security.max_qps, "DNS rate limit exceeded");
+            if let Some(suppressed) = throttled(ctx.enable_logging, "rate", peer.ip()) {
+                warn!(client = %peer.ip(), max_qps = ctx.security.max_qps, suppressed, "DNS rate limit exceeded");
             }
             create_dns_error_response(&query, ResponseCode::Refused)
         } else {
@@ -525,6 +526,15 @@ fn recv_error_backoff(consecutive: u32) -> std::time::Duration {
     std::time::Duration::from_millis((u64::from(over) * 10).min(1000))
 }
 
+/// Whether to write a log line of kind `what` about `client`: `Some` with the
+/// number of such lines left out since the last one. See `log_throttle`.
+pub(crate) fn throttled(enable_logging: bool, what: &'static str, client: IpAddr) -> Option<u64> {
+    if !enable_logging {
+        return None;
+    }
+    crate::dns::log_throttle::log_throttle().allow(what, client)
+}
+
 /// Common path for both Upstream and Os spawn arms: send the response on
 /// success, or build + send a SERVFAIL on error. Extracted to keep the spawn
 /// blocks tight.
@@ -545,8 +555,8 @@ async fn send_or_servfail(
                 debug!(bytes = response.len(), client = %src, "DNS sending response");
             }
             if let Err(e) = socket.send_to(&response, src).await {
-                if enable_logging {
-                    error!(client = %src, error = %e, "DNS failed to send response");
+                if let Some(suppressed) = throttled(enable_logging, "send", src.ip()) {
+                    error!(client = %src, error = %e, suppressed, "DNS failed to send response");
                 }
             } else if enable_logging {
                 debug!(client = %src, "DNS response sent");
@@ -559,8 +569,8 @@ async fn send_or_servfail(
             );
             if enable_logging && not_asked {
                 debug!(client = %src, "DNS lookup answered SERVFAIL: upstreams not answering");
-            } else if enable_logging {
-                error!(client = %src, error = %e, "DNS query handling failed");
+            } else if let Some(suppressed) = throttled(enable_logging, "failed", src.ip()) {
+                error!(client = %src, error = %e, suppressed, "DNS query handling failed");
             }
             if let Some(response) = create_dns_error_response(query_buf, ResponseCode::ServFail) {
                 let _ = socket.send_to(&response, src).await;
@@ -586,11 +596,12 @@ pub async fn handle_dns_query<R: DnsResolver>(
     let query = match DnsQuery::parse(query_buf) {
         Ok(q) => q,
         Err(e) => {
-            if enable_logging {
+            if let Some(suppressed) = throttled(enable_logging, "parse", client.ip()) {
                 warn!(
                     client = %client,
                     error = %e,
                     bytes = query_buf.len(),
+                    suppressed,
                     "DNS failed to parse query"
                 );
             }
@@ -617,11 +628,12 @@ pub async fn handle_dns_query<R: DnsResolver>(
 
     // Validate query (standard query, block ANY, zone transfers)
     if let Err((rcode, reason)) = validate_dns_query(&query, security) {
-        if enable_logging {
+        if let Some(suppressed) = throttled(enable_logging, "blocked", client.ip()) {
             warn!(
                 id = id,
                 client = %client,
                 reason = %reason,
+                suppressed,
                 "DNS query blocked"
             );
         }
@@ -718,10 +730,11 @@ pub async fn handle_dns_query<R: DnsResolver>(
                         qtype = %query_type,
                         "DNS serving stale cache (upstreams not answering)"
                     );
-                } else if enable_logging {
+                } else if let Some(suppressed) = throttled(enable_logging, "stale", client.ip()) {
                     warn!(
                         name = %crate::helpers::Escaped(&query_name),
                         qtype = %query_type,
+                        suppressed,
                         "DNS serving stale cache (upstreams failed)"
                     );
                 }
@@ -731,10 +744,12 @@ pub async fn handle_dns_query<R: DnsResolver>(
             if not_asked {
                 return Err(Box::new(e));
             }
-            if enable_logging {
+            if let Some(suppressed) = throttled(enable_logging, "all failed", client.ip()) {
                 error!(
                     upstreams = upstreams.len(),
                     attempts = 1 + failover.max_retries,
+                    client = %client,
+                    suppressed,
                     "DNS all upstreams failed"
                 );
             }
@@ -822,8 +837,8 @@ where
     let query = match DnsQuery::parse(query_buf) {
         Ok(q) => q,
         Err(e) => {
-            if enable_logging {
-                warn!(client = %client, error = %e, bytes = query_buf.len(),
+            if let Some(suppressed) = throttled(enable_logging, "parse", client.ip()) {
+                warn!(client = %client, error = %e, bytes = query_buf.len(), suppressed,
                       "DNS failed to parse query (os-resolver mode)");
             }
             return Err(format!("Failed to parse query: {}", e).into());
@@ -841,8 +856,8 @@ where
 
     // Validate (standard query, block ANY, AXFR/IXFR).
     if let Err((rcode, reason)) = validate_dns_query(&query, security) {
-        if enable_logging {
-            warn!(id = id, client = %client, reason = %reason, "DNS query blocked");
+        if let Some(suppressed) = throttled(enable_logging, "blocked", client.ip()) {
+            warn!(id = id, client = %client, reason = %reason, suppressed, "DNS query blocked");
         }
         return create_dns_error_response(query_buf, rcode)
             .ok_or_else(|| "Failed to create error response".into());
@@ -906,8 +921,8 @@ where
                 _ => None,
             };
             if let Some(stale) = stale {
-                if enable_logging {
-                    warn!(name = %crate::helpers::Escaped(&query_name), qtype = %query_type,
+                if let Some(suppressed) = throttled(enable_logging, "stale", client.ip()) {
+                    warn!(name = %crate::helpers::Escaped(&query_name), qtype = %query_type, suppressed,
                           "DNS serving stale cache (os-resolver lookup failed)");
                 }
                 return Ok(answer_for(query_buf, &stale));

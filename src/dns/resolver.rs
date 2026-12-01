@@ -575,15 +575,21 @@ impl DnsResolver for UdpDnsResolver {
                     return Ok(answer);
                 }
                 Some(problem) => {
-                    // Once per query: a flood must not flood the log too.
-                    if enable_logging && !warned {
+                    // Once per query, and once a minute per sender: a flood
+                    // must not flood the log too.
+                    if !warned {
                         warned = true;
-                        warn!(
-                            from = %from,
-                            expected = %upstream,
-                            problem,
-                            "DNS datagram ignored (possible spoofing attempt)"
-                        );
+                        if let Some(suppressed) =
+                            crate::dns::server::throttled(enable_logging, "ignored", from.ip())
+                        {
+                            warn!(
+                                from = %from,
+                                expected = %upstream,
+                                problem,
+                                suppressed,
+                                "DNS datagram ignored (possible spoofing attempt)"
+                            );
+                        }
                     }
                 }
             }
@@ -789,8 +795,12 @@ async fn ask_upstreams<R: DnsResolver>(
                 }
                 Err(e) => {
                     resolver.report(*upstream, false);
-                    if enable_logging {
-                        warn!(upstream = %upstream, error = %e, "DNS upstream failed");
+                    // Clients can make lookups fail (names whose servers are
+                    // slow on purpose): once a minute per upstream at most.
+                    if let Some(suppressed) =
+                        crate::dns::server::throttled(enable_logging, "upstream", upstream.ip())
+                    {
+                        warn!(upstream = %upstream, error = %e, suppressed, "DNS upstream failed");
                     }
                     // Continue to next upstream
                 }

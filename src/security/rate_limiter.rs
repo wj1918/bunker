@@ -147,6 +147,10 @@ pub struct DnsRateLimiter {
     /// Track insertion order for LRU eviction (O(1) front removal)
     insertion_order: VecDeque<IpAddr>,
     config: DnsSecurityConfig,
+    /// When the "at capacity" warning was last written, and how many times
+    /// it has been left out since: it is caused by new source addresses, so
+    /// a flood of them would otherwise write one line each.
+    capacity_warned: Option<(Instant, u64)>,
 }
 
 impl DnsRateLimiter {
@@ -155,6 +159,7 @@ impl DnsRateLimiter {
             queries: HashMap::new(),
             insertion_order: VecDeque::new(),
             config,
+            capacity_warned: None,
         }
     }
 
@@ -191,10 +196,23 @@ impl DnsRateLimiter {
         if self.queries.len() >= self.config.max_tracked_ips {
             // Security alert: DNS rate limiter at capacity
             // This could indicate a distributed attack or need to increase max_tracked_ips
-            warn!(
-                tracked_ips = self.config.max_tracked_ips,
-                "DNS rate limiter at capacity, evicting oldest entries"
-            );
+            // At most once a minute, with how many were left out.
+            let now = Instant::now();
+            match &mut self.capacity_warned {
+                Some((at, left_out))
+                    if now.saturating_duration_since(*at) < Duration::from_secs(60) =>
+                {
+                    *left_out += 1;
+                }
+                warned => {
+                    let suppressed = warned.map_or(0, |(_, left_out)| left_out);
+                    *warned = Some((now, 0));
+                    warn!(
+                        tracked_ips = self.config.max_tracked_ips,
+                        suppressed, "DNS rate limiter at capacity, evicting oldest entries"
+                    );
+                }
+            }
         }
         while self.queries.len() >= self.config.max_tracked_ips {
             if let Some(oldest_ip) = self.insertion_order.pop_front() {
