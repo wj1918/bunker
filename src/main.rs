@@ -64,24 +64,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut do_init = false;
     let mut init_mode = InitMode::Loopback;
 
+    let value_of = |i: &mut usize| flag_value_or_exit(&args, i);
+
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
             "--config" | "-c" => {
-                i += 1;
-                config_path = args.get(i).map(|s| s.as_str());
+                config_path = Some(value_of(&mut i));
             }
             "--listen" => {
-                i += 1;
-                cli_listen_addr = args.get(i).cloned();
+                cli_listen_addr = Some(value_of(&mut i).to_string());
             }
             "--dns" => {
-                i += 1;
-                cli_dns_addr = args.get(i).cloned();
+                cli_dns_addr = Some(value_of(&mut i).to_string());
             }
             "--dns-upstream" => {
-                i += 1;
-                cli_dns_upstream = args.get(i).cloned();
+                cli_dns_upstream = Some(value_of(&mut i).to_string());
             }
             "-h" | "--help" => {
                 // After `--startup` or `--firewall`, help is about that command.
@@ -166,6 +164,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         i += 1;
     }
 
+    // `--elevated` only means something on the relaunch behind the UAC
+    // prompt, which is always a `--firewall` command.
+    #[cfg(windows)]
+    if elevated_child && !matches!(windows_command, Some(WindowsCommand::Firewall(_))) {
+        eprintln!("Error: --elevated is internal to `bunker --firewall`.");
+        std::process::exit(1);
+    }
+
     #[cfg(windows)]
     if let Some(command) = windows_command {
         if do_init {
@@ -178,6 +184,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if do_init {
         return init_config(
             init_mode,
+            config_path,
             cli_listen_addr.as_deref(),
             cli_dns_addr.as_deref(),
             cli_dns_upstream.as_deref(),
@@ -553,8 +560,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     .map_err(Into::into)
 }
 
-/// Resolves when the process is asked to stop: Ctrl-C everywhere, and
-/// SIGTERM on Unix (what service managers and `kill` send).
+/// The value after the flag at `args[*i]`, moving `*i` onto it. A flag left
+/// without one is an error: a trailing `-c` used to fall back silently to the
+/// default config file.
+fn flag_value<'a>(args: &'a [String], i: &mut usize) -> Result<&'a str, String> {
+    let flag = &args[*i];
+    match args.get(*i + 1) {
+        Some(value) => {
+            *i += 1;
+            Ok(value)
+        }
+        None => Err(format!("{flag} needs a value.")),
+    }
+}
+
+fn flag_value_or_exit<'a>(args: &'a [String], i: &mut usize) -> &'a str {
+    flag_value(args, i).unwrap_or_else(|problem| {
+        eprintln!("Error: {problem}");
+        eprintln!("Try `bunker --help` for usage.");
+        std::process::exit(1);
+    })
+}
+
 /// Prints a status line to stdout, ignoring a failed write.
 ///
 /// `println!` panics when stdout is a pipe whose reader has gone away
@@ -642,11 +669,13 @@ impl InitPlan {
     }
 }
 
-/// Write the embedded default config.yaml to the per-user config dir
-/// (`%USERPROFILE%\.bunker\config.yaml` on Windows, `$HOME/.bunker/config.yaml` on Unix),
-/// customized according to `mode` and any explicit CLI overrides.
+/// Write the embedded default config.yaml to `target` (from `-c`) or else the
+/// per-user config dir (`%USERPROFILE%\.bunker\config.yaml` on Windows,
+/// `$HOME/.bunker/config.yaml` on Unix), customized according to `mode` and
+/// any explicit CLI overrides.
 fn init_config(
     mode: InitMode,
+    target: Option<&str>,
     proxy_listen: Option<&str>,
     dns_listen: Option<&str>,
     dns_upstream: Option<&str>,
@@ -666,8 +695,13 @@ fn init_config(
 
     let plan = build_init_plan(mode, proxy_listen, dns_listen, dns_upstream)?;
 
-    let path = user_config_path()
-        .ok_or("Could not determine home directory (USERPROFILE/HOME not set)")?;
+    // `-c` used to be ignored here, so the file went to the default place
+    // while the user expected it at the path they gave.
+    let path = match target {
+        Some(p) => std::path::PathBuf::from(p),
+        None => user_config_path()
+            .ok_or("Could not determine home directory (USERPROFILE/HOME not set)")?,
+    };
     if path.exists() {
         eprintln!("Config already exists at: {}", path.display());
         eprintln!("Remove or rename it first if you want to regenerate.");
@@ -716,7 +750,10 @@ fn init_config(
         }
     }
     eprintln!("Edit it to match your environment, then run:");
-    eprintln!("  bunker");
+    match target {
+        Some(p) => eprintln!("  bunker -c \"{p}\""),
+        None => eprintln!("  bunker"),
+    }
     Ok(())
 }
 
@@ -878,7 +915,8 @@ fn print_usage() {
     println!("Init: write a config file (refuses to overwrite an existing one).");
     println!();
     println!("Init options:");
-    println!("  --init [mode]           Create config at ~/.bunker/config.yaml. Modes:");
+    println!("  --init [mode]           Create config at ~/.bunker/config.yaml, or at the");
+    println!("                          path given with -c. Modes:");
     println!("                            loopback  (default) bind 127.0.0.1; loopback allowlist");
     println!("                            lan                 auto-discover LAN interface; bind");
     println!("                                                to its IP; allowlist = its subnet");
@@ -1368,4 +1406,27 @@ fn uninstall_startup() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     eprintln!("Bunker removed from Windows startup.");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Regression: a trailing `-c` with no value silently loaded the
+    /// default config file.
+    #[test]
+    fn a_flag_without_its_value_is_an_error() {
+        let args: Vec<String> = ["bunker", "-c", "my.yaml", "--listen"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let mut i = 1;
+        assert_eq!(flag_value(&args, &mut i), Ok("my.yaml"));
+        assert_eq!(i, 2);
+        let mut i = 3;
+        assert_eq!(
+            flag_value(&args, &mut i),
+            Err("--listen needs a value.".to_string())
+        );
+    }
 }

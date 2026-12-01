@@ -135,7 +135,7 @@ Run `bunker --init [mode]` once to create `%USERPROFILE%\.bunker\config.yaml` fr
 - `--listen <ip>` matches an interface → that interface's CIDR.
 - `--listen <ip>` doesn't match → assumed `/24` around that IP; **narrow or widen by hand** before serving traffic.
 
-**`--init` refuses to overwrite an existing file.** Delete or move `%USERPROFILE%\.bunker\config.yaml` first if you want to re-run it.
+**`--init` refuses to overwrite an existing file.** Delete or move `%USERPROFILE%\.bunker\config.yaml` first if you want to re-run it. To write the file somewhere else, add `-c <path>` (for example `bunker --init lan -c D:\bunker\config.yaml`), then start Bunker with the same `-c <path>`.
 
 After `--init`, open the file and review/edit. A typical LAN deployment ends up looking like:
 
