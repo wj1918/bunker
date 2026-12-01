@@ -50,7 +50,7 @@ pub fn apply_tcp_keepalive_to(
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        keepalive = keepalive.with_retries(config.retries);
+        keepalive = keepalive.with_retries(config.retries_or_default());
     }
 
     socket.set_tcp_keepalive(&keepalive)?;
@@ -84,8 +84,7 @@ mod tests {
             enabled: false,
             time_seconds: 60,
             interval_seconds: 10,
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            retries: 3,
+            retries: Some(3),
         };
 
         // We can't create a TcpStream in unit tests easily, but we can test the early return
@@ -99,14 +98,12 @@ mod tests {
             enabled: true,
             time_seconds: 120,
             interval_seconds: 20,
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            retries: 5,
+            retries: Some(5),
         };
         assert!(config.enabled);
         assert_eq!(config.time_seconds, 120);
         assert_eq!(config.interval_seconds, 20);
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        assert_eq!(config.retries, 5);
+        assert_eq!(config.retries, Some(5));
     }
     #[tokio::test]
     async fn test_apply_tcp_keepalive_with_socket() {
@@ -131,8 +128,7 @@ mod tests {
             enabled: false,
             time_seconds: 60,
             interval_seconds: 10,
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            retries: 3,
+            retries: Some(3),
         };
         let result = apply_tcp_keepalive(&stream, &disabled_config);
         assert!(result.is_ok());
@@ -142,8 +138,7 @@ mod tests {
             enabled: true,
             time_seconds: 60,
             interval_seconds: 10,
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            retries: 3,
+            retries: Some(3),
         };
         let result = apply_tcp_keepalive(&stream, &enabled_config);
         assert!(result.is_ok());

@@ -2,7 +2,7 @@
 
 use serde::Deserialize;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Default config.yaml embedded at compile time
 pub const DEFAULT_CONFIG_YAML: &str = include_str!("../../config.yaml");
@@ -188,25 +188,12 @@ pub struct Config {
 }
 
 /// Check one `allowed_source_ips` entry: an IP address, or a CIDR block whose
-/// prefix length fits the address family.
+/// prefix length fits the address family. The matcher parses entries the
+/// same way, so whatever passes here can match a client.
 fn check_allowlist_entry(entry: &str) -> Result<(), String> {
-    let bad = |why: &str| Err(format!("allowed_source_ips entry {entry:?} {why}"));
-    match entry.split_once('/') {
-        None => match entry.parse::<std::net::IpAddr>() {
-            Ok(_) => Ok(()),
-            Err(_) => bad("is not an IP address"),
-        },
-        Some((network, prefix)) => {
-            let Ok(network) = network.parse::<std::net::IpAddr>() else {
-                return bad("does not start with an IP address");
-            };
-            let max = if network.is_ipv4() { 32 } else { 128 };
-            match prefix.parse::<u8>() {
-                Ok(len) if len <= max => Ok(()),
-                _ => bad(&format!("has a prefix length that is not 0-{max}")),
-            }
-        }
-    }
+    crate::security::parse_allowlist_entry(entry)
+        .map(|_| ())
+        .map_err(|why| format!("allowed_source_ips entry {entry:?} {why}"))
 }
 
 impl Config {
@@ -223,6 +210,24 @@ impl Config {
         }
         for entry in &self.proxy.security.allowed_source_ips {
             check_allowlist_entry(entry)?;
+        }
+        // Zero here does not mean "unlimited": max_requests 0 refused every
+        // connection, and window_seconds 0 or max_tracked_ips 0 left a limit
+        // that did nothing useful.
+        let rate = &self.proxy.security.rate_limit;
+        if rate.enabled {
+            for (name, value) in [
+                ("max_requests", u64::from(rate.max_requests)),
+                ("window_seconds", rate.window_seconds),
+                ("max_tracked_ips", rate.max_tracked_ips as u64),
+            ] {
+                if value == 0 {
+                    return Err(format!(
+                        "proxy.security.rate_limit.{name} must be at least 1 \
+                         (to turn rate limiting off, set rate_limit.enabled: false)"
+                    ));
+                }
+            }
         }
         if let Some(dns) = self.dns.as_ref().filter(|d| d.enabled) {
             dns.listen
@@ -242,6 +247,51 @@ impl Config {
         Ok(())
     }
 
+    /// Settle the settings that depend on where the config file is.
+    ///
+    /// A relative `logging.file.log_dir` is taken relative to the folder
+    /// holding the config file. It used to be relative to the working
+    /// folder, which differs between a run from a terminal and one from the
+    /// Windows startup entry, so the logs landed in different places, or in
+    /// a folder that could not be created.
+    ///
+    /// A `log_dir` that is the config file's own folder is refused: log
+    /// cleanup compresses and deletes old files there, and the folder is
+    /// meant for the config.
+    pub fn anchor_to_config_file(&mut self, config_file: &Path) -> Result<(), String> {
+        let Some(file) = self.logging.file.as_mut() else {
+            return Ok(());
+        };
+        let config_file = std::path::absolute(config_file)
+            .map_err(|e| format!("cannot resolve {}: {e}", config_file.display()))?;
+        let Some(config_dir) = config_file.parent() else {
+            return Ok(());
+        };
+        let written = file.log_dir.clone();
+        let log_dir = Path::new(&written);
+        if log_dir.is_relative() {
+            file.log_dir = config_dir.join(log_dir).to_string_lossy().into_owned();
+        }
+        // Compare real folders, so `logs/..`, a different spelling or a link
+        // to the config folder is caught too. A log folder that does not
+        // exist yet cannot be the config folder, which does.
+        let same = match (
+            fs::canonicalize(&file.log_dir),
+            fs::canonicalize(config_dir),
+        ) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        };
+        if same {
+            return Err(format!(
+                "logging.file.log_dir {written:?} is the folder that holds the config file \
+                 ({}); use a folder of its own, such as \"logs\"",
+                config_dir.display()
+            ));
+        }
+        Ok(())
+    }
+
     /// Settings that are legal but probably not what the operator meant.
     /// Shown at startup; they do not stop the proxy.
     ///
@@ -250,14 +300,48 @@ impl Config {
     /// open DNS resolver (usable for traffic amplification).
     pub fn warnings(&self) -> Vec<String> {
         let mut out = Vec::new();
-        if !self.proxy.security.allowed_source_ips.is_empty() {
-            return out;
+        if cfg!(not(any(target_os = "linux", target_os = "macos")))
+            && self.proxy.tcp_keepalive.retries.is_some()
+        {
+            out.push(
+                "proxy.tcp_keepalive.retries is ignored on this platform \
+                 (the operating system's own probe count is used)"
+                    .to_string(),
+            );
         }
         let reachable = |listen: &str| {
             listen
                 .parse::<std::net::SocketAddr>()
                 .is_ok_and(|addr| !addr.ip().is_loopback())
         };
+        let allowed = &self.proxy.security.allowed_source_ips;
+        if !allowed.is_empty() {
+            // A /0 entry admits a whole address family: as open as an empty
+            // list for those clients, but easy to miss in a list of entries.
+            let any_reachable = (self.proxy.enabled && reachable(&self.proxy.listen))
+                || self
+                    .dns
+                    .as_ref()
+                    .is_some_and(|d| d.enabled && reachable(&d.listen));
+            if any_reachable {
+                for entry in allowed {
+                    match crate::security::parse_allowlist_entry(entry) {
+                        Ok((std::net::IpAddr::V4(_), 0)) => out.push(format!(
+                            "proxy.security.allowed_source_ips entry {entry:?} admits every \
+                             IPv4 address: any IPv4 host that can reach Bunker can use it \
+                             (IPv6 clients are not covered by it; ::/0 would admit those)"
+                        )),
+                        Ok((std::net::IpAddr::V6(_), 0)) => out.push(format!(
+                            "proxy.security.allowed_source_ips entry {entry:?} admits every \
+                             IPv6 address: any IPv6 host that can reach Bunker can use it \
+                             (IPv4 clients are not covered by it; 0.0.0.0/0 would admit those)"
+                        )),
+                        _ => {}
+                    }
+                }
+            }
+            return out;
+        }
         if self.proxy.enabled && reachable(&self.proxy.listen) {
             out.push(format!(
                 "proxy listens on {} with an empty proxy.security.allowed_source_ips: \
@@ -438,9 +522,21 @@ pub struct TcpKeepaliveConfig {
     pub time_seconds: u64,
     #[serde(default = "default_tcp_keepalive_interval")]
     pub interval_seconds: u64,
+    /// Failed probes before the connection is dropped. Applied on Linux and
+    /// macOS (default 3 there); elsewhere the operating system's own count is
+    /// used. Accepted on every platform so one config file works on all of
+    /// them — it used to be a parse error on Windows.
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+    #[serde(default)]
+    pub retries: Option<u32>,
+}
+
+impl TcpKeepaliveConfig {
+    /// The probe count applied to sockets.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    #[serde(default = "default_tcp_keepalive_retries")]
-    pub retries: u32,
+    pub fn retries_or_default(&self) -> u32 {
+        self.retries.unwrap_or_else(default_tcp_keepalive_retries)
+    }
 }
 
 fn default_tcp_keepalive_enabled() -> bool {
@@ -466,8 +562,7 @@ impl Default for TcpKeepaliveConfig {
             enabled: default_tcp_keepalive_enabled(),
             time_seconds: default_tcp_keepalive_time(),
             interval_seconds: default_tcp_keepalive_interval(),
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            retries: default_tcp_keepalive_retries(),
+            retries: None,
         }
     }
 }
@@ -697,11 +792,18 @@ impl Default for SecurityConfig {
 pub struct RateLimitConfig {
     #[serde(default = "default_rate_limit_enabled")]
     pub enabled: bool,
+    /// New connections one client may open per `window_seconds`. Despite the
+    /// name it counts connections, not requests: the limit is checked when a
+    /// connection is accepted. The allowance refills steadily over the
+    /// window, so a client that used it all gets one connection back every
+    /// `window_seconds / max_requests` seconds.
     #[serde(default = "default_max_requests")]
     pub max_requests: u32,
     #[serde(default = "default_window_seconds")]
     pub window_seconds: u64,
-    /// Maximum number of IPs to track (prevents memory exhaustion attacks)
+    /// Maximum number of clients tracked at once (each takes a few dozen
+    /// bytes, so about 10 MB at the default 100,000). When full, clients
+    /// that used the least of their allowance are forgotten first.
     #[serde(default = "default_max_tracked_ips")]
     pub max_tracked_ips: usize,
     /// Use /64 subnet for IPv6 rate limiting (prevents bypass via address rotation)
@@ -877,6 +979,12 @@ pub struct FileLoggingConfig {
     /// Days to keep old log files (0 = keep forever)
     #[serde(default = "default_max_age_days")]
     pub max_age_days: u64,
+    /// Cap, in MiB, on the total size of the log files (0 = no cap). When
+    /// they add up to more, the oldest rotated files are deleted first. The
+    /// file being written is never deleted, so it alone can exceed the cap;
+    /// hourly rotation keeps it smaller.
+    #[serde(default = "default_max_total_size_mb")]
+    pub max_total_size_mb: u64,
     /// Compress rotated log files with gzip
     #[serde(default = "default_compress")]
     pub compress: bool,
@@ -915,6 +1023,12 @@ fn default_max_age_days() -> u64 {
     7
 }
 
+/// A flood of refused connections can write gigabytes a day; age alone
+/// does not bound that.
+fn default_max_total_size_mb() -> u64 {
+    1024
+}
+
 fn default_compress() -> bool {
     true
 }
@@ -926,6 +1040,7 @@ impl Default for FileLoggingConfig {
             file_prefix: default_log_file_prefix(),
             rotation: LogRotation::Daily,
             max_age_days: default_max_age_days(),
+            max_total_size_mb: default_max_total_size_mb(),
             compress: default_compress(),
             format: None,
         }
@@ -1585,11 +1700,14 @@ proxy:
         assert_eq!(config.proxy.connection_pool.connect_timeout_seconds, 30);
     }
 
+    /// Regression: `retries` existed only in Linux and macOS builds, so a
+    /// config file copied from Linux failed to load on Windows.
     #[test]
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn test_tcp_keepalive_retries() {
         let config = TcpKeepaliveConfig::default();
-        assert_eq!(config.retries, 3); // default
+        assert_eq!(config.retries, None);
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        assert_eq!(config.retries_or_default(), 3);
 
         let yaml = r#"
 proxy:
@@ -1597,7 +1715,16 @@ proxy:
     retries: 5
 "#;
         let config: Config = serde_yaml_ng::from_str(yaml).unwrap();
-        assert_eq!(config.proxy.tcp_keepalive.retries, 5);
+        assert_eq!(config.proxy.tcp_keepalive.retries, Some(5));
+        assert!(config.validate().is_ok());
+        let ignored = config
+            .warnings()
+            .iter()
+            .any(|w| w.contains("tcp_keepalive.retries"));
+        assert_eq!(
+            ignored,
+            !cfg!(any(target_os = "linux", target_os = "macos"))
+        );
     }
 
     #[test]
@@ -1733,7 +1860,15 @@ logging:
         assert_eq!(config.file_prefix, "proxy.log");
         assert_eq!(config.rotation, LogRotation::Daily);
         assert_eq!(config.max_age_days, 7);
+        assert_eq!(config.max_total_size_mb, 1024);
         assert!(config.compress);
+
+        // Existing file blocks without the new setting get the default.
+        let yaml = "logging:\n  file:\n    log_dir: logs\n";
+        let file = config_from(yaml).logging.file.unwrap();
+        assert_eq!(file.max_total_size_mb, 1024);
+        let yaml = "logging:\n  file:\n    max_total_size_mb: 0\n";
+        assert_eq!(config_from(yaml).logging.file.unwrap().max_total_size_mb, 0);
     }
 
     #[test]
@@ -2051,6 +2186,13 @@ app:
             r#""192.168.1.0/""#,
             r#""lan""#,
             r#""192.168.1.0/24 ""#,
+            // Accepted by Rust's integer parser, but not prefix lengths.
+            r#""10.0.0.0/+8""#,
+            r#""10.0.0.0/08""#,
+            r#""0.0.0.0/00""#,
+            // IPv4-mapped entries never matched: clients are compared as IPv4.
+            r#""::ffff:192.168.1.5""#,
+            r#""::ffff:192.168.1.0/120""#,
         ] {
             let err = allow(bad).unwrap_err();
             assert!(err.contains("allowed_source_ips"), "{bad}: {err}");
@@ -2072,6 +2214,62 @@ app:
                 .is_ok()
         );
         assert!(Config::default_for_tests().validate().is_ok());
+    }
+
+    /// Regression: a relative log_dir followed the working folder, which
+    /// differs for a startup-entry run; and log_dir could be the config
+    /// file's folder, where log cleanup would work among the config files.
+    #[test]
+    fn log_dir_is_anchored_to_the_config_file_folder() {
+        let dir = std::env::temp_dir().join(format!("bunker-cfg-anchor-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("logs")).unwrap();
+        let config_file = dir.join("config.yaml");
+        fs::write(&config_file, "").unwrap();
+        let anchored = |log_dir: &str| {
+            let mut config = config_from(&format!("logging:\n  file:\n    log_dir: {log_dir:?}\n"));
+            config
+                .anchor_to_config_file(&config_file)
+                .map(|()| PathBuf::from(&config.logging.file.unwrap().log_dir))
+        };
+
+        assert_eq!(anchored("logs").unwrap(), dir.join("logs"));
+        assert_eq!(anchored("sub/logs").unwrap(), dir.join("sub/logs"));
+        let elsewhere = std::env::temp_dir().join("bunker-elsewhere-logs");
+        assert_eq!(
+            anchored(&elsewhere.to_string_lossy()).unwrap(),
+            elsewhere,
+            "an absolute log_dir is kept"
+        );
+        for same in [".", "", "logs/..", &dir.to_string_lossy()] {
+            let err = anchored(same).unwrap_err();
+            assert!(err.contains("logging.file.log_dir"), "{same:?}: {err}");
+        }
+
+        // Without a file block there is nothing to anchor.
+        assert!(Config::default_for_tests()
+            .anchor_to_config_file(&config_file)
+            .is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Regression: zeros were accepted. `max_requests: 0` refused every
+    /// connection; the others left a limit that did nothing useful.
+    #[test]
+    fn validate_rejects_zero_rate_limit_settings() {
+        let rate = |setting: &str| {
+            config_from(&format!(
+                "proxy:\n  security:\n    rate_limit:\n      {setting}\n"
+            ))
+            .validate()
+        };
+        for name in ["max_requests", "window_seconds", "max_tracked_ips"] {
+            let err = rate(&format!("{name}: 0")).unwrap_err();
+            assert!(err.contains(&format!("rate_limit.{name}")), "{err}");
+            assert!(rate(&format!("{name}: 1")).is_ok());
+            // Irrelevant while rate limiting is off.
+            assert!(rate(&format!("enabled: false\n      {name}: 0")).is_ok());
+        }
     }
 
     /// Regression: an empty prefix made log cleanup compress, and later
@@ -2118,6 +2316,27 @@ app:
         let local =
             config_from("proxy:\n  listen: \"127.0.0.1:8080\"\ndns:\n  listen: \"[::1]:53\"\n");
         assert!(local.warnings().is_empty());
+    }
+
+    /// A /0 entry admits a whole address family, which used to pass without
+    /// a word.
+    #[test]
+    fn warnings_flag_allowlist_entries_that_admit_everyone() {
+        let with = |listen: &str, entries: &str| {
+            config_from(&format!(
+                "proxy:\n  listen: \"{listen}\"\n  security:\n    allowed_source_ips: [{entries}]\n"
+            ))
+            .warnings()
+        };
+        let warnings = with("0.0.0.0:8080", r#""0.0.0.0/0", "::/0", "192.168.1.0/24""#);
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings[0].contains("every IPv4 address"));
+        assert!(warnings[0].contains("::/0"), "names the IPv6 counterpart");
+        assert!(warnings[1].contains("every IPv6 address"));
+
+        // Only a listener other machines can reach makes it matter.
+        assert!(with("127.0.0.1:8080", r#""0.0.0.0/0""#).is_empty());
+        assert!(with("0.0.0.0:8080", r#""10.0.0.0/8""#).is_empty());
     }
 
     /// Settings that belonged to the removed hyper-based implementation must

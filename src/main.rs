@@ -64,24 +64,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut do_init = false;
     let mut init_mode = InitMode::Loopback;
 
+    let value_of = |i: &mut usize| flag_value_or_exit(&args, i);
+
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
             "--config" | "-c" => {
-                i += 1;
-                config_path = args.get(i).map(|s| s.as_str());
+                config_path = Some(value_of(&mut i));
             }
             "--listen" => {
-                i += 1;
-                cli_listen_addr = args.get(i).cloned();
+                cli_listen_addr = Some(value_of(&mut i).to_string());
             }
             "--dns" => {
-                i += 1;
-                cli_dns_addr = args.get(i).cloned();
+                cli_dns_addr = Some(value_of(&mut i).to_string());
             }
             "--dns-upstream" => {
-                i += 1;
-                cli_dns_upstream = args.get(i).cloned();
+                cli_dns_upstream = Some(value_of(&mut i).to_string());
             }
             "-h" | "--help" => {
                 // After `--startup` or `--firewall`, help is about that command.
@@ -166,6 +164,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         i += 1;
     }
 
+    // `--elevated` only means something on the relaunch behind the UAC
+    // prompt, which is always a `--firewall` command.
+    #[cfg(windows)]
+    if elevated_child && !matches!(windows_command, Some(WindowsCommand::Firewall(_))) {
+        eprintln!("Error: --elevated is internal to `bunker --firewall`.");
+        std::process::exit(1);
+    }
+
     #[cfg(windows)]
     if let Some(command) = windows_command {
         if do_init {
@@ -178,6 +184,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if do_init {
         return init_config(
             init_mode,
+            config_path,
             cli_listen_addr.as_deref(),
             cli_dns_addr.as_deref(),
             cli_dns_upstream.as_deref(),
@@ -212,7 +219,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Load config from file. With no overrides at runtime, the YAML file is
     // the sole source of truth — so we refuse to start without one, rather
     // than silently using built-in defaults that might surprise the user.
-    let config = match load_config(config_path)? {
+    let mut config = match load_config(config_path)? {
         Some(c) => c,
         None => {
             eprintln!("Error: no config file found.");
@@ -229,7 +236,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
     };
 
-    if let Err(problem) = config.validate() {
+    // The file `load_config` read: the `-c` path, or else the per-user one.
+    let config_file = config_path
+        .map(std::path::PathBuf::from)
+        .or_else(user_config_path);
+    let anchored = match &config_file {
+        Some(file) => config.anchor_to_config_file(file),
+        None => Ok(()),
+    };
+    if let Err(problem) = anchored.and_then(|()| config.validate()) {
         eprintln!("Error: invalid configuration: {problem}");
         std::process::exit(1);
     }
@@ -553,8 +568,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     .map_err(Into::into)
 }
 
-/// Resolves when the process is asked to stop: Ctrl-C everywhere, and
-/// SIGTERM on Unix (what service managers and `kill` send).
+/// The value after the flag at `args[*i]`, moving `*i` onto it. A flag left
+/// without one is an error: a trailing `-c` used to fall back silently to the
+/// default config file.
+fn flag_value<'a>(args: &'a [String], i: &mut usize) -> Result<&'a str, String> {
+    let flag = &args[*i];
+    match args.get(*i + 1) {
+        Some(value) => {
+            *i += 1;
+            Ok(value)
+        }
+        None => Err(format!("{flag} needs a value.")),
+    }
+}
+
+fn flag_value_or_exit<'a>(args: &'a [String], i: &mut usize) -> &'a str {
+    flag_value(args, i).unwrap_or_else(|problem| {
+        eprintln!("Error: {problem}");
+        eprintln!("Try `bunker --help` for usage.");
+        std::process::exit(1);
+    })
+}
+
 /// Prints a status line to stdout, ignoring a failed write.
 ///
 /// `println!` panics when stdout is a pipe whose reader has gone away
@@ -567,6 +602,17 @@ fn say(msg: &str) {
     let _ = writeln!(std::io::stdout(), "{msg}");
 }
 
+/// Resolves when the process is asked to stop: Ctrl-C everywhere, SIGTERM on
+/// Unix (what service managers and `kill` send), and on Windows also
+/// Ctrl-Break and the console's close, log-off and shut-down events.
+///
+/// Closing the console window used to end the process with its last log
+/// lines still buffered. For the close, log-off and shut-down events tokio
+/// holds the event open until we exit, so the log is flushed first (Windows
+/// allows a few seconds). Windows sends log-off and shut-down only to console
+/// processes that have not loaded user32.dll, and Bunker links it for the
+/// tray, so those two are listened for but in practice not delivered:
+/// catching them would take WM_ENDSESSION handling in a window.
 async fn wait_for_stop_signal() {
     #[cfg(unix)]
     {
@@ -583,11 +629,50 @@ async fn wait_for_stop_signal() {
             }
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use tokio::signal::windows;
+        // One that cannot be registered just never fires; the others still do.
+        async fn on(listener: std::io::Result<impl WindowsSignal>) {
+            match listener {
+                Ok(mut listener) => listener.next().await,
+                Err(_) => std::future::pending().await,
+            }
+        }
+        tokio::select! {
+            _ = on(windows::ctrl_c()) => {}
+            _ = on(windows::ctrl_break()) => {}
+            _ = on(windows::ctrl_close()) => {}
+            _ = on(windows::ctrl_logoff()) => {}
+            _ = on(windows::ctrl_shutdown()) => {}
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = tokio::signal::ctrl_c().await;
     }
 }
+
+/// The console events of `tokio::signal::windows`, which are separate types
+/// with the same `recv` method.
+#[cfg(windows)]
+trait WindowsSignal {
+    async fn next(&mut self);
+}
+
+#[cfg(windows)]
+macro_rules! windows_signal {
+    ($($ty:ident),*) => {$(
+        impl WindowsSignal for tokio::signal::windows::$ty {
+            async fn next(&mut self) {
+                self.recv().await;
+            }
+        }
+    )*};
+}
+
+#[cfg(windows)]
+windows_signal!(CtrlC, CtrlBreak, CtrlClose, CtrlLogoff, CtrlShutdown);
 
 /// Initialization preset chosen via `bunker --init [mode]`.
 #[derive(Clone, Copy, Debug)]
@@ -642,11 +727,13 @@ impl InitPlan {
     }
 }
 
-/// Write the embedded default config.yaml to the per-user config dir
-/// (`%USERPROFILE%\.bunker\config.yaml` on Windows, `$HOME/.bunker/config.yaml` on Unix),
-/// customized according to `mode` and any explicit CLI overrides.
+/// Write the embedded default config.yaml to `target` (from `-c`) or else the
+/// per-user config dir (`%USERPROFILE%\.bunker\config.yaml` on Windows,
+/// `$HOME/.bunker/config.yaml` on Unix), customized according to `mode` and
+/// any explicit CLI overrides.
 fn init_config(
     mode: InitMode,
+    target: Option<&str>,
     proxy_listen: Option<&str>,
     dns_listen: Option<&str>,
     dns_upstream: Option<&str>,
@@ -666,8 +753,13 @@ fn init_config(
 
     let plan = build_init_plan(mode, proxy_listen, dns_listen, dns_upstream)?;
 
-    let path = user_config_path()
-        .ok_or("Could not determine home directory (USERPROFILE/HOME not set)")?;
+    // `-c` used to be ignored here, so the file went to the default place
+    // while the user expected it at the path they gave.
+    let path = match target {
+        Some(p) => std::path::PathBuf::from(p),
+        None => user_config_path()
+            .ok_or("Could not determine home directory (USERPROFILE/HOME not set)")?,
+    };
     if path.exists() {
         eprintln!("Config already exists at: {}", path.display());
         eprintln!("Remove or rename it first if you want to regenerate.");
@@ -716,7 +808,10 @@ fn init_config(
         }
     }
     eprintln!("Edit it to match your environment, then run:");
-    eprintln!("  bunker");
+    match target {
+        Some(p) => eprintln!("  bunker -c \"{p}\""),
+        None => eprintln!("  bunker"),
+    }
     Ok(())
 }
 
@@ -878,7 +973,8 @@ fn print_usage() {
     println!("Init: write a config file (refuses to overwrite an existing one).");
     println!();
     println!("Init options:");
-    println!("  --init [mode]           Create config at ~/.bunker/config.yaml. Modes:");
+    println!("  --init [mode]           Create config at ~/.bunker/config.yaml, or at the");
+    println!("                          path given with -c. Modes:");
     println!("                            loopback  (default) bind 127.0.0.1; loopback allowlist");
     println!("                            lan                 auto-discover LAN interface; bind");
     println!("                                                to its IP; allowlist = its subnet");
@@ -1368,4 +1464,27 @@ fn uninstall_startup() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     eprintln!("Bunker removed from Windows startup.");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Regression: a trailing `-c` with no value silently loaded the
+    /// default config file.
+    #[test]
+    fn a_flag_without_its_value_is_an_error() {
+        let args: Vec<String> = ["bunker", "-c", "my.yaml", "--listen"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let mut i = 1;
+        assert_eq!(flag_value(&args, &mut i), Ok("my.yaml"));
+        assert_eq!(i, 2);
+        let mut i = 3;
+        assert_eq!(
+            flag_value(&args, &mut i),
+            Err("--listen needs a value.".to_string())
+        );
+    }
 }

@@ -26,7 +26,9 @@ proxy:
     block_private_ips: true
 
     # Only allow connections from these source IPs (empty = allow all).
-    # Supports individual IPs and CIDR notation (IPv4 and IPv6).
+    # Supports individual IPs and CIDR notation (IPv4 and IPv6). Write IPv4
+    # clients in IPv4 form, even on a dual-stack listener. "0.0.0.0/0" is
+    # every IPv4 client and "::/0" every IPv6 one (both draw a warning).
     allowed_source_ips:
       - "127.0.0.1"
       - "::1"
@@ -58,11 +60,13 @@ proxy:
     client_idle_timeout_seconds: 120  # Max wait for the client mid-request/response (0 = disabled)
 
     # ---- rate limiting per source IP ----
+    # Counts new connections (not requests: one keep-alive connection carries
+    # up to max_requests_per_connection). The allowance refills steadily.
     rate_limit:
       enabled: true
-      max_requests: 1000              # Requests per window
-      window_seconds: 60              # Window length
-      max_tracked_ips: 100000         # Memory cap
+      max_requests: 1000              # New connections per window (at least 1)
+      window_seconds: 60              # Window length (at least 1)
+      max_tracked_ips: 100000         # Clients tracked at once (~10 MB at 100000)
       ipv6_subnet_rate_limit: true    # Aggregate IPv6 at /64 (prevents rotation bypass)
 
   # ---- upstream connection pool (HTTP/1.1 keep-alive) ----
@@ -79,7 +83,8 @@ proxy:
     enabled: true
     time_seconds: 60                  # Start probes after this many seconds of idle
     interval_seconds: 10              # Probe interval
-    # retries: 3                      # Linux/macOS only: failed probes before close
+    # retries: 3                      # Failed probes before close. Applied on
+    #                                 # Linux/macOS; accepted but ignored elsewhere
 
 # ============================================================
 # DNS server (optional - set `enabled: false` to keep the config
@@ -138,10 +143,14 @@ logging:
 
   # File logging (uncomment to enable - by default, logs go to stdout/stderr).
   # file:
-  #   log_dir: "logs"
+  #   log_dir: "logs"                 # a relative path is taken from this file's
+  #                                   # folder; must not be that folder itself
   #   file_prefix: "proxy.log"
   #   rotation: daily                 # "daily", "hourly", or "never"
   #   max_age_days: 7                 # 0 = keep forever
+  #   max_total_size_mb: 1024         # cap on all log files together; the oldest
+  #                                   # rotated files go first (0 = no cap). The
+  #                                   # file being written is never cut
   #   compress: true                  # gzip rotated logs
   #   format: json                    # optional: a format for the file only,
   #                                   # e.g. text on the console, json in the file

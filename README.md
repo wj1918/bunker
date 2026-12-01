@@ -135,7 +135,7 @@ Run `bunker --init [mode]` once to create `%USERPROFILE%\.bunker\config.yaml` fr
 - `--listen <ip>` matches an interface → that interface's CIDR.
 - `--listen <ip>` doesn't match → assumed `/24` around that IP; **narrow or widen by hand** before serving traffic.
 
-**`--init` refuses to overwrite an existing file.** Delete or move `%USERPROFILE%\.bunker\config.yaml` first if you want to re-run it.
+**`--init` refuses to overwrite an existing file.** Delete or move `%USERPROFILE%\.bunker\config.yaml` first if you want to re-run it. To write the file somewhere else, add `-c <path>` (for example `bunker --init lan -c D:\bunker\config.yaml`), then start Bunker with the same `-c <path>`.
 
 After `--init`, open the file and review/edit. A typical LAN deployment ends up looking like:
 
@@ -201,12 +201,13 @@ logging:
   # them. Use "debug" to record every request.
   level: info
   format: text
-  # Create the log_dir before first run:
-  #   New-Item -ItemType Directory "$env:USERPROFILE\.bunker\logs" -Force
+  # A relative log_dir is taken from the config file's folder, so "logs"
+  # here means %USERPROFILE%\.bunker\logs. Bunker creates the folder.
   file:
-    log_dir: "C:\\Users\\you\\.bunker\\logs"
+    log_dir: "logs"
     rotation: daily
     max_age_days: 7
+    max_total_size_mb: 1024   # oldest rotated files are deleted beyond this
     compress: true
     # format: json   # optional: a different format for the file only
 
@@ -219,9 +220,13 @@ app:
 
 Each such test also makes Bunker reopen its connections to the upstreams (at most once every 10 seconds). A network change, such as Wi-Fi dropping and reconnecting, can leave the old ones unusable even though the network is back; this way Bunker recovers after a few failed lookups instead of needing a restart.
 
+**Log folder.** A relative `log_dir` is resolved against the folder that holds the config file, not the folder Bunker was started from, so a run from a terminal and one from the startup entry write to the same place. (Up to 0.1.5 it followed the working folder.) `log_dir` must not be the config file's own folder: Bunker refuses to start with that setting, because log cleanup compresses and deletes old log files there. If the folder cannot be created or written, Bunker starts anyway, logs to the console only, and says why.
+
+**Log size.** Besides `max_age_days`, `max_total_size_mb` (default 1024, `0` for no cap) bounds the log files together: checked every 10 minutes, the oldest rotated files are deleted until the total fits. The file being written is never deleted, so it can grow past the cap on its own; `rotation: hourly` keeps it smaller. With `rotation: never` there is nothing to delete.
+
 **Log format.** `logging.format` (`text` or `json`) applies to the console and to the log file. To use a different format for the file only, set `format` inside the `file:` block. Up to 0.1.5 the log file was always JSON, whatever `logging.format` said; if something reads your log file as JSON and your config has `format: text`, add `format: json` under `file:`.
 
-**Config is checked at startup.** Bunker refuses to start, with a message naming the problem, if `allowed_source_ips` contains an entry that is not an IP address or CIDR block, or if `listen` or a DNS upstream is not `ip:port` (hostnames are not accepted there). It prints a warning, but still starts, if a listener is reachable from other machines while `allowed_source_ips` is empty — that combination is an open proxy and an open DNS resolver.
+**Config is checked at startup.** Bunker refuses to start, with a message naming the problem, if `allowed_source_ips` contains an entry that is not an IP address or CIDR block, or if `listen` or a DNS upstream is not `ip:port` (hostnames are not accepted there). Write allowlist entries for IPv4 clients in IPv4 form: an IPv4-mapped entry such as `::ffff:192.168.1.5` is refused, because clients that arrive that way are compared as plain IPv4. Bunker prints a warning, to the console and the log, but still starts, if a listener is reachable from other machines while `allowed_source_ips` is empty — that combination is an open proxy and an open DNS resolver. The same goes for a `0.0.0.0/0` entry (every IPv4 client) or `::/0` (every IPv6 client); note that each covers only its own address family.
 
 ### Step 3: Windows Firewall
 
@@ -436,7 +441,7 @@ dig @192.168.1.1 google.com
 |---------|-------------|
 | SSRF Protection | Blocks requests to private IPs (127.x, 10.x, 172.16-31.x, 192.168.x, 169.254.x) |
 | DNS Rebinding Protection | Validates all resolved IPs before connecting |
-| Rate Limiting | Per-IP request limits with IPv6 /64 subnet support |
+| Rate Limiting | Per-IP limit on new connections (`rate_limit.max_requests` per `window_seconds`, refilling steadily), with IPv6 /64 subnet support |
 | Connection Limits | Configurable max concurrent connections |
 | IP Allowlist | Restrict proxy access to specific IPs/CIDRs |
 | Slowloris Protection | Header read timeout |

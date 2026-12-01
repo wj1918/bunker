@@ -45,24 +45,50 @@ fn normalize_ip_for_rate_limit(ip: IpAddr, ipv6_subnet: bool) -> IpAddr {
     }
 }
 
-/// Rate limiter for tracking HTTP requests per IP
+/// One client's allowance: up to `max_requests` tokens, refilled steadily at
+/// `max_requests / window_seconds` per second. Each new connection takes one.
+#[derive(Clone, Copy)]
+struct Bucket {
+    tokens: f64,
+    updated: Instant,
+}
+
+/// Per-client limit on new proxy connections. (The proxy asks it once per
+/// accepted connection, not per request; `max_requests_per_connection`
+/// bounds how many requests one connection may carry.)
+///
+/// Each client has a token bucket, a fixed few dozen bytes. It used to keep
+/// one timestamp per connection in the window, up to `max_requests` of them
+/// per client: about 1.6 GB at the default limits with every slot in use.
 pub struct RateLimiter {
-    requests: HashMap<IpAddr, Vec<Instant>>,
-    /// Track insertion order for LRU eviction (O(1) front removal)
-    insertion_order: VecDeque<IpAddr>,
+    buckets: HashMap<IpAddr, Bucket>,
     config: RateLimitConfig,
 }
 
 impl RateLimiter {
     pub fn new(config: RateLimitConfig) -> Self {
         RateLimiter {
-            requests: HashMap::new(),
-            insertion_order: VecDeque::new(),
+            buckets: HashMap::new(),
             config,
         }
     }
 
-    /// Check if a request from this IP should be allowed
+    fn capacity(&self) -> f64 {
+        f64::from(self.config.max_requests)
+    }
+
+    fn refill_per_second(&self) -> f64 {
+        self.capacity() / self.config.window_seconds.max(1) as f64
+    }
+
+    /// The tokens in `bucket` at `now`.
+    fn level(&self, bucket: &Bucket, now: Instant) -> f64 {
+        let refilled =
+            now.saturating_duration_since(bucket.updated).as_secs_f64() * self.refill_per_second();
+        (bucket.tokens + refilled).min(self.capacity())
+    }
+
+    /// Whether a new connection from this IP should be allowed.
     pub fn is_allowed(&mut self, ip: IpAddr) -> bool {
         if !self.config.enabled {
             return true;
@@ -70,74 +96,96 @@ impl RateLimiter {
 
         // Normalize IPv6 to /64 subnet if enabled
         let key = normalize_ip_for_rate_limit(ip, self.config.ipv6_subnet_rate_limit);
-
         let now = Instant::now();
-        let window = Duration::from_secs(self.config.window_seconds);
-        let window_start = now.checked_sub(window).unwrap_or(now);
 
-        // Evict oldest entries if we're at capacity and this is a new IP
-        if !self.requests.contains_key(&key) {
-            self.evict_if_needed();
-        }
-
-        let is_new = !self.requests.contains_key(&key);
-        let timestamps = self.requests.entry(key).or_default();
-
-        // Track insertion order for new entries
-        if is_new {
-            self.insertion_order.push_back(key);
-        }
-
-        // Remove old entries outside window
-        timestamps.retain(|&t| t > window_start);
-
-        if timestamps.len() >= self.config.max_requests as usize {
-            return false; // Rate limited
-        }
-
-        timestamps.push(now);
-        true
+        let bucket = match self.buckets.get(&key) {
+            Some(bucket) => *bucket,
+            None => {
+                if self.buckets.len() >= self.config.max_tracked_ips.max(1) {
+                    self.make_room(now);
+                }
+                Bucket {
+                    tokens: self.capacity(),
+                    updated: now,
+                }
+            }
+        };
+        let tokens = self.level(&bucket, now);
+        let allowed = tokens >= 1.0;
+        self.buckets.insert(
+            key,
+            Bucket {
+                tokens: if allowed { tokens - 1.0 } else { tokens },
+                updated: now,
+            },
+        );
+        allowed
     }
 
-    /// Evict oldest entries if at capacity (O(1) using VecDeque)
-    fn evict_if_needed(&mut self) {
-        if self.requests.len() >= self.config.max_tracked_ips {
-            // Security alert: rate limiter at capacity
-            // This could indicate a distributed attack or need to increase max_tracked_ips
+    /// Free slots when the table is full. Clients whose bucket has refilled
+    /// carry no state and go first. If that is not enough, the clients with
+    /// the most tokens left go next — those that have used the least of
+    /// their allowance.
+    ///
+    /// Eviction used to be in first-seen order, so a client that had used up
+    /// its allowance was forgotten, and started afresh, after
+    /// `max_tracked_ips` new addresses showed up. Now an address that made
+    /// one connection is dropped long before a throttled one. A tenth of the
+    /// table is freed at a time, so the full scan runs once per that many
+    /// new clients rather than for each.
+    fn make_room(&mut self, now: Instant) {
+        let max = self.config.max_tracked_ips.max(1);
+        let target = max - (max / 10).max(1);
+        let capacity = self.capacity();
+        let mut levels: Vec<(f64, IpAddr)> = self
+            .buckets
+            .iter()
+            .map(|(ip, bucket)| (self.level(bucket, now), *ip))
+            .collect();
+        levels.retain(|(level, ip)| {
+            let full = *level >= capacity;
+            if full {
+                self.buckets.remove(ip);
+            }
+            !full
+        });
+        if self.buckets.len() > target {
+            let excess = self.buckets.len() - target;
+            // Most tokens first.
+            levels.select_nth_unstable_by(excess - 1, |a, b| b.0.total_cmp(&a.0));
+            for (_, ip) in &levels[..excess] {
+                self.buckets.remove(ip);
+            }
+            // Clients that were still being limited are being forgotten:
+            // an attack from many addresses, or max_tracked_ips is too low.
             warn!(
-                tracked_ips = self.config.max_tracked_ips,
-                "HTTP rate limiter at capacity, evicting oldest entries"
+                max_tracked_ips = max,
+                evicted = excess,
+                "HTTP rate limiter is full; forgot the clients that used the least of their allowance"
             );
         }
-        while self.requests.len() >= self.config.max_tracked_ips {
-            if let Some(oldest_ip) = self.insertion_order.pop_front() {
-                self.requests.remove(&oldest_ip);
-            } else {
-                break;
-            }
-        }
     }
 
-    /// Cleanup old entries to prevent memory growth
+    /// Forget clients whose bucket has refilled: they hold no state.
     pub fn cleanup(&mut self) {
         let now = Instant::now();
-        let window = Duration::from_secs(self.config.window_seconds);
-        let window_start = now.checked_sub(window).unwrap_or(now);
-
-        self.requests.retain(|_, timestamps| {
-            timestamps.retain(|&t| t > window_start);
-            !timestamps.is_empty()
-        });
-
-        // Also clean up insertion_order
-        self.insertion_order
-            .retain(|ip| self.requests.contains_key(ip));
+        let capacity = self.capacity();
+        let levels: Vec<(IpAddr, f64)> = self
+            .buckets
+            .iter()
+            .map(|(ip, bucket)| (*ip, self.level(bucket, now)))
+            .collect();
+        for (ip, level) in levels {
+            if level >= capacity {
+                self.buckets.remove(&ip);
+            }
+        }
     }
 
     /// Get current number of tracked IPs (for monitoring)
     #[allow(dead_code)]
     pub fn tracked_ip_count(&self) -> usize {
-        self.requests.len()
+        self.buckets.len()
     }
 }
 
@@ -301,11 +349,33 @@ mod tests {
         let ip: IpAddr = "192.168.1.100".parse().unwrap();
 
         assert!(limiter.is_allowed(ip));
-        assert!(!limiter.requests.is_empty());
+        assert!(!limiter.buckets.is_empty());
 
         limiter.cleanup();
-        // Entries should still exist since window hasn't passed
-        assert!(!limiter.requests.is_empty());
+        // The bucket has not refilled yet, so the client is still tracked.
+        assert!(!limiter.buckets.is_empty());
+
+        // Once it has, there is nothing to remember.
+        limiter.buckets.get_mut(&ip).unwrap().updated -= Duration::from_secs(61);
+        limiter.cleanup();
+        assert!(limiter.buckets.is_empty());
+    }
+
+    #[test]
+    fn the_allowance_refills_over_the_window() {
+        let mut config = test_config();
+        config.max_requests = 10;
+        config.window_seconds = 1;
+        let mut limiter = RateLimiter::new(config);
+        let ip: IpAddr = "192.168.1.100".parse().unwrap();
+        for _ in 0..10 {
+            assert!(limiter.is_allowed(ip));
+        }
+        assert!(!limiter.is_allowed(ip));
+        // 10 per second: a token is back after a tenth of a second.
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(limiter.is_allowed(ip));
+        assert!(!limiter.is_allowed(ip));
     }
 
     #[test]
@@ -354,22 +424,33 @@ mod tests {
         config.max_tracked_ips = 3; // Only track 3 IPs
         let mut limiter = RateLimiter::new(config);
 
-        let ip1: IpAddr = "10.0.0.1".parse().unwrap();
-        let ip2: IpAddr = "10.0.0.2".parse().unwrap();
-        let ip3: IpAddr = "10.0.0.3".parse().unwrap();
-        let ip4: IpAddr = "10.0.0.4".parse().unwrap();
+        for i in 1..=10u8 {
+            assert!(limiter.is_allowed(IpAddr::from([10, 0, 0, i])));
+            assert!(limiter.tracked_ip_count() <= 3);
+        }
+    }
 
-        assert!(limiter.is_allowed(ip1));
-        assert!(limiter.is_allowed(ip2));
-        assert!(limiter.is_allowed(ip3));
-        assert_eq!(limiter.tracked_ip_count(), 3);
+    /// Regression: eviction was in first-seen order, so a client that had
+    /// used up its allowance started afresh once `max_tracked_ips` other
+    /// addresses had connected.
+    #[test]
+    fn new_addresses_do_not_reset_a_throttled_client() {
+        let mut config = test_config();
+        config.max_requests = 5;
+        config.max_tracked_ips = 20;
+        let mut limiter = RateLimiter::new(config);
+        let throttled: IpAddr = "10.0.0.1".parse().unwrap();
+        for _ in 0..5 {
+            assert!(limiter.is_allowed(throttled));
+        }
+        assert!(!limiter.is_allowed(throttled));
 
-        // Adding 4th IP should evict the oldest (ip1)
-        assert!(limiter.is_allowed(ip4));
-        assert_eq!(limiter.tracked_ip_count(), 3);
-
-        // ip1 should be evicted, so it gets a fresh limit
-        assert!(limiter.is_allowed(ip1)); // Treated as new IP
+        for i in 0..1000u16 {
+            let [hi, lo] = i.to_be_bytes();
+            assert!(limiter.is_allowed(IpAddr::from([172, 16, hi, lo])));
+            assert!(limiter.tracked_ip_count() <= 20);
+        }
+        assert!(!limiter.is_allowed(throttled));
     }
 
     #[test]
