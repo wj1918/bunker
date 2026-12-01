@@ -855,7 +855,7 @@ fn skip_name(buf: &[u8], start: usize) -> Option<usize> {
 
 /// Builder helpers for constructing DNS wire-format packets.
 ///
-/// `build_query` is used by `DnsClient::Upstream` to construct outbound
+/// `try_build_query` is used by `DnsClient::Upstream` to construct outbound
 /// A and AAAA queries. `build_response_with_ips` is used by
 /// `OsResolverHandler` and `os_resolve`'s cache layer to synthesize
 /// responses from `getaddrinfo` output.

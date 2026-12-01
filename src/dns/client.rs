@@ -6,8 +6,8 @@
 //! - **Upstream** — forwards A + AAAA queries to the configured upstreams via
 //!   `handle_dns_query_with_resolver`, sharing the same cache the DNS server
 //!   uses (Mode 1). Picks up the operator-configured failover, anti-spoofing,
-//!   serve-stale, and TTL bounds. Only successful replies are cached, for the
-//!   TTL the upstream gave.
+//!   serve-stale, and TTL bounds. Replies are cached under the same policy
+//!   as the DNS server's (`cache::cacheable_ttl`).
 //! - **Os** — wraps `crate::dns::os_resolve(host, cache)`, which calls
 //!   `getaddrinfo` on a tokio worker. Used in Mode 2 (shares cache with the
 //!   DNS server's `OsResolverHandler`) and Mode 3 (own cache, no DNS server).
