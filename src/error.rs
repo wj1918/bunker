@@ -105,7 +105,7 @@ impl fmt::Display for SecurityError {
 impl std::error::Error for SecurityError {}
 
 /// DNS-related errors
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub enum DnsError {
     /// Failed to parse DNS query

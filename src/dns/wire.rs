@@ -537,6 +537,11 @@ pub fn extended_rcode(msg: &[u8]) -> u8 {
     opt_record(msg).map_or(0, |opt| msg[opt.fixed + 4])
 }
 
+/// Whether the sender set the DO bit (it wants DNSSEC records) in an OPT.
+pub fn dnssec_ok(msg: &[u8]) -> bool {
+    opt_record(msg).is_some_and(|opt| msg[opt.fixed + 6] & 0x80 != 0)
+}
+
 /// The negative-caching TTL of an NXDOMAIN or NODATA answer (RFC 2308 §5):
 /// the lower of the TTL of the SOA record in its authority section and that
 /// SOA's MINIMUM field. `None` without such a record.

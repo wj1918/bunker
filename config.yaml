@@ -107,6 +107,9 @@ dns:
     block_any_queries: true           # ANY queries (amplification attack risk)
     block_zone_transfers: true        # AXFR/IXFR
     verify_upstream_source: true      # Anti-spoofing: check reply src matches upstream
+    randomize_name_case: true         # Anti-spoofing: send names in random case
+                                      # (false only for an upstream that does not
+                                      # echo names as asked)
     max_tracked_ips: 50000
     ipv6_subnet_rate_limit: true
 

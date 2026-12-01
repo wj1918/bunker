@@ -998,6 +998,7 @@ mod tests {
             verify_upstream_source: true,
             max_tracked_ips: 50000,
             ipv6_subnet_rate_limit: true,
+            randomize_name_case: true,
         }
     }
 

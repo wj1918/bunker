@@ -767,6 +767,17 @@ pub struct DnsSecurityConfig {
     /// Use /64 subnet for IPv6 DNS rate limiting
     #[serde(default = "default_dns_ipv6_subnet_rate_limit")]
     pub ipv6_subnet_rate_limit: bool,
+    /// Send names to the upstreams in random letter case (`wWw.ExaMple.cOm`)
+    /// and accept only answers that echo it exactly, which makes forged
+    /// answers much harder to get accepted. Default true; set false only for
+    /// an upstream that does not echo names as asked (lookups through it
+    /// would all fail).
+    #[serde(default = "default_dns_randomize_name_case")]
+    pub randomize_name_case: bool,
+}
+
+fn default_dns_randomize_name_case() -> bool {
+    true
 }
 
 fn default_dns_max_tracked_ips() -> usize {
@@ -807,6 +818,7 @@ impl Default for DnsSecurityConfig {
             verify_upstream_source: true,
             max_tracked_ips: default_dns_max_tracked_ips(),
             ipv6_subnet_rate_limit: default_dns_ipv6_subnet_rate_limit(),
+            randomize_name_case: default_dns_randomize_name_case(),
         }
     }
 }

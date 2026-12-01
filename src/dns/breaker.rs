@@ -47,6 +47,13 @@
 //! often checks are provoked. That keeps the reason sockets are long-lived
 //! intact: it was opening one per query, thousands a second, that did harm.
 //!
+//! The sockets are also replaced every [`Timing::socket_rotation`] (a few
+//! minutes) while all is well. A socket's port is half of what a forged
+//! answer has to guess; one that never changes can be learned and then
+//! spent the whole life of the process guessing the rest. A few new sockets
+//! every few minutes is still nowhere near churn. This goes through the same
+//! generation counter, and the same floor, as the replacement after a check.
+//!
 //! None of this vocabulary reaches the user: the log says the upstreams are
 //! not answering, and later that they are answering again.
 
@@ -75,6 +82,9 @@ pub struct Timing {
     /// longer than `first_wait`, so that every scheduled re-check gets new
     /// sockets.
     pub socket_floor: Duration,
+    /// The sockets are also replaced when they have been in use this long,
+    /// outage or not. See "Sockets" above.
+    pub socket_rotation: Duration,
 }
 
 impl Default for Timing {
@@ -85,6 +95,7 @@ impl Default for Timing {
             max_wait: Duration::from_secs(60),
             check_timeout: Duration::from_secs(2),
             socket_floor: Duration::from_secs(10),
+            socket_rotation: Duration::from_secs(5 * 60),
         }
     }
 }
@@ -156,6 +167,9 @@ struct State {
     last_check: Option<Instant>,
     /// When the upstream sockets were last told to be replaced.
     sockets_replaced: Option<Instant>,
+    /// Since when the current sockets have been in use, as far as is known:
+    /// their last replacement, or the first lookup that asked.
+    sockets_in_use_since: Option<Instant>,
 }
 
 impl State {
@@ -170,6 +184,7 @@ impl State {
             probe_out: false,
             last_check: None,
             sockets_replaced: None,
+            sockets_in_use_since: None,
         }
     }
 
@@ -183,7 +198,16 @@ impl State {
             return false;
         }
         self.sockets_replaced = Some(now);
+        self.sockets_in_use_since = Some(now);
         true
+    }
+
+    /// Whether the sockets have been in use for `socket_rotation` and are to
+    /// be replaced now. The first call starts the clock.
+    fn rotation_due(&mut self, now: Instant) -> bool {
+        let since = *self.sockets_in_use_since.get_or_insert(now);
+        now.saturating_duration_since(since) >= self.timing.socket_rotation
+            && self.may_replace_sockets(now)
     }
 
     fn close(&mut self) {
@@ -370,8 +394,13 @@ impl Breaker {
     }
 
     /// Which generation of upstream sockets is current. A resolver compares
-    /// this with the one its sockets were opened under.
+    /// this with the one its sockets were opened under, before each query;
+    /// if the sockets are due for rotation, asking moves it on.
     pub fn socket_generation(&self) -> u64 {
+        let due = self.state().rotation_due(Instant::now());
+        if due {
+            self.next_socket_generation();
+        }
         self.socket_generation.load(Ordering::Relaxed)
     }
 
@@ -382,6 +411,10 @@ impl Breaker {
         if !self.state().may_replace_sockets(Instant::now()) {
             return;
         }
+        self.next_socket_generation();
+    }
+
+    fn next_socket_generation(&self) {
         self.socket_generation.fetch_add(1, Ordering::Relaxed);
         self.checker.drop_sockets();
     }
@@ -902,6 +935,7 @@ mod tests {
             max_wait: Duration::from_millis(first_wait_ms * 4),
             check_timeout: Duration::from_millis(100),
             socket_floor: Duration::from_secs(10),
+            socket_rotation: Duration::from_secs(300),
         }
     }
 
@@ -1095,6 +1129,47 @@ mod tests {
         assert!(s.may_replace_sockets(at(base, 20)));
     }
 
+    #[test]
+    fn sockets_are_rotated_every_few_minutes() {
+        let base = Instant::now();
+        let mut s = State::new(timing());
+        assert!(
+            !s.rotation_due(at(base, 0)),
+            "the first ask starts the clock"
+        );
+        assert!(!s.rotation_due(at(base, 299)));
+        assert!(s.rotation_due(at(base, 300)));
+        assert!(!s.rotation_due(at(base, 301)), "once");
+        assert!(s.rotation_due(at(base, 600)));
+        // A replacement after a check restarts the clock, and the floor
+        // applies to rotation too.
+        assert!(s.may_replace_sockets(at(base, 700)));
+        assert!(!s.rotation_due(at(base, 900)));
+        assert!(s.rotation_due(at(base, 1000)));
+    }
+
+    /// Regression: an upstream socket kept its port for the life of the
+    /// process unless an outage replaced it, so a forged answer had all that
+    /// time to guess the rest.
+    #[tokio::test]
+    async fn sockets_are_replaced_after_a_while_without_an_outage() {
+        let up = upstream(true).await;
+        let timing = Timing {
+            socket_floor: Duration::from_millis(1),
+            socket_rotation: Duration::from_millis(200),
+            ..fast(5_000)
+        };
+        let (resolver, breaker) = resolver(&up, timing);
+        assert!(ask(&resolver, &up, 500).await.is_ok());
+        assert!(ask(&resolver, &up, 500).await.is_ok());
+        settle(300).await;
+        assert!(ask(&resolver, &up, 500).await.is_ok());
+        let ports = up.lookup_ports();
+        assert_eq!(ports[0], ports[1]);
+        assert_ne!(ports[1], ports[2], "a new socket after the rotation time");
+        assert_eq!(breaker.socket_generation(), 1);
+    }
+
     /// A real resolver, sharing a breaker, pointed at the stand-in upstream.
     fn resolver(upstream: &Upstream, timing: Timing) -> (UdpDnsResolver, Arc<Breaker>) {
         let breaker = Breaker::with_timing(vec![upstream.addr], Default::default(), timing);
@@ -1217,7 +1292,9 @@ mod tests {
             let resolver = Arc::clone(&resolver);
             let addr = up.addr;
             tokio::spawn(async move {
-                let query = builder::build_query("example.com", RecordType::A, 7);
+                // Another name: the same one would wait for this lookup's
+                // answer instead of being sent (see `SharedLookups`).
+                let query = builder::build_query("early.example.com", RecordType::A, 7);
                 handle_dns_query_with_resolver(
                     &*resolver,
                     &query,

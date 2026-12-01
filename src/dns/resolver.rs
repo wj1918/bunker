@@ -2,7 +2,8 @@
 
 use crate::config::DnsSecurityConfig;
 use crate::dns::breaker::{Breaker, Permit};
-use crate::dns::wire::{is_truncated, DnsQuery};
+use crate::dns::cache::CacheKey;
+use crate::dns::wire::{answer_for, is_truncated, DnsQuery};
 use crate::error::DnsError;
 use std::collections::HashMap;
 use std::future::Future;
@@ -25,7 +26,9 @@ const DNS_HEADER_SIZE: usize = 12;
 ///   - echo our transaction ID in the header (RFC 1035 §4.1.1)
 ///   - be a response (QR=1) to the same kind of request (same OPCODE)
 ///   - carry as many questions as we asked (QDCOUNT)
-///   - echo our question section verbatim (same QNAME / QTYPE / QCLASS)
+///   - echo our question section verbatim (same QNAME / QTYPE / QCLASS),
+///     letter case included: that is what makes the random case of the name
+///     sent (see `randomize_case`) worth anything
 ///
 /// Without these, a spoofed packet that races to the ephemeral socket can
 /// inject any IP — particularly dangerous because the source check alone is
@@ -66,6 +69,122 @@ fn validate_upstream_response(query_buf: &[u8], response_buf: &[u8]) -> Result<(
     Ok(())
 }
 
+/// Flip the letter case of the queried name at random ("0x20 encoding"):
+/// `www.example.com` may go out as `wWW.eXamPLe.COm`. Upstreams answer names
+/// whatever their case and echo the question as asked, so this changes
+/// nothing for them; but a forged answer must now also guess the spelling,
+/// one bit per letter, on top of the transaction ID and the source port.
+fn randomize_case(wire: &mut [u8]) {
+    let Some((name_end, ..)) = crate::dns::wire::first_question(wire) else {
+        return;
+    };
+    let name = &mut wire[DNS_HEADER_SIZE..name_end];
+    let mut noise = vec![0u8; name.len()];
+    if getrandom::getrandom(&mut noise).is_err() {
+        return;
+    }
+    // Length bytes are at most 63, never letters.
+    for (byte, coin) in name.iter_mut().zip(noise) {
+        if byte.is_ascii_alphabetic() && coin & 1 == 1 {
+            *byte ^= 0x20;
+        }
+    }
+}
+
+/// What makes two lookups the same: the question (name compared as DNS
+/// compares it, type and class) and the flags that change the answer (RD,
+/// CD, and DO in the OPT record).
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct LookupKey {
+    question: CacheKey,
+    flags: u8,
+}
+
+impl LookupKey {
+    fn for_query(query: &[u8]) -> Option<LookupKey> {
+        let question = CacheKey::for_query(query)?;
+        let rd = query[2] & 0x01;
+        let cd = query[3] & 0x10;
+        let dnssec_ok = if crate::dns::wire::dnssec_ok(query) {
+            0x80
+        } else {
+            0
+        };
+        Some(LookupKey {
+            question,
+            flags: rd | cd | dnssec_ok,
+        })
+    }
+}
+
+type Waiters = Vec<tokio::sync::oneshot::Sender<Result<Vec<u8>, DnsError>>>;
+
+/// Lookups on their way to the upstreams, so that the same question asked
+/// again meanwhile waits for that answer instead of being sent again.
+///
+/// Without this, N clients asking for the same name at once put N queries
+/// in flight, and a forged answer had N chances to match one of them. It
+/// also spares the upstreams a burst of identical queries when a popular
+/// name expires.
+#[derive(Default)]
+pub struct SharedLookups {
+    pending: Mutex<HashMap<LookupKey, Waiters>>,
+}
+
+/// The first lookup of a question: asks the upstreams and hands its result to
+/// the lookups that joined it. Dropped without a result (its caller went
+/// away), it lets them go, and they ask for themselves.
+struct Leading<'a> {
+    shared: &'a SharedLookups,
+    key: Option<LookupKey>,
+}
+
+impl Leading<'_> {
+    fn finish(mut self, result: &Result<Vec<u8>, DnsError>) {
+        if let Some(key) = self.key.take() {
+            let waiters = lock(&self.shared.pending).remove(&key).unwrap_or_default();
+            for waiter in waiters {
+                let _ = waiter.send(result.clone());
+            }
+        }
+    }
+}
+
+impl Drop for Leading<'_> {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            lock(&self.shared.pending).remove(&key);
+        }
+    }
+}
+
+enum Joined<'a> {
+    Leading(Leading<'a>),
+    Waiting(tokio::sync::oneshot::Receiver<Result<Vec<u8>, DnsError>>),
+}
+
+impl SharedLookups {
+    fn join(&self, key: LookupKey) -> Joined<'_> {
+        let mut pending = lock(&self.pending);
+        if let Some(waiters) = pending.get_mut(&key) {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            waiters.push(tx);
+            return Joined::Waiting(rx);
+        }
+        pending.insert(key.clone(), Vec::new());
+        Joined::Leading(Leading {
+            shared: self,
+            key: Some(key),
+        })
+    }
+
+    /// Lookups being waited for (test only).
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        lock(&self.pending).len()
+    }
+}
+
 /// DNS resolver trait using generics for zero-cost abstraction.
 ///
 /// This trait allows for different resolver implementations:
@@ -92,6 +211,12 @@ pub trait DnsResolver: Send + Sync {
     /// The breaker that decides whether the upstreams are asked at all, if
     /// this resolver has one. See `crate::dns::breaker`.
     fn breaker(&self) -> Option<&Arc<Breaker>> {
+        None
+    }
+
+    /// Where identical lookups in progress are merged, if this resolver
+    /// merges them. See `SharedLookups`.
+    fn shared_lookups(&self) -> Option<&SharedLookups> {
         None
     }
 }
@@ -280,6 +405,8 @@ pub struct UdpDnsResolver {
     breaker: Option<Arc<Breaker>>,
     /// The breaker's socket generation these sockets were opened under.
     socket_generation: AtomicU64,
+    /// Identical lookups in progress through this resolver.
+    shared: SharedLookups,
 }
 
 impl UdpDnsResolver {
@@ -291,6 +418,7 @@ impl UdpDnsResolver {
             sockets: Default::default(),
             breaker: None,
             socket_generation: AtomicU64::new(0),
+            shared: SharedLookups::default(),
         }
     }
 
@@ -394,6 +522,9 @@ impl DnsResolver for UdpDnsResolver {
         let (registration, mut answers) = socket.register().ok_or(DnsError::UpstreamFailed)?;
         let mut wire = query.to_vec();
         wire[..2].copy_from_slice(&registration.id.to_be_bytes());
+        if self.security.randomize_name_case {
+            randomize_case(&mut wire);
+        }
 
         socket
             .send(&wire, upstream)
@@ -426,7 +557,14 @@ impl DnsResolver for UdpDnsResolver {
             };
             match problem {
                 None => {
+                    // The caller's ID, and the name as the caller spelled it
+                    // (the answer echoes the spelling sent; records in it
+                    // that point back to the question follow along).
                     answer[..2].copy_from_slice(&query[..2]);
+                    if let Some((name_end, ..)) = crate::dns::wire::first_question(query) {
+                        answer[DNS_HEADER_SIZE..name_end]
+                            .copy_from_slice(&query[DNS_HEADER_SIZE..name_end]);
+                    }
                     if self.tcp_fallback && is_truncated(&answer) {
                         // Too big for UDP. If TCP fails too, the truncated
                         // answer is still the best we have.
@@ -470,6 +608,10 @@ impl DnsResolver for UdpDnsResolver {
     fn breaker(&self) -> Option<&Arc<Breaker>> {
         self.breaker.as_ref()
     }
+
+    fn shared_lookups(&self) -> Option<&SharedLookups> {
+        Some(&self.shared)
+    }
 }
 
 /// An answer that says this upstream could not or would not resolve the name,
@@ -495,8 +637,49 @@ fn is_upstream_refusal(response: &[u8]) -> bool {
 /// If the resolver has a breaker and it is open, the upstreams are not asked
 /// at all and the lookup fails at once. Otherwise the breaker is told how the
 /// lookup went: any reply from an upstream, or none from any of them.
+///
+/// If the resolver merges identical lookups (`SharedLookups`) and the same
+/// question is already on its way, this waits for that answer instead.
 #[allow(dead_code)]
 pub async fn handle_dns_query_with_resolver<R: DnsResolver>(
+    resolver: &R,
+    query_buf: &[u8],
+    upstreams: &[SocketAddr],
+    timeout: Duration,
+    max_retries: u32,
+    enable_logging: bool,
+) -> Result<Vec<u8>, DnsError> {
+    let lookup = || {
+        lookup_with_breaker(
+            resolver,
+            query_buf,
+            upstreams,
+            timeout,
+            max_retries,
+            enable_logging,
+        )
+    };
+    let (Some(shared), Some(key)) = (resolver.shared_lookups(), LookupKey::for_query(query_buf))
+    else {
+        return lookup().await;
+    };
+    match shared.join(key) {
+        Joined::Leading(leading) => {
+            let result = lookup().await;
+            leading.finish(&result);
+            result
+        }
+        Joined::Waiting(answer) => match answer.await {
+            Ok(Ok(response)) => Ok(answer_for(query_buf, &response)),
+            Ok(Err(e)) => Err(e),
+            // The lookup we were waiting for was abandoned: ask ourselves.
+            Err(_) => lookup().await,
+        },
+    }
+}
+
+/// `handle_dns_query_with_resolver` for one lookup of its own.
+async fn lookup_with_breaker<R: DnsResolver>(
     resolver: &R,
     query_buf: &[u8],
     upstreams: &[SocketAddr],
@@ -892,11 +1075,18 @@ mod tests {
     }
 
     /// `reply` under the transaction ID of the query the upstream received,
-    /// as a real server answers. (The resolver sends its own ID, not the
-    /// caller's.)
+    /// and with its name spelled as received if it is the same name, as a
+    /// real server answers. (The resolver sends its own ID, not the caller's,
+    /// and the name in random case.)
     fn with_id_of(received_query: &[u8], reply: &[u8]) -> Vec<u8> {
         let mut reply = reply.to_vec();
         reply[..2].copy_from_slice(&received_query[..2]);
+        let first = crate::dns::wire::first_question;
+        if let (Some((q, ..)), Some((r, ..))) = (first(received_query), first(&reply)) {
+            if q == r && received_query[12..q].eq_ignore_ascii_case(&reply[12..r]) {
+                reply[12..r].copy_from_slice(&received_query[12..q]);
+            }
+        }
         reply
     }
 
@@ -1275,6 +1465,202 @@ mod tests {
             .await;
         assert_eq!(got.unwrap()[..2], query[..2]);
         assert_eq!(lock(&resolver.sockets).len(), 1);
+    }
+
+    // ---------- letter case, merged lookups ----------
+
+    /// An upstream that answers every query with one A record, after
+    /// `delay`, and records each query it receives. With `lowercase`, it
+    /// echoes the question in lower case (as an upstream that does not
+    /// preserve case would, or a forger who does not know the spelling).
+    async fn recording_upstream(
+        delay: Duration,
+        lowercase: bool,
+    ) -> (SocketAddr, Arc<std::sync::Mutex<Vec<Vec<u8>>>>) {
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let addr = socket.local_addr().unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = Arc::clone(&seen);
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((len, from)) = socket.recv_from(&mut buf).await {
+                let query = buf[..len].to_vec();
+                record.lock().unwrap().push(query.clone());
+                let ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 1));
+                let mut reply = builder::build_response_with_ips(&query, &[ip], RecordType::A, 60);
+                if lowercase {
+                    let (end, ..) = crate::dns::wire::first_question(&reply).unwrap();
+                    reply[DNS_HEADER_SIZE..end].make_ascii_lowercase();
+                }
+                let socket = Arc::clone(&socket);
+                tokio::spawn(async move {
+                    tokio::time::sleep(delay).await;
+                    let _ = socket.send_to(&reply, from).await;
+                });
+            }
+        });
+        (addr, seen)
+    }
+
+    /// Names go upstream in random letter case, and the caller gets the
+    /// answer with the name spelled as it asked.
+    #[tokio::test]
+    async fn names_are_sent_in_random_case_and_answered_as_asked() {
+        let (upstream, seen) = recording_upstream(Duration::ZERO, false).await;
+        let resolver = udp_resolver();
+        let name = "abcdefghijklmnop.example.com";
+        let query = builder::build_query(name, RecordType::A, 0x1234);
+        for _ in 0..8 {
+            let answer = resolver
+                .resolve(&query, upstream, Duration::from_secs(3), false)
+                .await
+                .unwrap();
+            assert_eq!(&answer[..query.len()].len(), &query.len());
+            assert_eq!(
+                &answer[DNS_HEADER_SIZE..query.len()],
+                &query[DNS_HEADER_SIZE..]
+            );
+        }
+        let sent: Vec<Vec<u8>> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|q| q[DNS_HEADER_SIZE..].to_vec())
+            .collect();
+        assert!(sent
+            .iter()
+            .all(|q| q.eq_ignore_ascii_case(&query[DNS_HEADER_SIZE..])));
+        let spellings: std::collections::HashSet<_> = sent.iter().collect();
+        // 24 letters: eight lookups with fewer than 4 spellings would mean
+        // the case is not random (chance about 1e-40).
+        assert!(spellings.len() >= 4, "{spellings:?}");
+
+        // Turned off: the name goes as given.
+        let plain = UdpDnsResolver::new(DnsSecurityConfig {
+            randomize_name_case: false,
+            ..Default::default()
+        });
+        seen.lock().unwrap().clear();
+        plain
+            .resolve(&query, upstream, Duration::from_secs(3), false)
+            .await
+            .unwrap();
+        assert_eq!(
+            &seen.lock().unwrap()[0][DNS_HEADER_SIZE..],
+            &query[DNS_HEADER_SIZE..]
+        );
+    }
+
+    /// An answer that does not echo the spelling sent is not accepted.
+    #[tokio::test]
+    async fn an_answer_in_other_case_is_rejected() {
+        let (upstream, _) = recording_upstream(Duration::ZERO, true).await;
+        let query = builder::build_query("abcdefghijklmnop.example.com", RecordType::A, 1);
+        let got = udp_resolver()
+            .resolve(&query, upstream, Duration::from_millis(300), false)
+            .await;
+        // 24 letters all sent in lower case: a 1 in 16 million chance.
+        assert!(matches!(got, Err(DnsError::Timeout)), "{got:?}");
+    }
+
+    /// Regression: every client asking for the same name at once put its own
+    /// query in flight, and a forged answer had that many chances to match.
+    #[tokio::test]
+    async fn identical_lookups_in_progress_share_one_query() {
+        let (upstream, seen) = recording_upstream(Duration::from_millis(200), false).await;
+        let resolver = Arc::new(udp_resolver());
+        let mut lookups = Vec::new();
+        for i in 0..20u16 {
+            let resolver = Arc::clone(&resolver);
+            lookups.push(tokio::spawn(async move {
+                // Same question, each client with its own ID and spelling.
+                let name = if i % 2 == 0 {
+                    "shared.example"
+                } else {
+                    "SHARED.example"
+                };
+                let query = builder::build_query(name, RecordType::A, 1000 + i);
+                let answer = handle_dns_query_with_resolver(
+                    &*resolver,
+                    &query,
+                    &[upstream],
+                    Duration::from_secs(3),
+                    0,
+                    false,
+                )
+                .await
+                .unwrap();
+                assert_eq!(&answer[..2], &query[..2], "the client's own ID");
+                assert_eq!(
+                    &answer[DNS_HEADER_SIZE..query.len()],
+                    &query[DNS_HEADER_SIZE..]
+                );
+                assert_eq!(
+                    crate::dns::wire::extract_ips(&answer, RecordType::A).len(),
+                    1
+                );
+            }));
+        }
+        for lookup in lookups {
+            lookup.await.unwrap();
+        }
+        assert_eq!(seen.lock().unwrap().len(), 1, "one query upstream");
+        assert_eq!(resolver.shared.len(), 0, "nothing left waiting");
+
+        // Another type, or the CD flag, is another lookup.
+        let a = builder::build_query("other.example", RecordType::A, 1);
+        let aaaa = builder::build_query("other.example", RecordType::AAAA, 2);
+        let mut cd = a.clone();
+        cd[3] |= 0x10;
+        seen.lock().unwrap().clear();
+        let ask = |q: Vec<u8>| {
+            let resolver = Arc::clone(&resolver);
+            async move {
+                handle_dns_query_with_resolver(
+                    &*resolver,
+                    &q,
+                    &[upstream],
+                    Duration::from_secs(3),
+                    0,
+                    false,
+                )
+                .await
+            }
+        };
+        let (r1, r2, r3) = tokio::join!(ask(a), ask(aaaa), ask(cd));
+        assert!(r1.is_ok() && r2.is_ok() && r3.is_ok());
+        assert_eq!(seen.lock().unwrap().len(), 3);
+    }
+
+    /// A lookup whose caller goes away does not strand those waiting on it.
+    #[tokio::test]
+    async fn waiters_ask_for_themselves_if_the_first_lookup_is_abandoned() {
+        let (upstream, seen) = recording_upstream(Duration::from_millis(300), false).await;
+        let resolver = Arc::new(udp_resolver());
+        let query = builder::build_query("abandoned.example", RecordType::A, 1);
+        let ask = || {
+            let resolver = Arc::clone(&resolver);
+            let query = query.clone();
+            async move {
+                handle_dns_query_with_resolver(
+                    &*resolver,
+                    &query,
+                    &[upstream],
+                    Duration::from_secs(3),
+                    0,
+                    false,
+                )
+                .await
+            }
+        };
+        let first = tokio::spawn(ask());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let second = tokio::spawn(ask());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        first.abort();
+        assert!(second.await.unwrap().is_ok());
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        assert_eq!(resolver.shared.len(), 0);
     }
 
     // ---------- TCP fallback for truncated answers ----------

@@ -44,6 +44,7 @@ fn test_dns_security_config() -> DnsSecurityConfig {
         verify_upstream_source: true,
         max_tracked_ips: 50000,
         ipv6_subnet_rate_limit: true,
+        randomize_name_case: true,
     }
 }
 
@@ -94,11 +95,13 @@ impl FakeUpstream {
                 reply[3] = 0x80; // recursion available, NOERROR
                                  // A name starting with "big" gets an answer too large for a
                                  // plain 512-byte UDP client; everything else gets one record.
-                let records: u8 = if reply[12..].starts_with(b"\x03big") {
-                    BIG_ANSWER_RECORDS
-                } else {
-                    1
-                };
+                                 // (Names arrive in random letter case, as real ones do.)
+                let records: u8 =
+                    if reply.len() > 16 && reply[12..16].eq_ignore_ascii_case(b"\x03big") {
+                        BIG_ANSWER_RECORDS
+                    } else {
+                        1
+                    };
                 reply[7] = records;
                 for _ in 0..records {
                     reply.extend_from_slice(&[0xc0, 0x0c]); // name: pointer to the question

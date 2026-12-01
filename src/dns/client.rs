@@ -38,7 +38,8 @@ pub enum DnsClient {
         failover: Arc<DnsFailoverConfig>,
         #[allow(dead_code)] // reserved for future per-resolve security checks
         security: Arc<DnsSecurityConfig>,
-        resolver: UdpDnsResolver,
+        /// Boxed: it is far larger than the other variant.
+        resolver: Box<UdpDnsResolver>,
         enable_logging: bool,
     },
     /// Uses the OS resolver via `os_resolve`. The cache is optional — Mode 2
@@ -61,7 +62,7 @@ impl DnsClient {
     ) -> Self {
         // The proxy needs the addresses themselves, so a truncated UDP
         // answer is followed up over TCP.
-        let resolver = UdpDnsResolver::new((*security).clone()).with_tcp_fallback();
+        let resolver = Box::new(UdpDnsResolver::new((*security).clone()).with_tcp_fallback());
         DnsClient::Upstream {
             cache,
             upstreams,
@@ -89,7 +90,7 @@ impl DnsClient {
                 upstreams,
                 failover,
                 security,
-                resolver: resolver.with_breaker(breaker),
+                resolver: Box::new(resolver.with_breaker(breaker)),
                 enable_logging,
             },
             os @ DnsClient::Os { .. } => os,
