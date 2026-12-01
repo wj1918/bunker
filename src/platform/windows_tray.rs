@@ -2,6 +2,7 @@
 //!
 //! Replaces tray-item and winreg crates with direct windows-sys calls.
 
+use super::windows_util::to_wide;
 use std::sync::mpsc;
 
 /// Tray menu messages
@@ -170,10 +171,6 @@ static TRAY_TX: std::sync::Mutex<Option<mpsc::Sender<TrayMessage>>> = std::sync:
 struct TrayState {
     hwnd: isize,
     _thread: std::thread::JoinHandle<()>,
-}
-
-fn to_wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 fn show_context_menu(hwnd: isize) {
@@ -515,20 +512,5 @@ mod tests {
             TrayMessage::Quit => assert!(true),
             _ => panic!("Clone failed"),
         }
-    }
-
-    #[test]
-    fn test_to_wide() {
-        let wide = to_wide("Test");
-        assert_eq!(
-            wide,
-            vec!['T' as u16, 'e' as u16, 's' as u16, 't' as u16, 0]
-        );
-    }
-
-    #[test]
-    fn test_to_wide_empty() {
-        let wide = to_wide("");
-        assert_eq!(wide, vec![0]);
     }
 }

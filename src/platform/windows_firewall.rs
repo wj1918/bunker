@@ -15,6 +15,7 @@
 //! Changing rules needs administrator rights. When the process is not
 //! elevated it relaunches itself through a UAC prompt and waits.
 
+use super::windows_util::{strip_verbatim, to_wide};
 use crate::config::Config;
 use std::ffi::c_void;
 use std::net::{IpAddr, SocketAddr};
@@ -324,15 +325,6 @@ pub fn resolved_exe_path() -> std::io::Result<String> {
     Ok(strip_verbatim(&real.to_string_lossy()))
 }
 
-/// Turn `\\?\C:\x` into `C:\x` and `\\?\UNC\host\share` into `\\host\share`.
-pub fn strip_verbatim(path: &str) -> String {
-    if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{rest}")
-    } else {
-        path.strip_prefix(r"\\?\").unwrap_or(path).to_string()
-    }
-}
-
 // ---- Elevation ----
 
 #[link(name = "advapi32")]
@@ -385,10 +377,6 @@ const SEE_MASK_NOCLOSEPROCESS: u32 = 0x40;
 const SW_HIDE: i32 = 0;
 const INFINITE: u32 = 0xFFFF_FFFF;
 const ERROR_CANCELLED: i32 = 1223;
-
-fn to_wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
 
 pub fn is_elevated() -> bool {
     unsafe {
@@ -1281,16 +1269,6 @@ dns:
         );
         let names = ["a".to_string(), "b".to_string(), "a".to_string()];
         assert_eq!(distinct(&names), ["a", "b"]);
-    }
-
-    #[test]
-    fn strip_verbatim_prefixes() {
-        assert_eq!(strip_verbatim(r"\\?\C:\a\bunker.exe"), r"C:\a\bunker.exe");
-        assert_eq!(
-            strip_verbatim(r"\\?\UNC\host\share\b.exe"),
-            r"\\host\share\b.exe"
-        );
-        assert_eq!(strip_verbatim(r"C:\a\bunker.exe"), r"C:\a\bunker.exe");
     }
 
     #[test]
