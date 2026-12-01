@@ -112,7 +112,9 @@ dns:
 
   cache:
     enabled: true
-    max_entries: 10000
+    max_entries: 10000                # Also sets a size limit: 1 KB per entry
+                                      # (10 MB here). Answers over 4 KB are
+                                      # not cached.
     min_ttl_seconds: 60               # Floor TTL even if DNS says 0
     max_ttl_seconds: 86400            # Ceiling TTL (24h)
 

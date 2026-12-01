@@ -10,7 +10,7 @@ pub mod wire;
 
 #[allow(unused_imports)] // run_dns_server is the legacy wrapper for external callers
 pub use breaker::Breaker;
-pub use cache::DnsCache;
+pub use cache::{CacheKey, DnsCache};
 pub use client::{set_resolver_runtime, DnsClient};
 #[allow(unused_imports)]
 pub use server::{bind_dns_socket, run_dns_server, run_dns_server_on};
@@ -76,9 +76,11 @@ pub async fn os_resolve(
 /// `Some(merged_ips)` only when at least one family has a cached entry
 /// (returning a partial answer is better than ignoring valid cache data).
 async fn cache_lookup_ips(host: &str, cache_arc: &Arc<Mutex<DnsCache>>) -> Option<Vec<IpAddr>> {
-    let cache = cache_arc.lock().await;
-    let a_bytes = cache.get(host, RecordType::A, 0);
-    let aaaa_bytes = cache.get(host, RecordType::AAAA, 0);
+    let a_key = CacheKey::for_host(host, RecordType::A)?;
+    let aaaa_key = CacheKey::for_host(host, RecordType::AAAA)?;
+    let mut cache = cache_arc.lock().await;
+    let a_bytes = cache.get(&a_key);
+    let aaaa_bytes = cache.get(&aaaa_key);
     drop(cache);
 
     if a_bytes.is_none() && aaaa_bytes.is_none() {
@@ -102,9 +104,11 @@ async fn cache_store_ips(host: &str, ips: &[IpAddr], cache_arc: &Arc<Mutex<DnsCa
     // lookup, so the value here is irrelevant for correctness.
     const SYNTH_ID: u16 = 0;
     // A name that is not a valid DNS name has no cache entry to write.
-    let (Some(synth_a_query), Some(synth_aaaa_query)) = (
+    let (Some(synth_a_query), Some(synth_aaaa_query), Some(a_key), Some(aaaa_key)) = (
         builder::try_build_query(host, RecordType::A, SYNTH_ID),
         builder::try_build_query(host, RecordType::AAAA, SYNTH_ID),
+        CacheKey::for_host(host, RecordType::A),
+        CacheKey::for_host(host, RecordType::AAAA),
     ) else {
         return;
     };
@@ -113,8 +117,8 @@ async fn cache_store_ips(host: &str, ips: &[IpAddr], cache_arc: &Arc<Mutex<DnsCa
         builder::build_response_with_ips(&synth_aaaa_query, ips, RecordType::AAAA, 0);
 
     let mut cache = cache_arc.lock().await;
-    cache.put(host, RecordType::A, a_response, 0);
-    cache.put(host, RecordType::AAAA, aaaa_response, 0);
+    cache.put(a_key, a_response, 0);
+    cache.put(aaaa_key, aaaa_response, 0);
 }
 
 #[cfg(test)]
@@ -152,9 +156,9 @@ mod tests {
         assert_eq!(first, second);
 
         // Sanity: cache entries exist for both families.
-        let guard = cache.lock().await;
-        let a_cached = guard.get("localhost", RecordType::A, 0);
-        let aaaa_cached = guard.get("localhost", RecordType::AAAA, 0);
+        let mut guard = cache.lock().await;
+        let a_cached = guard.get(&CacheKey::for_host("localhost", RecordType::A).unwrap());
+        let aaaa_cached = guard.get(&CacheKey::for_host("localhost", RecordType::AAAA).unwrap());
         assert!(
             a_cached.is_some() || aaaa_cached.is_some(),
             "at least one family should be cached after resolution"

@@ -537,6 +537,59 @@ pub fn is_response(buf: &[u8]) -> bool {
     buf.len() >= HEADER_SIZE && u16::from_be_bytes([buf[2], buf[3]]) & FLAG_QR != 0
 }
 
+/// The first question of `msg`, written out in full (no compression
+/// pointer, which is the only sensible form for the first name in a
+/// message): where its name ends, then its QTYPE and QCLASS. `None` if the
+/// message has no question or it is not in that form.
+pub fn first_question(msg: &[u8]) -> Option<(usize, u16, u16)> {
+    if msg.len() < HEADER_SIZE || u16::from_be_bytes([msg[4], msg[5]]) == 0 {
+        return None;
+    }
+    let mut pos = HEADER_SIZE;
+    loop {
+        let len = usize::from(*msg.get(pos)?);
+        if len == 0 {
+            break;
+        }
+        if len > MAX_LABEL_LEN {
+            return None; // a pointer, or a reserved label type
+        }
+        pos += 1 + len;
+        if pos - HEADER_SIZE > MAX_HOSTNAME_LEN {
+            return None;
+        }
+    }
+    let name_end = pos + 1;
+    let fixed = msg.get(name_end..name_end + 4)?;
+    Some((
+        name_end,
+        u16::from_be_bytes([fixed[0], fixed[1]]),
+        u16::from_be_bytes([fixed[2], fixed[3]]),
+    ))
+}
+
+/// A stored answer (from the cache, or fetched for another client asking
+/// the same question) made into the answer to `query`: its transaction ID,
+/// and its question as the client spelled it. Names match without regard to
+/// letter case, so the stored one may be spelled differently, and a client
+/// that varies the case of its queries (as resolvers do, to make forged
+/// answers harder) rejects an answer that does not echo its own.
+pub fn answer_for(query: &[u8], stored: &[u8]) -> Vec<u8> {
+    let mut out = stored.to_vec();
+    if out.len() < HEADER_SIZE || query.len() < HEADER_SIZE {
+        return out;
+    }
+    out[..2].copy_from_slice(&query[..2]);
+    if let (Some((q_end, ..)), Some((s_end, ..))) = (first_question(query), first_question(&out)) {
+        if q_end == s_end
+            && query[HEADER_SIZE..q_end].eq_ignore_ascii_case(&out[HEADER_SIZE..s_end])
+        {
+            out[HEADER_SIZE..s_end].copy_from_slice(&query[HEADER_SIZE..q_end]);
+        }
+    }
+    out
+}
+
 /// Create an error response from a query
 ///
 /// Takes the original query bytes and returns a response with the specified error code.
@@ -1170,6 +1223,46 @@ mod tests {
         assert_eq!(encode_host("."), Some(vec![0]));
         assert_eq!(encode_host("a.b."), encode_host("a.b"));
         assert_eq!(encode_host("a.b").unwrap(), b"\x01a\x01b\x00");
+    }
+
+    /// A stored answer is given the asking client's ID and its spelling of
+    /// the name: a client that varies letter case rejects any other echo.
+    #[test]
+    fn answer_for_echoes_the_clients_id_and_spelling() {
+        let stored = builder::build_response(
+            "www.example.com",
+            "192.0.2.1",
+            0x1111,
+            60,
+            ResponseCode::NoError,
+        );
+        let query = builder::build_query("wWw.ExAmple.COM", RecordType::A, 0x2222);
+        let answer = answer_for(&query, &stored);
+        assert_eq!(&answer[..2], &[0x22, 0x22]);
+        assert_eq!(DnsQuery::parse(&query).unwrap().qname_end(), {
+            let (end, ..) = first_question(&answer).unwrap();
+            end + 4
+        });
+        assert_eq!(&answer[12..query.len()], &query[12..]);
+        assert_eq!(&answer[query.len()..], &stored[query.len()..]);
+
+        // Another name entirely: only the ID is changed.
+        let other = builder::build_query("other.example", RecordType::A, 0x3333);
+        let answer = answer_for(&other, &stored);
+        assert_eq!(&answer[2..], &stored[2..]);
+    }
+
+    #[test]
+    fn first_question_needs_a_name_written_out() {
+        let query = builder::build_query("a.example", RecordType::AAAA, 1);
+        assert_eq!(first_question(&query), Some((query.len() - 4, 28, 1)));
+        let mut pointer = query[..12].to_vec();
+        pointer.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1]);
+        assert_eq!(first_question(&pointer), None);
+        let mut no_question = query.clone();
+        no_question[5] = 0;
+        assert_eq!(first_question(&no_question), None);
+        assert_eq!(first_question(&query[..query.len() - 1]), None);
     }
 
     #[test]

@@ -2,11 +2,11 @@
 
 use crate::config::{DnsCacheConfig, DnsFailoverConfig, DnsSecurityConfig, LoggingConfig};
 use crate::dns::breaker::Breaker;
-use crate::dns::cache::DnsCache;
+use crate::dns::cache::{CacheKey, DnsCache};
 use crate::dns::resolver::{DnsResolver, UdpDnsResolver};
 use crate::dns::validation::{create_dns_error_response, validate_dns_query};
 use crate::dns::wire::{
-    builder, fit_for_udp, is_truncated, DnsQuery, DnsResponse, RecordType, ResponseCode,
+    answer_for, builder, fit_for_udp, is_truncated, DnsQuery, DnsResponse, RecordType, ResponseCode,
 };
 use crate::error::DnsError;
 use crate::security::{is_source_ip_allowed, DnsRateLimiter};
@@ -628,10 +628,13 @@ pub async fn handle_dns_query<R: DnsResolver>(
             .ok_or_else(|| "Failed to create error response".into());
     }
 
-    // Check cache first
-    {
-        let cache_guard = cache.lock().await;
-        if let Some(cached_response) = cache_guard.get(&query_name, query_type, id) {
+    // Check cache first. A question in an unusual form (a compression
+    // pointer, say) has no key and is simply not cached.
+    let key = CacheKey::for_query(query_buf);
+    if let Some(key) = &key {
+        let cached = cache.lock().await.get(key);
+        if let Some(cached) = cached {
+            let cached_response = answer_for(query_buf, &cached);
             if enable_logging {
                 debug!(
                     name = %crate::helpers::Escaped(&query_name),
@@ -679,19 +682,15 @@ pub async fn handle_dns_query<R: DnsResolver>(
 
                 // Only cache successful responses with answers
                 // (A truncated answer is incomplete by definition: not cached.)
-                if response.response_code() == ResponseCode::NoError
-                    && answer_count > 0
-                    && !is_truncated(&response_buf)
-                {
+                if let Some(key) = key.filter(|_| {
+                    response.response_code() == ResponseCode::NoError
+                        && answer_count > 0
+                        && !is_truncated(&response_buf)
+                }) {
                     let min_ttl = response.min_ttl();
 
                     let mut cache_guard = cache.lock().await;
-                    cache_guard.put(
-                        &query_name,
-                        query_type,
-                        response_buf.clone(),
-                        min_ttl as u64,
-                    );
+                    cache_guard.put(key, response_buf.clone(), min_ttl as u64);
                     if enable_logging {
                         debug!(
                             name = %crate::helpers::Escaped(&query_name),
@@ -711,24 +710,25 @@ pub async fn handle_dns_query<R: DnsResolver>(
             let not_asked = matches!(e, DnsError::UpstreamsNotAnswering);
 
             // All upstreams failed - try serve stale if enabled
-            if failover.serve_stale {
-                let cache_guard = cache.lock().await;
-                if let Some(stale_response) = cache_guard.get_stale(&query_name, query_type, id) {
-                    if enable_logging && not_asked {
-                        debug!(
-                            name = %crate::helpers::Escaped(&query_name),
-                            qtype = %query_type,
-                            "DNS serving stale cache (upstreams not answering)"
-                        );
-                    } else if enable_logging {
-                        warn!(
-                            name = %crate::helpers::Escaped(&query_name),
-                            qtype = %query_type,
-                            "DNS serving stale cache (upstreams failed)"
-                        );
-                    }
-                    return Ok(stale_response);
+            let stale = match (&key, failover.serve_stale) {
+                (Some(key), true) => cache.lock().await.get_stale(key),
+                _ => None,
+            };
+            if let Some(stale) = stale {
+                if enable_logging && not_asked {
+                    debug!(
+                        name = %crate::helpers::Escaped(&query_name),
+                        qtype = %query_type,
+                        "DNS serving stale cache (upstreams not answering)"
+                    );
+                } else if enable_logging {
+                    warn!(
+                        name = %crate::helpers::Escaped(&query_name),
+                        qtype = %query_type,
+                        "DNS serving stale cache (upstreams failed)"
+                    );
                 }
+                return Ok(answer_for(query_buf, &stale));
             }
 
             if not_asked {
@@ -834,14 +834,15 @@ pub async fn handle_dns_query_os(
     // Cache check — uses the same shared Arc<Mutex<DnsCache>> the proxy's
     // DnsClient::Os also writes to, so a proxy lookup warms the LAN-side
     // response and vice versa.
-    {
-        let cache_guard = cache.lock().await;
-        if let Some(cached) = cache_guard.get(&query_name, query_type, id) {
+    let key = CacheKey::for_query(query_buf);
+    if let Some(key) = &key {
+        let cached = cache.lock().await.get(key);
+        if let Some(cached) = cached {
             if enable_logging {
                 debug!(name = %crate::helpers::Escaped(&query_name), qtype = %query_type, client = %client,
                        "DNS cache hit (os-resolver mode)");
             }
-            return Ok(cached);
+            return Ok(answer_for(query_buf, &cached));
         }
     }
 
@@ -858,15 +859,17 @@ pub async fn handle_dns_query_os(
                 warn!(name = %crate::helpers::Escaped(&query_name), client = %client, error = %e,
                       "DNS os-resolver lookup failed");
             }
-            let cache_guard = cache.lock().await;
-            if let Some(stale) = cache_guard.get_stale(&query_name, query_type, id) {
+            let stale = match &key {
+                Some(key) => cache.lock().await.get_stale(key),
+                None => None,
+            };
+            if let Some(stale) = stale {
                 if enable_logging {
                     warn!(name = %crate::helpers::Escaped(&query_name), qtype = %query_type,
                           "DNS serving stale cache (os-resolver lookup failed)");
                 }
-                return Ok(stale);
+                return Ok(answer_for(query_buf, &stale));
             }
-            drop(cache_guard);
             return create_dns_error_response(query_buf, ResponseCode::NxDomain)
                 .ok_or_else(|| "Failed to create NXDOMAIN response".into());
         }
@@ -885,9 +888,8 @@ pub async fn handle_dns_query_os(
 
     // Cache the response. TTL=0 → DnsCache::put's clamp raises it to
     // min_ttl_seconds.
-    {
-        let mut cache_guard = cache.lock().await;
-        cache_guard.put(&query_name, query_type, response.clone(), 0);
+    if let Some(key) = key {
+        cache.lock().await.put(key, response.clone(), 0);
     }
 
     Ok(response)
@@ -1158,7 +1160,11 @@ mod tests {
         let cache = Arc::new(Mutex::new(DnsCache::new(test_cache_config())));
         {
             let mut cache_guard = cache.lock().await;
-            cache_guard.put("cached.example.com.", RecordType::A, response.clone(), 300);
+            cache_guard.put(
+                CacheKey::for_host("cached.example.com.", RecordType::A).unwrap(),
+                response.clone(),
+                300,
+            );
         }
 
         let resolver = MockDnsResolver::always_fail(); // Should never be called
@@ -1246,8 +1252,7 @@ mod tests {
             let mut cache_guard = cache.lock().await;
             // Store with TTL 0 so it becomes stale immediately
             cache_guard.put(
-                "stale.example.com.",
-                RecordType::A,
+                CacheKey::for_host("stale.example.com.", RecordType::A).unwrap(),
                 stale_response.clone(),
                 0,
             );
@@ -1476,7 +1481,11 @@ mod tests {
         let cache = Arc::new(Mutex::new(DnsCache::new(test_cache_config())));
         {
             let mut cache_guard = cache.lock().await;
-            cache_guard.put("cached-log.example.com.", RecordType::A, response, 300);
+            cache_guard.put(
+                CacheKey::for_host("cached-log.example.com.", RecordType::A).unwrap(),
+                response,
+                300,
+            );
         }
 
         let resolver = MockDnsResolver::always_fail();
@@ -1597,7 +1606,11 @@ mod tests {
         let cache = Arc::new(Mutex::new(DnsCache::new(cache_config)));
         {
             let mut cache_guard = cache.lock().await;
-            cache_guard.put("stale-log.example.com.", RecordType::A, stale_response, 0);
+            cache_guard.put(
+                CacheKey::for_host("stale-log.example.com.", RecordType::A).unwrap(),
+                stale_response,
+                0,
+            );
         }
 
         let resolver = MockDnsResolver::always_fail();
@@ -1726,8 +1739,8 @@ mod tests {
             .unwrap();
 
         // Cache entry should now exist for ("localhost.", A).
-        let guard = cache.lock().await;
-        let cached = guard.get("localhost.", RecordType::A, 0x4005);
+        let mut guard = cache.lock().await;
+        let cached = guard.get(&CacheKey::for_host("localhost.", RecordType::A).unwrap());
         assert!(
             cached.is_some(),
             "first os_handler call should populate the cache"
