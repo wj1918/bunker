@@ -1,0 +1,17 @@
+# Link the C runtime statically on Windows (MSVC).
+#
+# `bunker --firewall` relaunches bunker.exe with administrator rights, and
+# Windows resolves a program's imports from its own folder first. The
+# dynamically linked runtime (VCRUNTIME140.dll and friends) is not a KnownDLL,
+# so a copy planted beside bunker.exe would run elevated. Linked statically,
+# there is no such import. It also removes the undeclared dependency on the
+# VC++ Redistributable: without it installed, Bunker failed to start with
+# "VCRUNTIME140.dll was not found".
+#
+# The remaining system DLLs (bcrypt, iphlpapi, ...) are limited to System32 by
+# /DEPENDENTLOADFLAG, set in build.rs.
+#
+# Note: a RUSTFLAGS environment variable replaces these flags instead of
+# adding to them, so release builds must not set one.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]
