@@ -804,6 +804,21 @@ fn distinct(names: &[String]) -> Vec<&str> {
     seen
 }
 
+/// `rules` with the same state and name listed once, with how many there
+/// are, in first-seen order. Windows' "Allow access" prompt makes a TCP and
+/// a UDP rule of the same name, which `status` listed twice.
+fn grouped(rules: &[FoundRule]) -> Vec<(&'static str, &str, usize)> {
+    let mut groups: Vec<(&'static str, &str, usize)> = Vec::new();
+    for rule in rules {
+        let key = (rule.describe(), rule.name.as_str());
+        match groups.iter_mut().find(|g| (g.0, g.1) == key) {
+            Some(group) => group.2 += 1,
+            None => groups.push((key.0, key.1, 1)),
+        }
+    }
+    groups
+}
+
 /// Delete the rules bound to this executable that Bunker does not manage.
 fn delete_others(program: &str) {
     for name in distinct(&other_rules(program).names()) {
@@ -871,8 +886,13 @@ fn print_status(rules: &[RuleSpec], program: &str) -> bool {
     if !others.is_empty() {
         println!("Other rules for this bunker.exe, not managed by Bunker:");
         for (dir, list) in [("in ", &others.inbound), ("out", &others.outbound)] {
-            for rule in list {
-                println!("  [{:<10}] {dir}  {}", rule.describe(), rule.name);
+            for (state, name, count) in grouped(list) {
+                let times = if count > 1 {
+                    format!(" ({count} rules)")
+                } else {
+                    String::new()
+                };
+                println!("  [{state:<10}] {dir}  {name}{times}");
             }
         }
         if others.open_inbound() {
@@ -1519,6 +1539,31 @@ dns:
         );
         let names = ["a".to_string(), "b".to_string(), "a".to_string()];
         assert_eq!(distinct(&names), ["a", "b"]);
+    }
+
+    #[test]
+    fn status_lists_each_other_rule_once() {
+        let rule = |name: &str, allows: bool| FoundRule {
+            name: name.to_string(),
+            enabled: Some(true),
+            allows: Some(allows),
+        };
+        // The TCP and UDP pair from the "Allow access" prompt, and a block
+        // rule of the same name.
+        let rules = [
+            rule("bunker.exe", true),
+            rule("bunker.exe", true),
+            rule("bunker.exe", false),
+            rule("mine", true),
+        ];
+        assert_eq!(
+            grouped(&rules),
+            [
+                ("allows", "bunker.exe", 2),
+                ("blocks", "bunker.exe", 1),
+                ("allows", "mine", 1),
+            ]
+        );
     }
 
     #[test]
