@@ -221,7 +221,7 @@ Each such test also makes Bunker reopen its connections to the upstreams (at mos
 
 **Log format.** `logging.format` (`text` or `json`) applies to the console and to the log file. To use a different format for the file only, set `format` inside the `file:` block. Up to 0.1.5 the log file was always JSON, whatever `logging.format` said; if something reads your log file as JSON and your config has `format: text`, add `format: json` under `file:`.
 
-**Config is checked at startup.** Bunker refuses to start, with a message naming the problem, if `allowed_source_ips` contains an entry that is not an IP address or CIDR block, or if `listen` or a DNS upstream is not `ip:port` (hostnames are not accepted there). It prints a warning, but still starts, if a listener is reachable from other machines while `allowed_source_ips` is empty — that combination is an open proxy and an open DNS resolver.
+**Config is checked at startup.** Bunker refuses to start, with a message naming the problem, if `allowed_source_ips` contains an entry that is not an IP address or CIDR block, or if `listen` or a DNS upstream is not `ip:port` (hostnames are not accepted there), or if `dns.security.max_qps` is 0 while the DNS rate limit is on (to turn the limit off, set `rate_limit_enabled: false`). A `dns:` block without `listen` listens on `127.0.0.1:53` only, as in the template. It prints a warning, but still starts, if a listener is reachable from other machines while `allowed_source_ips` is empty — that combination is an open proxy and an open DNS resolver.
 
 ### Step 3: Windows Firewall
 
