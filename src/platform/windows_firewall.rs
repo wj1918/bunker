@@ -119,26 +119,65 @@ fn inbound_reach(listen: &str, allowed: &[String]) -> Option<(u16, Option<IpAddr
         return Some((addr.port(), local_ip, Vec::new()));
     }
 
-    let entry_ip = |entry: &str| entry.split('/').next()?.parse::<IpAddr>().ok();
     // A listener on `::` may take IPv4 clients too; any other address takes
     // only its own family, and netsh rejects a rule that mixes them.
     let dual_stack = ip.is_unspecified() && ip.is_ipv6();
-    let remote: Vec<String> = allowed
+    let usable: Vec<(IpAddr, u8)> = allowed
         .iter()
-        .filter(|entry| {
-            entry_ip(entry)
-                .is_some_and(|e| !e.is_loopback() && (dual_stack || e.is_ipv4() == ip.is_ipv4()))
-        })
-        .cloned()
+        .filter_map(|entry| normalize_entry(entry))
+        .filter(|(net, _)| !net.is_loopback() && (dual_stack || net.is_ipv4() == ip.is_ipv4()))
         .collect();
-    if remote.is_empty() {
+    if usable.is_empty() {
         return None;
     }
     // An "everything" entry makes the list pointless, and netsh spells it `any`.
-    if remote.iter().any(|entry| entry.ends_with("/0")) {
+    if usable.iter().any(|(_, prefix)| *prefix == 0) {
         return Some((addr.port(), local_ip, Vec::new()));
     }
+    let mut remote: Vec<String> = Vec::new();
+    for (net, prefix) in usable {
+        let full = if net.is_ipv4() { 32 } else { 128 };
+        let entry = if prefix == full {
+            net.to_string()
+        } else {
+            format!("{net}/{prefix}")
+        };
+        if !remote.contains(&entry) {
+            remote.push(entry);
+        }
+    }
     Some((addr.port(), local_ip, remote))
+}
+
+/// An `allowed_source_ips` entry as its network address and prefix length,
+/// or `None` if it is not an address or CIDR block.
+///
+/// The config reads prefixes as numbers, so it takes spellings such as
+/// `/024`, `/+24` or `/00`, and blocks with host bits set
+/// (`192.168.1.7/24`). netsh may read those differently or refuse them, so
+/// it gets one plain spelling of the same block.
+fn normalize_entry(entry: &str) -> Option<(IpAddr, u8)> {
+    let (addr, prefix) = match entry.trim().split_once('/') {
+        Some((addr, prefix)) => (addr, Some(prefix)),
+        None => (entry.trim(), None),
+    };
+    let ip: IpAddr = addr.parse().ok()?;
+    let full: u8 = if ip.is_ipv4() { 32 } else { 128 };
+    let prefix = match prefix {
+        Some(p) => p.parse::<u8>().ok().filter(|p| *p <= full)?,
+        None => full,
+    };
+    let net = match ip {
+        IpAddr::V4(v4) => {
+            let mask = u32::MAX.checked_shl(u32::from(32 - prefix)).unwrap_or(0);
+            IpAddr::from(std::net::Ipv4Addr::from(u32::from(v4) & mask))
+        }
+        IpAddr::V6(v6) => {
+            let mask = u128::MAX.checked_shl(u32::from(128 - prefix)).unwrap_or(0);
+            IpAddr::from(std::net::Ipv6Addr::from(u128::from(v6) & mask))
+        }
+    };
+    Some((net, prefix))
 }
 
 /// The rules this config needs, bound to `program`.
@@ -220,10 +259,15 @@ pub fn fingerprint(rule: &RuleSpec) -> String {
 }
 
 /// The `netsh` command line that creates `rule`.
-pub fn netsh_add_command(rule: &RuleSpec) -> String {
+#[cfg(test)]
+fn netsh_add_command(rule: &RuleSpec) -> String {
+    netsh_add_command_named(rule, rule.name)
+}
+
+/// The `netsh` command line that creates `rule` under the name `name`.
+fn netsh_add_command_named(rule: &RuleSpec, name: &str) -> String {
     format!(
-        "advfirewall firewall add rule name=\"{}\" description=\"{MANAGED_MARK} (id {})\" {}",
-        rule.name,
+        "advfirewall firewall add rule name=\"{name}\" description=\"{MANAGED_MARK} (id {})\" {}",
         fingerprint(rule),
         rule_settings(rule)
     )
@@ -440,18 +484,73 @@ fn delete_all() {
     }
 }
 
-fn apply_add(rules: &[RuleSpec]) -> Result<(), String> {
+/// Delete rules an interrupted `add` left under their pending name.
+fn delete_pending() {
+    for name in RULE_NAMES {
+        let _ = run_netsh(&netsh_delete_command(&pending_name(name)));
+    }
+}
+
+fn remove_all() {
     delete_all();
+    delete_pending();
+}
+
+/// The name a new rule has between being created and replacing the old one.
+fn pending_name(name: &str) -> String {
+    format!("{name} (pending)")
+}
+
+/// Whether `name` is one of Bunker's rules, or one on its way to becoming one.
+fn is_own_rule_name(name: &str) -> bool {
+    let base = name.strip_suffix(" (pending)").unwrap_or(name);
+    RULE_NAMES.contains(&base)
+}
+
+fn netsh_rename_command(from: &str, to: &str) -> String {
+    format!("advfirewall firewall set rule name=\"{from}\" new name=\"{to}\"")
+}
+
+/// Replace Bunker's rules with `rules`.
+///
+/// The new rules are created under a pending name first, and the old ones
+/// are deleted only once all of them exist. Deleting first, as before, left
+/// fewer rules than there had been when netsh then refused one.
+fn apply_add(rules: &[RuleSpec]) -> Result<(), String> {
+    // Left over from an earlier run that stopped half-way.
+    delete_pending();
     for rule in rules {
-        let (ok, output) =
-            run_netsh(&netsh_add_command(rule)).map_err(|e| format!("could not run netsh: {e}"))?;
-        if !ok {
-            return Err(format!(
+        let command = netsh_add_command_named(rule, &pending_name(rule.name));
+        let refused = match run_netsh(&command) {
+            Ok((true, _)) => None,
+            Ok((false, output)) => Some(format!(
                 "netsh refused rule \"{}\": {}",
                 rule.name,
                 output.trim()
+            )),
+            Err(e) => Some(format!("could not run netsh: {e}")),
+        };
+        if let Some(problem) = refused {
+            delete_pending();
+            return Err(format!(
+                "{problem}\nThe existing rules were left as they were."
             ));
         }
+    }
+    delete_all();
+    let mut failed = Vec::new();
+    for rule in rules {
+        let renamed = run_netsh(&netsh_rename_command(&pending_name(rule.name), rule.name));
+        if !matches!(renamed, Ok((true, _))) {
+            failed.push(rule.name);
+        }
+    }
+    if !failed.is_empty() {
+        // The rules exist and work, under their pending names.
+        return Err(format!(
+            "could not rename the new rules into place: {}; run `bunker --firewall add` again",
+            failed.join(", ")
+        ));
     }
     Ok(())
 }
@@ -501,7 +600,7 @@ fn english_field<'a>(line: &'a str, label: &str) -> Option<&'a str> {
 fn other_rules_in(dump: &str, program: &str) -> Vec<FoundRule> {
     rules_for_program_in(dump, program)
         .into_iter()
-        .filter(|rule| !RULE_NAMES.contains(&rule.name.as_str()))
+        .filter(|rule| !is_own_rule_name(&rule.name))
         .collect()
 }
 
@@ -793,7 +892,7 @@ pub fn run(
     if is_elevated() {
         match action {
             Action::Add => apply_add(rules.as_deref().ok_or("no config loaded")?)?,
-            Action::Remove => delete_all(),
+            Action::Remove => remove_all(),
             Action::RemoveOthers => delete_others(&program),
             Action::Status => unreachable!(),
         }
@@ -1044,6 +1143,57 @@ dns:
         let allowed = ["0.0.0.0/0".to_string()];
         let (_, _, remote) = inbound_reach("192.168.1.1:8080", &allowed).unwrap();
         assert!(remote.is_empty());
+    }
+
+    /// Regression: entries went to netsh as written, so `/024`, `/+24`,
+    /// `/00` and blocks with host bits set reached it unnormalised.
+    #[test]
+    fn allowlist_entries_get_one_spelling() {
+        let allowed: Vec<String> = [
+            "192.168.1.7/24",
+            "192.168.1.0/+24",
+            "10.0.0.5/32",
+            "10.1.0.0/016",
+            "fd00::1/8",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let (_, _, remote) = inbound_reach("[::]:8080", &allowed).unwrap();
+        assert_eq!(
+            remote,
+            ["192.168.1.0/24", "10.0.0.5", "10.1.0.0/16", "fd00::/8"]
+        );
+
+        let (_, _, remote) =
+            inbound_reach("192.168.1.1:8080", &["0.0.0.0/00".to_string()]).unwrap();
+        assert!(remote.is_empty());
+        // Loopback blocks, however spelled, are still left out.
+        assert_eq!(
+            inbound_reach("192.168.1.1:8080", &["127.1.2.3/8".to_string()]),
+            None
+        );
+        assert_eq!(normalize_entry("10.0.0.0/33"), None);
+        assert_eq!(normalize_entry("10.0.0.0/-1"), None);
+        assert_eq!(normalize_entry("nonsense"), None);
+    }
+
+    #[test]
+    fn new_rules_are_made_under_a_pending_name() {
+        let rule = &plan_rules(&lan_config(), EXE)[0];
+        let command = netsh_add_command_named(rule, &pending_name(rule.name));
+        assert!(command
+            .starts_with("advfirewall firewall add rule name=\"Bunker HTTP Proxy (pending)\" "));
+        assert!(command.contains(&fingerprint(rule)));
+        assert_eq!(
+            netsh_rename_command("Bunker HTTP Proxy (pending)", "Bunker HTTP Proxy"),
+            "advfirewall firewall set rule name=\"Bunker HTTP Proxy (pending)\" \
+             new name=\"Bunker HTTP Proxy\""
+        );
+        // A pending rule left behind is Bunker's, not someone else's.
+        assert!(is_own_rule_name("Bunker outbound (pending)"));
+        assert!(is_own_rule_name("Bunker outbound"));
+        assert!(!is_own_rule_name("bunker.exe (pending)"));
     }
 
     #[test]
