@@ -59,9 +59,12 @@ notepad "$env:USERPROFILE\.bunker\config.yaml"
 
 **Option C: Download from [GitHub Releases](https://github.com/wj1918/bunker/releases)**
 
+Install into a folder only you can write to. `%LOCALAPPDATA%\Programs` is one: it lives in your profile, where other users have no access. Avoid a new folder at the top of the drive, such as `C:\Bunker`. By default every signed-in user may modify a folder created there. Anyone could then replace `bunker.exe`, which your startup entry runs at sign-in. They could also plant a DLL beside it, which would run with administrator rights the next time you approve the UAC prompt for `bunker --firewall`.
+
 ```powershell
-mkdir C:\Bunker
-cd C:\Bunker
+$dir = "$env:LOCALAPPDATA\Programs\Bunker"
+New-Item -ItemType Directory $dir -Force
+cd $dir
 
 # Download the latest release
 $VERSION = "v0.1.5"
@@ -84,6 +87,14 @@ Remove-Item bunker.zip
 
 The zip contains `bunker.exe` and `README.md`. Run `bunker --init` to create `%USERPROFILE%\.bunker\config.yaml` from the embedded default template.
 
+If you already installed into `C:\Bunker`, move it, or restrict the folder so only administrators can change it. Run this in **PowerShell as Administrator**:
+
+```powershell
+icacls C:\Bunker /inheritance:r /grant:r "Administrators:(OI)(CI)F" "SYSTEM:(OI)(CI)F" "${env:USERNAME}:(OI)(CI)RX"
+```
+
+After that, Bunker can no longer write logs inside `C:\Bunker`, so keep `log_dir` elsewhere (see below).
+
 **Option D: Build from source**
 
 ```powershell
@@ -91,8 +102,9 @@ git clone https://github.com/wj1918/bunker.git
 cd bunker
 cargo build --release
 
-mkdir C:\Bunker
-copy target\release\bunker.exe C:\Bunker\
+$dir = "$env:LOCALAPPDATA\Programs\Bunker"
+New-Item -ItemType Directory $dir -Force
+copy target\release\bunker.exe $dir
 ```
 
 On **Linux**, build with the `engine-uring` feature to use the `io_uring`
@@ -189,9 +201,10 @@ logging:
   # them. Use "debug" to record every request.
   level: info
   format: text
-  # Create the log_dir before first run: New-Item -ItemType Directory C:\Bunker\logs -Force
+  # Create the log_dir before first run:
+  #   New-Item -ItemType Directory "$env:USERPROFILE\.bunker\logs" -Force
   file:
-    log_dir: "C:\\Bunker\\logs"
+    log_dir: "C:\\Users\\you\\.bunker\\logs"
     rotation: daily
     max_age_days: 7
     compress: true
@@ -265,7 +278,7 @@ New-NetFirewallRule -DisplayName "Bunker DNS Server (TCP)" `
 
 # Only if your host blocks outbound traffic by default
 New-NetFirewallRule -DisplayName "Bunker outbound" `
-    -Direction Outbound -Program "C:\Bunker\bunker.exe" -Action Allow
+    -Direction Outbound -Program "$env:LOCALAPPDATA\Programs\Bunker\bunker.exe" -Action Allow
 ```
 
 ### Step 4: Run Bunker
@@ -615,7 +628,7 @@ The isolated zone is a separate broadcast domain: a dedicated unmanaged switch, 
 **Why this layout:**
 - **Lab / IoT containment** — noisy or untrusted devices can still reach package mirrors, Git, container registries, and DNS, but only via Bunker, which logs every request and enforces the allowlist plus rate limit.
 - **No accidental WAN exposure** — devices without a default route can't be reached by, and can't reach, anything off the isolated subnet directly. The only listener that talks to both sides is Bunker.
-- **Auditable egress** — everything Bunker refuses or fails to deliver (blocked targets, rate limiting, malformed requests, unreachable upstreams) is logged at the default level in `C:\Bunker\logs\`. To record every request, allowed ones included, set `logging.log_requests: true` and `logging.level: debug`; per-request lines are written at DEBUG.
+- **Auditable egress** — everything Bunker refuses or fails to deliver (blocked targets, rate limiting, malformed requests, unreachable upstreams) is logged at the default level in the `log_dir` folder. To record every request, allowed ones included, set `logging.log_requests: true` and `logging.level: debug`; per-request lines are written at DEBUG.
 
 **Bunker `%USERPROFILE%\.bunker\config.yaml` (excerpt):**
 
