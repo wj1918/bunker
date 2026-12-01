@@ -276,19 +276,25 @@ If Windows Firewall blocks outbound traffic by default and no outbound rule cove
 `--firewall` and `--startup` are new after 0.1.5. On 0.1.5, create the rules by hand in **PowerShell as Administrator**, and use `--install` / `--uninstall` for startup:
 
 ```powershell
-New-NetFirewallRule -DisplayName "Bunker HTTP Proxy" `
+# Set these to your bunker.exe and your allowed_source_ips
+$exe = "$env:LOCALAPPDATA\Programs\Bunker\bunker.exe"
+$from = "192.168.1.0/24"
+
+New-NetFirewallRule -DisplayName "Bunker HTTP Proxy" -Program $exe -RemoteAddress $from `
     -Direction Inbound -Protocol TCP -LocalPort 8080 -Action Allow
 
 # Only if using the DNS feature
-New-NetFirewallRule -DisplayName "Bunker DNS Server" `
+New-NetFirewallRule -DisplayName "Bunker DNS Server" -Program $exe -RemoteAddress $from `
     -Direction Inbound -Protocol UDP -LocalPort 53 -Action Allow
-New-NetFirewallRule -DisplayName "Bunker DNS Server (TCP)" `
+New-NetFirewallRule -DisplayName "Bunker DNS Server (TCP)" -Program $exe -RemoteAddress $from `
     -Direction Inbound -Protocol TCP -LocalPort 53 -Action Allow
 
 # Only if your host blocks outbound traffic by default
-New-NetFirewallRule -DisplayName "Bunker outbound" `
-    -Direction Outbound -Program "$env:LOCALAPPDATA\Programs\Bunker\bunker.exe" -Action Allow
+New-NetFirewallRule -DisplayName "Bunker outbound" -Program $exe `
+    -Direction Outbound -Action Allow
 ```
+
+`-Program` limits each rule to `bunker.exe`, and `-RemoteAddress` to your clients. Without them, the rules open ports 8080 and 53 to every program on the machine and every host that can reach it.
 
 ### Step 4: Run Bunker
 
