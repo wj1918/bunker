@@ -8,11 +8,14 @@ use std::io::{self, BufReader, BufWriter};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
+use tracing::Subscriber;
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_appender::rolling::{RollingFileAppender, Rotation};
+use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::util::SubscriberInitExt;
-use tracing_subscriber::{fmt, EnvFilter};
+use tracing_subscriber::{fmt, EnvFilter, Layer};
 
 /// Guard that must be kept alive for the duration of the program.
 /// When dropped, flushes and closes the file writer.
@@ -82,46 +85,49 @@ pub fn init_logging(config: &LoggingConfig) -> LogGuard {
         EnvFilter::new(fallback)
     };
 
-    match (&config.format, &config.file) {
-        // Text to stdout only
-        (LogFormat::Text, None) => {
-            tracing_subscriber::registry()
-                .with(env_filter)
-                .with(fmt::layer().with_writer(io::stdout))
-                .init();
-            LogGuard { _file_guard: None }
-        }
-
-        // JSON to stdout only
-        (LogFormat::Json, None) => {
-            tracing_subscriber::registry()
-                .with(env_filter)
-                .with(fmt::layer().json().with_writer(io::stdout))
-                .init();
-            LogGuard { _file_guard: None }
-        }
-
-        // Text to stdout + JSON to file
-        (LogFormat::Text, Some(file_config)) => {
+    // The console uses `logging.format`. The file uses `logging.file.format`
+    // when set, and otherwise the same format as the console.
+    let (file_layer, guard) = match &config.file {
+        Some(file_config) => {
             let (file_writer, guard) = create_file_writer(file_config);
-            tracing_subscriber::registry()
-                .with(env_filter)
-                .with(fmt::layer().with_writer(io::stdout))
-                .with(fmt::layer().json().with_writer(file_writer))
-                .init();
-            LogGuard::holding(Some(guard))
+            let layer = format_layer(&config.file_format(), file_writer, Target::File);
+            (Some(layer), Some(guard))
         }
+        None => (None, None),
+    };
 
-        // JSON to stdout + JSON to file
-        (LogFormat::Json, Some(file_config)) => {
-            let (file_writer, guard) = create_file_writer(file_config);
-            tracing_subscriber::registry()
-                .with(env_filter)
-                .with(fmt::layer().json().with_writer(io::stdout))
-                .with(fmt::layer().json().with_writer(file_writer))
-                .init();
-            LogGuard::holding(Some(guard))
+    tracing_subscriber::registry()
+        .with(env_filter)
+        .with(format_layer(&config.format, io::stdout, Target::Console))
+        .with(file_layer)
+        .init();
+    LogGuard::holding(guard)
+}
+
+/// Where a log layer writes.
+#[derive(Clone, Copy, PartialEq)]
+enum Target {
+    Console,
+    File,
+}
+
+/// A layer that writes events to `writer` in `format`.
+fn format_layer<S, W>(
+    format: &LogFormat,
+    writer: W,
+    target: Target,
+) -> Box<dyn Layer<S> + Send + Sync + 'static>
+where
+    S: Subscriber + for<'a> LookupSpan<'a>,
+    W: for<'w> MakeWriter<'w> + Send + Sync + 'static,
+{
+    match format {
+        LogFormat::Json => fmt::layer().json().with_writer(writer).boxed(),
+        // Colour codes are for a terminal; in a file they are just noise.
+        LogFormat::Text if target == Target::File => {
+            fmt::layer().with_ansi(false).with_writer(writer).boxed()
         }
+        LogFormat::Text => fmt::layer().with_writer(writer).boxed(),
     }
 }
 

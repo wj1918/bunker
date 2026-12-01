@@ -127,7 +127,9 @@ dns:
 logging:
   log_requests: true                  # false = only warnings and errors are logged
                                       # (refused requests, failures); "level" is ignored
-  format: text                        # "text" or "json"
+  format: text                        # "text" or "json". Applies to the console,
+                                      # and to the log file unless file.format
+                                      # below says otherwise.
   level: info                         # EnvFilter expr - bare level or per-module
                                       # ("warn,bunker::dns=debug"). Default: info.
                                       # Per-request traces (CONNECT/HTTP/DNS) are
@@ -141,6 +143,8 @@ logging:
   #   rotation: daily                 # "daily", "hourly", or "never"
   #   max_age_days: 7                 # 0 = keep forever
   #   compress: true                  # gzip rotated logs
+  #   format: json                    # optional: a format for the file only,
+  #                                   # e.g. text on the console, json in the file
 
 # ============================================================
 # App (cross-cutting UI / system)

@@ -195,11 +195,14 @@ logging:
     rotation: daily
     max_age_days: 7
     compress: true
+    # format: json   # optional: a different format for the file only
 
 # App (cross-cutting UI / system)
 app:
   tray_enabled: true
 ```
+
+**Log format.** `logging.format` (`text` or `json`) applies to the console and to the log file. To use a different format for the file only, set `format` inside the `file:` block. Up to 0.1.5 the log file was always JSON, whatever `logging.format` said; if something reads your log file as JSON and your config has `format: text`, add `format: json` under `file:`.
 
 **Config is checked at startup.** Bunker refuses to start, with a message naming the problem, if `allowed_source_ips` contains an entry that is not an IP address or CIDR block, or if `listen` or a DNS upstream is not `ip:port` (hostnames are not accepted there). It prints a warning, but still starts, if a listener is reachable from other machines while `allowed_source_ips` is empty — that combination is an open proxy and an open DNS resolver.
 

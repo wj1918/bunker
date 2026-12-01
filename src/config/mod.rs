@@ -851,6 +851,17 @@ pub struct LoggingConfig {
     pub level: Option<String>,
 }
 
+impl LoggingConfig {
+    /// The format of the log file: `logging.file.format` when set, otherwise
+    /// the same as the console (`logging.format`).
+    pub fn file_format(&self) -> LogFormat {
+        self.file
+            .as_ref()
+            .and_then(|file| file.format.clone())
+            .unwrap_or_else(|| self.format.clone())
+    }
+}
+
 #[derive(Debug, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct FileLoggingConfig {
@@ -866,6 +877,9 @@ pub struct FileLoggingConfig {
     /// Compress rotated log files with gzip
     #[serde(default = "default_compress")]
     pub compress: bool,
+    /// Format of the log file. Unset, the file uses `logging.format`.
+    #[serde(default)]
+    pub format: Option<LogFormat>,
 }
 
 fn default_log_dir() -> String {
@@ -892,6 +906,7 @@ impl Default for FileLoggingConfig {
             rotation: LogRotation::Daily,
             max_age_days: default_max_age_days(),
             compress: default_compress(),
+            format: None,
         }
     }
 }
@@ -1661,6 +1676,33 @@ logging:
         let config: Config = serde_yaml_ng::from_str(yaml).unwrap();
         assert_eq!(config.logging.sensitive_headers.len(), 2);
         assert_eq!(config.logging.sensitive_headers[0], "x-custom-secret");
+    }
+
+    #[test]
+    fn file_format_follows_console_unless_set() {
+        let logging = |yaml: &str| serde_yaml_ng::from_str::<Config>(yaml).unwrap().logging;
+
+        // No file block: the answer is still the console format.
+        assert_eq!(
+            logging("logging:\n  format: json\n").file_format(),
+            LogFormat::Json
+        );
+
+        // A file block without its own format follows the console.
+        let text = logging("logging:\n  format: text\n  file:\n    log_dir: logs\n");
+        assert_eq!(text.file.as_ref().unwrap().format, None);
+        assert_eq!(text.file_format(), LogFormat::Text);
+        let json = logging("logging:\n  format: json\n  file:\n    log_dir: logs\n");
+        assert_eq!(json.file_format(), LogFormat::Json);
+
+        // Its own format wins, in either direction.
+        let mixed =
+            logging("logging:\n  format: text\n  file:\n    log_dir: logs\n    format: json\n");
+        assert_eq!(mixed.format, LogFormat::Text);
+        assert_eq!(mixed.file_format(), LogFormat::Json);
+        let mixed =
+            logging("logging:\n  format: json\n  file:\n    log_dir: logs\n    format: text\n");
+        assert_eq!(mixed.file_format(), LogFormat::Text);
     }
 
     #[test]
