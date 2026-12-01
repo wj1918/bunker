@@ -15,7 +15,7 @@
 //! Changing rules needs administrator rights. When the process is not
 //! elevated it relaunches itself through a UAC prompt and waits.
 
-use super::windows_util::{strip_verbatim, to_wide};
+use super::windows_util::{strip_verbatim, system_dir, to_wide};
 use crate::config::Config;
 use std::ffi::c_void;
 use std::net::{IpAddr, SocketAddr};
@@ -241,9 +241,9 @@ fn netsh_show_command(name: &str) -> String {
 /// what it printed. The text is localized, so callers must not parse it.
 fn run_netsh(raw_args: &str) -> std::io::Result<(bool, String)> {
     // Full path: this also runs elevated, where a `netsh.exe` earlier on PATH
-    // must not be picked up.
-    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
-    let output = Command::new(format!(r"{root}\System32\netsh.exe"))
+    // must not be picked up. The folder comes from Windows, not from
+    // `%SystemRoot%`, which the user's own environment can redirect.
+    let output = Command::new(system_dir()?.join("netsh.exe"))
         .raw_arg(raw_args)
         .output()?;
     let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
