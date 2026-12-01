@@ -9,8 +9,14 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 // DNS wire format constants
 const HEADER_SIZE: usize = 12;
 const FLAG_QR: u16 = 0x8000; // Query/Response flag
+const FLAG_RD: u16 = 0x0100; // Recursion desired
+const FLAG_CD: u16 = 0x0010; // Checking disabled
 const FLAG_RCODE_MASK: u16 = 0x000F; // Response code mask
 const OPCODE_SHIFT: u16 = 11;
+const TYPE_OPT: u16 = 41;
+/// UDP payload size Bunker advertises in an OPT record it writes itself: the
+/// size recommended to avoid IP fragmentation (DNS Flag Day 2020).
+pub const EDNS_UDP_SIZE: u16 = 1232;
 
 fn opcode(flags: u16) -> u8 {
     ((flags >> OPCODE_SHIFT) & 0x0f) as u8
@@ -207,6 +213,12 @@ impl DnsQuery {
     /// QDCOUNT. In practice exactly one question is ever asked (RFC 9619).
     pub fn question_count(&self) -> u16 {
         self.qdcount
+    }
+
+    /// The CD (checking disabled) bit: the client wants answers whether or
+    /// not they validate.
+    pub fn checking_disabled(&self) -> bool {
+        self.flags & FLAG_CD != 0
     }
 
     /// Get query name (domain)
@@ -462,6 +474,82 @@ pub fn is_truncated(msg: &[u8]) -> bool {
     msg.len() >= HEADER_SIZE && msg[2] & 0x02 != 0
 }
 
+/// Where each resource record of `msg` lies: its section (0 answer,
+/// 1 authority, 2 additional), the offset of its TYPE field (just past its
+/// owner name), and its start and end. `None` if the message cannot be
+/// walked to the end of its records.
+struct Record {
+    section: u8,
+    start: usize,
+    fixed: usize,
+    end: usize,
+}
+
+fn records(msg: &[u8]) -> Option<Vec<Record>> {
+    if msg.len() < HEADER_SIZE {
+        return None;
+    }
+    let count = |i: usize| usize::from(u16::from_be_bytes([msg[i], msg[i + 1]]));
+    let mut pos = HEADER_SIZE;
+    for _ in 0..count(4) {
+        pos = skip_name(msg, pos)?.checked_add(4)?;
+    }
+    let sections = [count(6), count(8), count(10)];
+    let mut out = Vec::with_capacity(sections.iter().sum());
+    for (section, &n) in sections.iter().enumerate() {
+        for _ in 0..n {
+            let fixed = skip_name(msg, pos)?;
+            let rdlength = msg.get(fixed + 8..fixed + 10)?;
+            let end = fixed + 10 + usize::from(u16::from_be_bytes([rdlength[0], rdlength[1]]));
+            if end > msg.len() {
+                return None;
+            }
+            out.push(Record {
+                section: section as u8,
+                start: pos,
+                fixed,
+                end,
+            });
+            pos = end;
+        }
+    }
+    Some(out)
+}
+
+fn field_u16(msg: &[u8], at: usize) -> u16 {
+    u16::from_be_bytes([msg[at], msg[at + 1]])
+}
+
+fn field_u32(msg: &[u8], at: usize) -> u32 {
+    u32::from_be_bytes([msg[at], msg[at + 1], msg[at + 2], msg[at + 3]])
+}
+
+/// The EDNS OPT record of `msg`, if it has one in its additional section.
+fn opt_record(msg: &[u8]) -> Option<Record> {
+    records(msg)?
+        .into_iter()
+        .find(|r| r.section == 2 && field_u16(msg, r.fixed) == TYPE_OPT)
+}
+
+/// The extended RCODE bits an OPT record adds to the header's four (RFC 6891
+/// §6.1.3); 0 without OPT.
+pub fn extended_rcode(msg: &[u8]) -> u8 {
+    opt_record(msg).map_or(0, |opt| msg[opt.fixed + 4])
+}
+
+/// The negative-caching TTL of an NXDOMAIN or NODATA answer (RFC 2308 §5):
+/// the lower of the TTL of the SOA record in its authority section and that
+/// SOA's MINIMUM field. `None` without such a record.
+pub fn negative_ttl(msg: &[u8]) -> Option<u32> {
+    records(msg)?
+        .into_iter()
+        .filter(|r| r.section == 1 && field_u16(msg, r.fixed) == TYPE_SOA)
+        // MINIMUM is the last of the SOA's fields.
+        .filter(|r| r.end - (r.fixed + 10) >= 22)
+        .map(|r| field_u32(msg, r.fixed + 4).min(field_u32(msg, r.end - 4)))
+        .next()
+}
+
 /// Classic DNS-over-UDP payload limit, for a client that does not say otherwise.
 const PLAIN_UDP_LIMIT: usize = 512;
 
@@ -569,17 +657,43 @@ pub fn first_question(msg: &[u8]) -> Option<(usize, u16, u16)> {
 }
 
 /// A stored answer (from the cache, or fetched for another client asking
-/// the same question) made into the answer to `query`: its transaction ID,
-/// and its question as the client spelled it. Names match without regard to
-/// letter case, so the stored one may be spelled differently, and a client
-/// that varies the case of its queries (as resolvers do, to make forged
-/// answers harder) rejects an answer that does not echo its own.
+/// the same question) made into the answer to `query`, so that nothing of
+/// the client it was first fetched for carries over:
+///
+/// - its transaction ID;
+/// - its question as the client spelled it. Names match without regard to
+///   letter case, so the stored one may be spelled differently, and a client
+///   that varies the case of its queries (as resolvers do, to make forged
+///   answers harder) rejects an answer that does not echo its own;
+/// - the RD and CD flags the client sent;
+/// - an EDNS OPT record of Bunker's own if the client sent one, none if it
+///   did not, instead of whatever OPT (options, DO bit, payload size) came
+///   with the stored answer.
 pub fn answer_for(query: &[u8], stored: &[u8]) -> Vec<u8> {
     let mut out = stored.to_vec();
     if out.len() < HEADER_SIZE || query.len() < HEADER_SIZE {
         return out;
     }
     out[..2].copy_from_slice(&query[..2]);
+    let echoed = FLAG_RD | FLAG_CD;
+    let flags = (field_u16(&out, 2) & !echoed) | (field_u16(query, 2) & echoed);
+    out[2..4].copy_from_slice(&flags.to_be_bytes());
+
+    if let Some(opt) = opt_record(&out) {
+        out.drain(opt.start..opt.end);
+        let arcount = field_u16(&out, 10).saturating_sub(1);
+        out[10..12].copy_from_slice(&arcount.to_be_bytes());
+    }
+    if let Some(theirs) = opt_record(query) {
+        let do_bit = query[theirs.fixed + 6] & 0x80;
+        out.push(0); // owner: the root
+        out.extend_from_slice(&TYPE_OPT.to_be_bytes());
+        out.extend_from_slice(&EDNS_UDP_SIZE.to_be_bytes());
+        out.extend_from_slice(&[0, 0, do_bit, 0]); // ext. RCODE, version, flags
+        out.extend_from_slice(&[0, 0]); // no options
+        let arcount = field_u16(&out, 10).saturating_add(1);
+        out[10..12].copy_from_slice(&arcount.to_be_bytes());
+    }
     if let (Some((q_end, ..)), Some((s_end, ..))) = (first_question(query), first_question(&out)) {
         if q_end == s_end
             && query[HEADER_SIZE..q_end].eq_ignore_ascii_case(&out[HEADER_SIZE..s_end])
@@ -1250,6 +1364,65 @@ mod tests {
         let other = builder::build_query("other.example", RecordType::A, 0x3333);
         let answer = answer_for(&other, &stored);
         assert_eq!(&answer[2..], &stored[2..]);
+    }
+
+    /// Regression: an answer cached for one client was served to the next
+    /// with the first client's CD flag and EDNS record (options, DO bit).
+    #[test]
+    fn answer_for_rebuilds_flags_and_edns_for_each_client() {
+        // Stored: fetched with CD and an OPT carrying DO and an option.
+        let mut stored =
+            builder::build_response("a.example", "192.0.2.1", 1, 60, ResponseCode::NoError);
+        stored[3] |= 0x10; // CD
+        stored[11] = 1;
+        stored.extend_from_slice(&[0, 0, 41, 0x10, 0, 0, 0, 0x80, 0, 0, 4, 0, 10, 0, 0]);
+        let records_end = stored.len() - 15;
+
+        // A plain client: no CD, no OPT.
+        let plain = builder::build_query("a.example", RecordType::A, 2);
+        let mut no_rd = plain.clone();
+        no_rd[2] &= !0x01;
+        let answer = answer_for(&no_rd, &stored);
+        assert_eq!(answer[3] & 0x10, 0, "CD as the client sent it");
+        assert_eq!(answer[2] & 0x01, 0, "RD as the client sent it");
+        assert_eq!(field_u16(&answer, 10), 0, "no OPT for a client without one");
+        assert_eq!(answer.len(), records_end);
+        assert_eq!(extract_ips(&answer, RecordType::A).len(), 1);
+
+        // A client with its own OPT (no DO): gets Bunker's OPT, not the stored one.
+        let mut edns = plain.clone();
+        edns[11] = 1;
+        edns.extend_from_slice(&[0, 0, 41, 0x02, 0x00, 0, 0, 0, 0, 0, 0]);
+        let answer = answer_for(&edns, &stored);
+        assert_eq!(field_u16(&answer, 10), 1);
+        assert_eq!(
+            &answer[records_end..],
+            &[0, 0, 41, 0x04, 0xd0, 0, 0, 0, 0, 0, 0],
+            "size 1232, no DO bit, no options"
+        );
+        assert_eq!(udp_payload_limit(&answer), usize::from(EDNS_UDP_SIZE));
+        // With DO set by the client, DO is echoed.
+        let do_at = edns.len() - 4;
+        edns[do_at] = 0x80;
+        let answer = answer_for(&edns, &stored);
+        assert_eq!(answer[answer.len() - 4], 0x80);
+    }
+
+    #[test]
+    fn negative_ttl_and_extended_rcode() {
+        let query = builder::build_query("missing.example", RecordType::A, 1);
+        let mut reply = create_error_response(&query, ResponseCode::NxDomain).unwrap();
+        assert_eq!(negative_ttl(&reply), None);
+        reply[9] = 1;
+        reply.extend_from_slice(&[0xc0, 0x0c, 0, 6, 0, 1, 0, 0, 1, 44, 0, 22, 0, 0]);
+        reply.extend_from_slice(&[0; 16]);
+        reply.extend_from_slice(&60u32.to_be_bytes());
+        assert_eq!(negative_ttl(&reply), Some(60));
+        assert_eq!(extended_rcode(&reply), 0);
+        reply[11] = 1;
+        reply.extend_from_slice(&[0, 0, 41, 4, 208, 1, 0, 0, 0, 0, 0]);
+        assert_eq!(extended_rcode(&reply), 1);
+        assert_eq!(negative_ttl(&reply), Some(60));
     }
 
     #[test]

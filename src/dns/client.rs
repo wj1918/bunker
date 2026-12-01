@@ -23,9 +23,9 @@ use std::time::Duration;
 use tokio::sync::Mutex;
 
 use crate::config::{DnsFailoverConfig, DnsSecurityConfig};
-use crate::dns::cache::{CacheKey, DnsCache};
+use crate::dns::cache::{cacheable_ttl, CacheKey, DnsCache};
 use crate::dns::resolver::{handle_dns_query_with_resolver, UdpDnsResolver};
-use crate::dns::wire::{builder, extract_ips, DnsResponse, RecordType, ResponseCode};
+use crate::dns::wire::{builder, extract_ips, RecordType};
 use crate::error::DnsError;
 
 /// Proxy-side DNS resolver. Two backends; same `resolve(host)` API.
@@ -318,31 +318,11 @@ async fn fetch_via_upstream_with_cache(
     Ok(response)
 }
 
-/// Whether an upstream reply may be cached, and for how long (before the
-/// cache applies its own min/max bounds).
-///
-/// Only `NOERROR` replies are kept. A failure such as `SERVFAIL` is usually
-/// transient, and caching it would turn one bad reply into errors for every
-/// request to that host until the entry expires. A `NOERROR` reply with no
-/// answers (the host has no record of this type, typically no AAAA) is kept
-/// for the cache's minimum TTL so that an IPv4-only host does not cost an
-/// extra upstream query on every request.
-fn cacheable_ttl(response: &[u8]) -> Option<u64> {
-    let parsed = DnsResponse::parse(response).ok()?;
-    // A truncated answer is by definition incomplete: never cache it.
-    if parsed.response_code() != ResponseCode::NoError || crate::dns::wire::is_truncated(response) {
-        return None;
-    }
-    if parsed.answer_count() == 0 {
-        return Some(0);
-    }
-    Some(u64::from(parsed.min_ttl()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::DnsCacheConfig;
+    use crate::dns::wire::ResponseCode;
     use std::net::{Ipv4Addr, Ipv6Addr};
 
     fn new_cache() -> Arc<Mutex<DnsCache>> {
@@ -620,6 +600,52 @@ mod tests {
             assert_eq!(cacheable_ttl(&reply), None, "{rcode:?}");
         }
         assert_eq!(cacheable_ttl(&[0u8; 3]), None);
+    }
+
+    /// `reply` with an SOA record (TTL `ttl`, MINIMUM `minimum`) added to its
+    /// authority section, as upstreams send with negative answers.
+    fn with_soa(mut reply: Vec<u8>, ttl: u32, minimum: u32) -> Vec<u8> {
+        reply[9] += 1; // NSCOUNT
+        reply.extend_from_slice(&[0xc0, 0x0c, 0, 6, 0, 1]); // owner, SOA, IN
+        reply.extend_from_slice(&ttl.to_be_bytes());
+        reply.extend_from_slice(&22u16.to_be_bytes());
+        reply.extend_from_slice(&[0, 0]); // MNAME, RNAME: the root
+        reply.extend_from_slice(&[0; 16]); // serial, refresh, retry, expire
+        reply.extend_from_slice(&minimum.to_be_bytes());
+        reply
+    }
+
+    /// Regression: the DNS server cached no negative answers at all, while
+    /// the proxy cached NODATA for the cache minimum whatever the upstream
+    /// said. Both now follow RFC 2308.
+    #[test]
+    fn negative_answers_are_cached_for_their_soa_ttl() {
+        let query = builder::build_query("missing.test", RecordType::A, 1);
+        let nxdomain =
+            crate::dns::wire::create_error_response(&query, ResponseCode::NxDomain).unwrap();
+        let nodata = builder::build_response_with_ips(&query, &[], RecordType::A, 0);
+        // The lower of the SOA's TTL and its MINIMUM.
+        assert_eq!(
+            cacheable_ttl(&with_soa(nxdomain.clone(), 300, 120)),
+            Some(120)
+        );
+        assert_eq!(
+            cacheable_ttl(&with_soa(nodata.clone(), 100, 3600)),
+            Some(100)
+        );
+        // Bounded.
+        assert_eq!(
+            cacheable_ttl(&with_soa(nxdomain, 86400, 86400)),
+            Some(u64::from(crate::dns::cache::MAX_NEGATIVE_TTL))
+        );
+        // A truncated or extended-RCODE answer is never kept.
+        let mut truncated = with_soa(nodata.clone(), 100, 100);
+        truncated[2] |= 0x02;
+        assert_eq!(cacheable_ttl(&truncated), None);
+        let mut badvers = with_soa(nodata, 100, 100);
+        badvers[11] = 1;
+        badvers.extend_from_slice(&[0, 0, 41, 4, 208, 1, 0, 0, 0, 0, 0]);
+        assert_eq!(cacheable_ttl(&badvers), None);
     }
 
     /// With `serve_stale` on, an expired entry is used when no upstream

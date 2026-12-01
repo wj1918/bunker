@@ -48,6 +48,43 @@ const PROTECTED_PERCENT: usize = 80;
 /// DNS class IN.
 const CLASS_IN: u16 = 1;
 
+/// Longest time a "no such name" or "no such record" answer is cached. The
+/// name may be created at any moment; RFC 2308 suggests one to three hours as
+/// the ceiling, and a forwarder serving a LAN has little to gain from that
+/// much.
+pub const MAX_NEGATIVE_TTL: u32 = 900;
+
+/// Whether an upstream answer may be cached, and for how long (before the
+/// cache applies its own min/max bounds). One policy for the DNS server and
+/// the proxy's own lookups.
+///
+/// - An answer with records: for the lowest TTL among them.
+/// - NXDOMAIN ("no such name") and NODATA (NOERROR without records, "no
+///   record of this type"): for the negative TTL of the SOA record the
+///   upstream sends with it (RFC 2308), at most `MAX_NEGATIVE_TTL`. NODATA
+///   without an SOA is kept for the cache minimum, so that an IPv4-only host
+///   does not cost an upstream query per lookup; NXDOMAIN without one is not
+///   kept (RFC 2308 §5).
+/// - Anything else — SERVFAIL, REFUSED and the like are usually transient,
+///   and caching them would turn one bad reply into errors for every lookup
+///   until the entry expires — a truncated answer (incomplete by definition),
+///   or an answer with an extended RCODE: not cached.
+pub fn cacheable_ttl(response: &[u8]) -> Option<u64> {
+    let parsed = wire::DnsResponse::parse(response).ok()?;
+    if wire::is_truncated(response) || wire::extended_rcode(response) != 0 {
+        return None;
+    }
+    let negative = || wire::negative_ttl(response).map(|ttl| ttl.min(MAX_NEGATIVE_TTL));
+    match parsed.response_code() {
+        wire::ResponseCode::NoError if parsed.answer_count() > 0 => {
+            Some(u64::from(parsed.min_ttl()))
+        }
+        wire::ResponseCode::NoError => Some(u64::from(negative().unwrap_or(0))),
+        wire::ResponseCode::NxDomain => negative().map(u64::from),
+        _ => None,
+    }
+}
+
 /// What an entry is stored under. See "Keys" above.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct CacheKey {

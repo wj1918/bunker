@@ -2,11 +2,11 @@
 
 use crate::config::{DnsCacheConfig, DnsFailoverConfig, DnsSecurityConfig, LoggingConfig};
 use crate::dns::breaker::Breaker;
-use crate::dns::cache::{CacheKey, DnsCache};
+use crate::dns::cache::{cacheable_ttl, CacheKey, DnsCache};
 use crate::dns::resolver::{DnsResolver, UdpDnsResolver};
 use crate::dns::validation::{create_dns_error_response, validate_dns_query};
 use crate::dns::wire::{
-    answer_for, builder, fit_for_udp, is_truncated, DnsQuery, DnsResponse, RecordType, ResponseCode,
+    answer_for, builder, fit_for_udp, DnsQuery, DnsResponse, RecordType, ResponseCode,
 };
 use crate::error::DnsError;
 use crate::security::{is_source_ip_allowed, DnsRateLimiter};
@@ -680,22 +680,18 @@ pub async fn handle_dns_query<R: DnsResolver>(
                     );
                 }
 
-                // Only cache successful responses with answers
-                // (A truncated answer is incomplete by definition: not cached.)
-                if let Some(key) = key.filter(|_| {
-                    response.response_code() == ResponseCode::NoError
-                        && answer_count > 0
-                        && !is_truncated(&response_buf)
-                }) {
-                    let min_ttl = response.min_ttl();
-
-                    let mut cache_guard = cache.lock().await;
-                    cache_guard.put(key, response_buf.clone(), min_ttl as u64);
+                // The same policy as the proxy's lookups (`cacheable_ttl`).
+                // An answer fetched with CD (checking disabled) may be one
+                // that does not validate: fine for the client that asked for
+                // that, not for every other client, so it is not kept.
+                let ttl = cacheable_ttl(&response_buf).filter(|_| !query.checking_disabled());
+                if let (Some(key), Some(ttl)) = (key, ttl) {
+                    cache.lock().await.put(key, response_buf.clone(), ttl);
                     if enable_logging {
                         debug!(
                             name = %crate::helpers::Escaped(&query_name),
                             qtype = %query_type,
-                            ttl = min_ttl,
+                            ttl = ttl,
                             "DNS cached"
                         );
                     }
@@ -1371,6 +1367,61 @@ mod tests {
         .await;
         assert!(result2.is_ok());
         assert_eq!(resolver.calls(), 1); // Still 1, cache hit
+    }
+
+    async fn ask_twice(query: &[u8], resolver: &MockDnsResolver) -> (Vec<u8>, Vec<u8>) {
+        let upstreams: Vec<SocketAddr> = vec!["8.8.8.8:53".parse().unwrap()];
+        let client: SocketAddr = "192.168.1.100:12345".parse().unwrap();
+        let cache = Arc::new(Mutex::new(DnsCache::new(test_cache_config())));
+        let (security, failover) = (test_security_config(), test_failover_config());
+        let mut replies = Vec::new();
+        for _ in 0..2 {
+            let reply = handle_dns_query(
+                resolver,
+                query,
+                client,
+                &upstreams,
+                &security,
+                Arc::clone(&cache),
+                &failover,
+                false,
+            )
+            .await
+            .unwrap();
+            replies.push(reply);
+        }
+        (replies.remove(0), replies.remove(0))
+    }
+
+    /// Regression: an answer fetched with CD (checking disabled) was cached
+    /// and served to every client, including ones that wanted only answers
+    /// that validate.
+    #[tokio::test]
+    async fn answers_fetched_with_checking_disabled_are_not_cached() {
+        let mut query = build_dns_query("cd.example.com", RecordType::A, 0x1001);
+        query[3] |= 0x10; // CD
+        let response = build_dns_response("cd.example.com", "192.0.2.9", 0x1001, 300);
+        let resolver = MockDnsResolver::always_succeed(response);
+        ask_twice(&query, &resolver).await;
+        assert_eq!(resolver.calls(), 2, "not answered from the cache");
+    }
+
+    /// Regression: the server cached no negative answers, so every lookup
+    /// of a missing name went upstream.
+    #[tokio::test]
+    async fn negative_answers_are_cached_on_the_server_path() {
+        let query = build_dns_query("missing.example.com", RecordType::A, 0x2002);
+        let mut nxdomain = create_dns_error_response(&query, ResponseCode::NxDomain).unwrap();
+        nxdomain[9] = 1; // NSCOUNT: an SOA with TTL 300, MINIMUM 300
+        nxdomain.extend_from_slice(&[0xc0, 0x0c, 0, 6, 0, 1, 0, 0, 1, 44, 0, 22, 0, 0]);
+        nxdomain.extend_from_slice(&[0; 16]);
+        nxdomain.extend_from_slice(&300u32.to_be_bytes());
+        let resolver = MockDnsResolver::always_succeed(nxdomain);
+        let (_, second) = ask_twice(&query, &resolver).await;
+        assert_eq!(resolver.calls(), 1, "second answer from the cache");
+        let parsed = DnsResponse::parse(&second).unwrap();
+        assert_eq!(parsed.response_code(), ResponseCode::NxDomain);
+        assert_eq!(&second[..2], &query[..2]);
     }
 
     #[tokio::test]
