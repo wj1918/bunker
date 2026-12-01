@@ -2727,6 +2727,26 @@ pub enum Backend {
     Uring,
 }
 
+/// How often the host's own addresses are re-read for the blocked set.
+const LOCAL_ADDRESS_REFRESH: Duration = Duration::from_secs(60);
+
+/// Load the proxy host's own addresses into the blocked set now, and keep
+/// them current: addresses come and go (DHCP, IPv6 privacy addresses, VPNs).
+fn spawn_local_address_refresh() {
+    match crate::security::refresh_local_addresses() {
+        Ok(held) => debug!(blocks = held, "Blocking the proxy host's own addresses"),
+        Err(e) => warn!(error = %e, "Could not list this host's addresses to block them"),
+    }
+    let _ = std::thread::Builder::new()
+        .name("local-addresses".into())
+        .spawn(|| loop {
+            std::thread::sleep(LOCAL_ADDRESS_REFRESH);
+            if let Err(e) = crate::security::refresh_local_addresses() {
+                debug!(error = %e, "Could not re-read this host's addresses");
+            }
+        });
+}
+
 /// Run the FORWARD proxy (per-request routing + SSRF) with the chosen backend,
 /// selecting per platform exactly like `run`. No fixed upstream — each request's
 /// target is parsed and routed. `security` drives the source-IP allowlist and
@@ -2737,6 +2757,9 @@ pub fn run_forward(
     threads: usize,
     backend: Backend,
 ) -> std::io::Result<()> {
+    if cfg.security.block_private_ips {
+        spawn_local_address_refresh();
+    }
     let resolved = match backend {
         Backend::Auto => {
             if cfg!(all(feature = "engine-uring", target_os = "linux")) {

@@ -440,7 +440,7 @@ dig @192.168.1.1 google.com
 
 | Feature | Description |
 |---------|-------------|
-| SSRF Protection | Blocks requests to private IPs (127.x, 10.x, 172.16-31.x, 192.168.x, 169.254.x) |
+| SSRF Protection | Blocks requests to private IPs (127.x, 10.x, 172.16-31.x, 192.168.x, 169.254.x) and to the proxy host's own addresses (with the /64 of each global IPv6 one) |
 | DNS Rebinding Protection | Validates all resolved IPs before connecting |
 | Rate Limiting | Per-IP request limits with IPv6 /64 subnet support |
 | Connection Limits | Configurable max concurrent connections, in total and per client address |

@@ -169,9 +169,70 @@ pub fn is_ipv6_link_local(ipv6: &Ipv6Addr) -> bool {
     (segments[0] & 0xffc0) == 0xfe80
 }
 
+/// The proxy host's own addresses, as (network, prefix length) blocks: each
+/// IPv4 address exactly, each IPv6 address exactly, and for a global IPv6
+/// address its whole /64 (the host can take any address in it, and privacy
+/// extensions keep adding new ones).
+///
+/// The private ranges already cover most of a host's addresses, but not a
+/// public one — on IPv6, every global address. Without this, `CONNECT
+/// [own-global-IPv6]:445` reached services on the proxy host itself, quite
+/// possibly ones its firewall keeps from the LAN.
+static LOCAL_BLOCKS: std::sync::RwLock<Vec<(IpAddr, u8)>> = std::sync::RwLock::new(Vec::new());
+
+/// The blocks to hold for a host with these interface addresses.
+fn local_blocks(addrs: impl IntoIterator<Item = IpAddr>) -> Vec<(IpAddr, u8)> {
+    let mut blocks: Vec<(IpAddr, u8)> = Vec::new();
+    for ip in addrs {
+        let ip = normalize_ip(&ip);
+        let block = match ip {
+            IpAddr::V4(_) => (ip, 32),
+            IpAddr::V6(v6) if !is_private_ip(&ip) => {
+                let net = u128::from(v6) & !((1u128 << 64) - 1);
+                (IpAddr::V6(Ipv6Addr::from(net)), 64)
+            }
+            IpAddr::V6(_) => (ip, 128),
+        };
+        if !blocks.contains(&block) {
+            blocks.push(block);
+        }
+    }
+    blocks
+}
+
+/// Replace the set of the host's own addresses (see `LOCAL_BLOCKS`).
+/// Returns how many blocks are now held.
+fn set_local_addresses(addrs: impl IntoIterator<Item = IpAddr>) -> usize {
+    let blocks = local_blocks(addrs);
+    let held = blocks.len();
+    *LOCAL_BLOCKS.write().unwrap_or_else(|p| p.into_inner()) = blocks;
+    held
+}
+
+/// Re-read the host's interface addresses into the blocked set. Called at
+/// startup and then periodically, since addresses come and go (DHCP, IPv6
+/// privacy addresses, VPNs). Returns how many blocks are now held, or the
+/// error if the interfaces could not be listed (the previous set is kept).
+pub fn refresh_local_addresses() -> std::io::Result<usize> {
+    let interfaces = if_addrs::get_if_addrs()?;
+    Ok(set_local_addresses(interfaces.iter().map(|i| i.ip())))
+}
+
+/// True if `ip` is one of the proxy host's own addresses (or in the /64 of
+/// one of its global IPv6 addresses).
+fn is_local_address(ip: &IpAddr) -> bool {
+    let ip = normalize_ip(ip);
+    LOCAL_BLOCKS
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .any(|(net, prefix)| ip_in_cidr(&ip, net, *prefix))
+}
+
 /// DNS-rebinding check on already-resolved addresses: returns Some(reason) if
-/// any resolved IP is private/internal and `block_private_ips` is on. Sync — the
-/// async resolution itself is the caller's job, so this works on any runtime.
+/// any resolved IP is private/internal, or one of the proxy host's own, and
+/// `block_private_ips` is on. Sync — the async resolution itself is the
+/// caller's job, so this works on any runtime.
 pub fn resolved_addrs_blocked(
     addrs: &[SocketAddr],
     security: &SecurityConfig,
@@ -180,6 +241,9 @@ pub fn resolved_addrs_blocked(
         for addr in addrs {
             if is_private_ip(&addr.ip()) {
                 return Some("DNS resolved to private/internal IP (rebinding blocked)");
+            }
+            if is_local_address(&addr.ip()) {
+                return Some("DNS resolved to an address of the proxy host");
             }
         }
     }
@@ -280,6 +344,9 @@ pub fn is_blocked_target(
         if let Ok(ip) = host.parse::<IpAddr>() {
             if is_private_ip(&ip) {
                 return Some("Private/internal IP blocked");
+            }
+            if is_local_address(&ip) {
+                return Some("Address of the proxy host blocked");
             }
         }
 
@@ -1015,5 +1082,45 @@ mod tests {
                 "{ip} should be allowed"
             );
         }
+    }
+
+    /// Regression: the host's own public addresses — on IPv6, its global
+    /// ones — were not blocked, so a client could reach services on the
+    /// proxy host itself through it.
+    #[test]
+    fn the_proxy_hosts_own_addresses_are_blocked() {
+        // Addresses no other test uses: the set is process-wide.
+        let own_v4: IpAddr = "198.51.99.7".parse().unwrap();
+        let own_v6: IpAddr = "2a0f:dead:beef:1:aaaa:bbbb:cccc:dddd".parse().unwrap();
+        let held = set_local_addresses([
+            own_v4,
+            own_v6,
+            "fe80::1".parse().unwrap(),
+            "127.0.0.1".parse().unwrap(),
+        ]);
+        assert_eq!(held, 4);
+        let sec = SecurityConfig::default();
+        assert!(is_blocked_target("198.51.99.7", Some(445), &sec).is_some());
+        assert!(is_blocked_target("::ffff:198.51.99.7", Some(445), &sec).is_some());
+        // The whole /64 of a global IPv6 address: the host can use any of it.
+        assert!(is_blocked_target("2a0f:dead:beef:1::1", Some(445), &sec).is_some());
+        let addr = |s: &str| SocketAddr::new(s.parse().unwrap(), 80);
+        assert!(resolved_addrs_blocked(&[addr("2a0f:dead:beef:1::99")], &sec).is_some());
+        // Neighbours are not the host.
+        assert!(is_blocked_target("198.51.99.8", Some(445), &sec).is_none());
+        assert!(is_blocked_target("2a0f:dead:beef:2::1", Some(445), &sec).is_none());
+        // Only with block_private_ips on, like the rest of the address policy.
+        let off = SecurityConfig {
+            block_private_ips: false,
+            ..SecurityConfig::default()
+        };
+        assert!(is_blocked_target("198.51.99.7", Some(445), &off).is_none());
+    }
+
+    /// The interface list can be read here, and the loopback address is in it.
+    #[test]
+    fn local_addresses_can_be_read_from_the_interfaces() {
+        let blocks = local_blocks(if_addrs::get_if_addrs().unwrap().iter().map(|i| i.ip()));
+        assert!(blocks.contains(&("127.0.0.1".parse().unwrap(), 32)));
     }
 }

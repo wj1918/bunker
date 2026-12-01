@@ -4,6 +4,7 @@ mod ip_filter;
 mod rate_limiter;
 
 pub use ip_filter::{
-    is_blocked_target, is_source_ip_allowed, normalize_ip, resolved_addrs_blocked, split_host_port,
+    is_blocked_target, is_source_ip_allowed, normalize_ip, refresh_local_addresses,
+    resolved_addrs_blocked, split_host_port,
 };
 pub use rate_limiter::{DnsRateLimiter, RateLimiter};
