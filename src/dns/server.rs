@@ -1181,6 +1181,44 @@ mod tests {
         );
     }
 
+    /// On Windows, a reply that meets ICMP "port unreachable" makes the
+    /// socket's next receive fail with WSAECONNRESET, so anyone could fail
+    /// the serve loop's reads with queries forged from a closed port of an
+    /// allowed host. The DNS socket has that switched off: its receive just
+    /// waits for the next datagram. (A plain socket shows the error, so the
+    /// test can tell.)
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn the_dns_socket_does_not_report_unreachable_ports() {
+        async fn reply_to_closed_port(socket: &UdpSocket) -> Option<std::io::Result<usize>> {
+            let closed = {
+                let gone = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+                gone.local_addr().unwrap()
+            };
+            socket.send_to(b"reply", closed).await.unwrap();
+            let mut buf = [0u8; 64];
+            tokio::time::timeout(Duration::from_millis(300), socket.recv_from(&mut buf))
+                .await
+                .ok()
+                .map(|r| r.map(|(len, _)| len))
+        }
+
+        let plain = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let reported = reply_to_closed_port(&plain).await;
+        assert!(
+            matches!(&reported, Some(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionReset),
+            "a plain socket reports it: {reported:?}"
+        );
+
+        let dns = bind_dns_socket("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        for _ in 0..3 {
+            let reported = reply_to_closed_port(&dns).await;
+            assert!(reported.is_none(), "the DNS socket reported {reported:?}");
+        }
+    }
+
     #[test]
     fn per_datagram_receive_errors_are_told_apart() {
         use std::io::{Error, ErrorKind};

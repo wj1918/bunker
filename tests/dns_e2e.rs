@@ -399,6 +399,38 @@ async fn test_dns_big_datagrams_do_not_stall_the_server() {
     );
 }
 
+/// Queries "from" closed ports of an allowed host (forged, in an attack) make
+/// every reply meet ICMP port unreachable. On Windows that used to fail the
+/// serve loop's next read (WSAECONNRESET), and repeated failures made it back
+/// off. Now connection-reset reports are switched off on the DNS socket (a
+/// unit test checks that), and any that still arrive are skipped without a
+/// back-off; either way a stream of them must not delay anyone's answer.
+#[tokio::test]
+async fn test_dns_replies_to_closed_ports_do_not_stall_the_server() {
+    let (dns_addr, _handle) = start_test_dns_server().await;
+
+    for i in 0..200u16 {
+        // Each query from a socket that is closed before its reply arrives.
+        let vanishing = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        vanishing
+            .send_to(&build_any_dns_query("example.com", i), dns_addr)
+            .await
+            .unwrap();
+        drop(vanishing);
+        tokio::task::yield_now().await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let started = std::time::Instant::now();
+    let reply = dns_reply(dns_addr, &build_any_dns_query("example.com", 0x4244)).await;
+    assert_eq!(rcode(&reply), REFUSED);
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "answered only after {:?}",
+        started.elapsed()
+    );
+}
+
 /// Regression: a response (QR=1) was answered with SERVFAIL, or REFUSED once
 /// rate limited. With its source forged as the server's own address, one such
 /// datagram made the server answer itself forever. Responses get no answer.
