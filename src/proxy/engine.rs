@@ -957,8 +957,11 @@ pub async fn proxy_forward<K: Connect>(
         let (target, head, body) =
             match rewrite_forward_with_metadata(&req, forwarded_for, Some(&meta)) {
                 Ok(x) => x,
-                Err(ForwardError::IsConnect) if !matches!(rest, BodyRest::Complete) => {
-                    // A CONNECT announcing a large body is not a tunnel request.
+                Err(ForwardError::IsConnect)
+                    if !matches!(rest, BodyRest::Complete) || req.len() > meta.head_end =>
+                {
+                    // A CONNECT announcing a body is not a tunnel request. (A
+                    // small one used to be read and silently dropped.)
                     warn!(client = %client_ip, "CONNECT with a request body rejected");
                     reply(&mut client, RESP_400).await;
                     break;
@@ -3782,6 +3785,21 @@ mod tests {
         );
         assert_eq!(client.as_bytes(), RESP_504);
         assert!(upstream.unread() > 0);
+    }
+
+    /// Regression: a small body sent with CONNECT was read and silently
+    /// dropped, and the tunnel opened anyway.
+    #[test]
+    fn connect_with_a_body_is_refused() {
+        let (client, connector) = run_forward_test(
+            vec![
+                b"CONNECT 93.184.216.34:443 HTTP/1.1\r\nHost: 93.184.216.34:443\r\n\
+                   Content-Length: 5\r\n\r\nhello",
+            ],
+            &[],
+        );
+        assert_eq!(client.as_bytes(), RESP_400);
+        assert_eq!(connector.connects(), 0);
     }
 
     /// Regression: an upstream connection was reused without checking it,
