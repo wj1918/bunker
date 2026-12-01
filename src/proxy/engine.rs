@@ -14,8 +14,8 @@ use crate::proxy::forward::{
     parse_connect_target, rewrite_forward_with_metadata, ForwardError, Target,
 };
 use crate::proxy::framing::{
-    head_may_be_complete, scan_response_head, BodyFraming, ChunkProgress, ChunkedTracker,
-    MessageError, MessageMetadata, ResponseBody, ResponseHead,
+    head_may_be_complete, is_connection_auth, scan_response_head, BodyFraming, ChunkProgress,
+    ChunkedTracker, MessageError, MessageMetadata, ResponseBody, ResponseHead,
 };
 use crate::security::{
     is_blocked_target, is_source_ip_allowed, resolved_addrs_blocked, RateLimiter,
@@ -123,6 +123,15 @@ pub trait ProxyIo {
         _dur: Duration,
     ) -> std::io::Result<usize> {
         self.read_append(acc).await
+    }
+    /// Check, without waiting, whether an idle upstream connection has
+    /// anything to read or has been closed. Either way it must not carry
+    /// another request: bytes that arrived unasked (say, the answer to a
+    /// request smuggled inside the previous one's body) would be taken as
+    /// the next response, and could reach a different client. The default
+    /// never finds anything.
+    fn stale(&self) -> bool {
+        false
     }
 }
 
@@ -892,9 +901,8 @@ pub async fn proxy_forward<K: Connect>(
     let dns_client = &cfg.dns_client;
     let mut req_acc: BytesMut = BytesMut::with_capacity(512);
     // Fast 1-slot reuse for consecutive same-target requests on this client
-    // connection — avoids touching the shared pool in the common case. Carries
-    // the connection's created_at for pool lifetime accounting.
-    let mut current: Option<(Target, K::Conn, std::time::Instant)> = None;
+    // connection — avoids touching the shared pool in the common case.
+    let mut current: Option<Held<K::Conn>> = None;
     let mut served: u32 = 0;
     // Header-read (slowloris) timeout + request body-size limit from config.
     let head_timeout = (!cfg.header_read_timeout.is_zero()).then_some(cfg.header_read_timeout);
@@ -974,8 +982,8 @@ pub async fn proxy_forward<K: Connect>(
                         );
                     }
                     // Release any pooled HTTP upstream we were holding.
-                    if let Some((t, c, ca)) = current.take() {
-                        pool.borrow_mut().checkin(t.host, t.port, c, ca);
+                    if let Some(held) = current.take() {
+                        park(&pool, held);
                     }
                     // Resolve + validate (rebinding) + connect to the tunnel target.
                     let mut upstream =
@@ -1060,23 +1068,30 @@ pub async fn proxy_forward<K: Connect>(
         // connection: if a reused keep-alive turned out to be dead we could
         // not tell whether the origin had already acted on the request, so we
         // could neither retry it safely nor avoid a spurious 502.
+        //
+        // A connection with anything to read before it has been asked is out
+        // of step with us (see `ProxyIo::stale`) and is never reused.
         let acquired = match current.take() {
-            Some((t, c, ca)) if idempotent && t == target => Ok((c, ca, true)),
+            Some(held) if idempotent && held.target == target && !held.conn.stale() => {
+                Ok((held.conn, held.created_at, true, held.shareable))
+            }
             held => {
-                if let Some((t, c, ca)) = held {
-                    pool.borrow_mut().checkin(t.host, t.port, c, ca); // park it
+                if let Some(held) = held {
+                    park(&pool, held);
                 }
-                if idempotent {
+                let fresh = if idempotent {
                     acquire(&connector, &pool, &target, security, dns_client).await
                 } else {
                     connect_fresh(&connector, &target, security, dns_client)
                         .await
                         .map(|(c, created_at)| (c, created_at, false))
-                }
+                };
+                // Anything from the pool was shareable when it went in.
+                fresh.map(|(c, created_at, reused)| (c, created_at, reused, true))
             }
         };
-        let (mut conn, mut created_at, reused) = match acquired {
-            Ok(triple) => triple,
+        let (mut conn, mut created_at, reused, mut shareable) = match acquired {
+            Ok(acquired) => acquired,
             Err(AcquireErr::Blocked) => {
                 log_blocked(client_ip, &target, REBINDING);
                 reply(&mut client, RESP_403).await;
@@ -1153,6 +1168,7 @@ pub async fn proxy_forward<K: Connect>(
                         Ok((fresh, fresh_ca)) => {
                             conn = fresh;
                             created_at = fresh_ca;
+                            shareable = true;
                             begin_roundtrip(
                                 &mut conn,
                                 &head,
@@ -1183,6 +1199,17 @@ pub async fn proxy_forward<K: Connect>(
             }
         };
 
+        // NTLM and Negotiate authenticate the connection, not the request:
+        // once either has been offered or used on it, it belongs to this
+        // client and is never put in the shared pool for another one.
+        let request_auth = meta.headers.iter().any(|h| {
+            req[h.name.clone()].eq_ignore_ascii_case(b"authorization")
+                && is_connection_auth(&req[h.value.clone()])
+        });
+        if request_auth || started.connection_auth {
+            shareable = false;
+        }
+
         // Relay the response as it arrives. From here on the client has (or is
         // about to have) part of the response, so a failure can only be
         // signalled by closing its connection.
@@ -1198,8 +1225,20 @@ pub async fn proxy_forward<K: Connect>(
 
         // Keep the upstream for the next request (fast path) only if it can
         // carry one; otherwise it is dropped (closed) here.
-        if relayed.upstream_reusable {
-            current = Some((target, conn, created_at));
+        //
+        // Nor after a body on a method that gives a body no meaning: an origin
+        // that ignores it would read it as a request of its own (smuggled in
+        // by the client), and that request's answer would be waiting for the
+        // next one sent on this connection.
+        let ignorable_body = matches!(method, b"GET" | b"HEAD" | b"OPTIONS" | b"TRACE")
+            && (streaming || !body.is_empty());
+        if relayed.upstream_reusable && !ignorable_body {
+            current = Some(Held {
+                target,
+                conn,
+                created_at,
+                shareable,
+            });
         }
         if !relayed.client_open || last_request {
             break;
@@ -1207,8 +1246,34 @@ pub async fn proxy_forward<K: Connect>(
     }
 
     // Return the live upstream (if any) to the pool for cross-connection reuse.
-    if let Some((t, c, ca)) = current {
-        pool.borrow_mut().checkin(t.host, t.port, c, ca);
+    if let Some(held) = current {
+        park(&pool, held);
+    }
+}
+
+/// An upstream connection kept by a client connection for its next request.
+struct Held<C> {
+    target: Target,
+    conn: C,
+    /// When the connection was opened (for the pool's lifetime limit).
+    created_at: std::time::Instant,
+    /// Whether it may be handed to other clients through the pool. Not after
+    /// connection-bound authentication (NTLM, Negotiate) was used on it.
+    shareable: bool,
+}
+
+/// Put a held connection in the pool for other clients, or close it if it
+/// must not be shared or already has something unasked to read.
+fn park<C: ProxyIo>(pool: &SharedPool<C>, held: Held<C>) {
+    if held.shareable && !held.conn.stale() {
+        let Held {
+            target,
+            conn,
+            created_at,
+            ..
+        } = held;
+        pool.borrow_mut()
+            .checkin(target.host, target.port, conn, created_at);
     }
 }
 
@@ -1249,8 +1314,15 @@ async fn acquire<K: Connect>(
     security: &SecurityConfig,
     dns_client: &Arc<crate::dns::DnsClient>,
 ) -> Result<(K::Conn, std::time::Instant, bool), AcquireErr> {
-    if let Some((c, created_at)) = pool.borrow_mut().checkout(&target.host, target.port) {
-        return Ok((c, created_at, true));
+    // Skip (and close) connections that have something unasked to read or
+    // have been closed: see `ProxyIo::stale`.
+    loop {
+        let Some((c, created_at)) = pool.borrow_mut().checkout(&target.host, target.port) else {
+            break;
+        };
+        if !c.stale() {
+            return Ok((c, created_at, true));
+        }
     }
     connect_fresh(connector, target, security, dns_client)
         .await
@@ -1277,6 +1349,8 @@ struct ResponseStarted {
     head: usize,
     body: ResponseBody,
     keep_alive: bool,
+    /// A 401 offering NTLM or Negotiate (see `framing::is_connection_auth`).
+    connection_auth: bool,
 }
 
 /// A round-trip that produced no response head.
@@ -1514,6 +1588,7 @@ async fn read_response_head<C: ProxyIo>(
                 head,
                 keep_alive,
                 body,
+                connection_auth,
                 ..
             } => {
                 return Ok(ResponseStarted {
@@ -1522,6 +1597,7 @@ async fn read_response_head<C: ProxyIo>(
                     head,
                     body,
                     keep_alive,
+                    connection_auth,
                 })
             }
             ResponseHead::Error(_) => return Err(RoundtripFailed::BAD_RESPONSE),
@@ -1621,6 +1697,7 @@ async fn relay_response<C: ProxyIo>(
         mut head,
         body,
         keep_alive,
+        ..
     } = started;
     if let Some(pre) = interim {
         if write_client(client, &pre, client_timeout).await.is_err() {
@@ -1825,6 +1902,14 @@ mod tokio_backend {
             fut: F,
         ) -> Option<F::Output> {
             tokio::time::timeout(dur, fut).await.ok()
+        }
+        fn stale(&self) -> bool {
+            // tokio sockets are non-blocking, so this returns at once.
+            let mut probe = [std::mem::MaybeUninit::<u8>::uninit(); 1];
+            match socket2::SockRef::from(&self.0).peek(&mut probe) {
+                Err(e) => e.kind() != std::io::ErrorKind::WouldBlock,
+                Ok(_) => true, // data waiting (n > 0) or closed (n == 0)
+            }
         }
     }
 
@@ -2165,6 +2250,34 @@ mod tokio_backend {
             (accepted.unwrap().0, peer.unwrap())
         }
 
+        /// `stale` sees data sent unasked, and a peer that has closed, without
+        /// consuming anything or waiting.
+        #[tokio::test]
+        async fn stale_detects_unasked_data_and_close() {
+            let (ours, mut peer) = socket_pair().await;
+            let conn = TokioConn(ours);
+            assert!(!conn.stale());
+            peer.write_all(b"HTTP/1.1 200 OK\r\n").await.unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !conn.stale() {
+                assert!(std::time::Instant::now() < deadline);
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            // Still there to read: the peek consumed nothing.
+            let mut conn = conn;
+            let mut buf = BytesMut::new();
+            assert_eq!(conn.read_append(&mut buf).await.unwrap(), 17);
+
+            let (ours, peer) = socket_pair().await;
+            let conn = TokioConn(ours);
+            assert!(!conn.stale());
+            drop(peer);
+            while !conn.stale() {
+                assert!(std::time::Instant::now() < deadline);
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }
+
         /// Regression: a CONNECT tunnel had no idle limit, and TCP keep-alive
         /// is answered by a live but idle peer, so idle tunnels stayed open
         /// for good — enough of them used up every connection slot.
@@ -2367,6 +2480,21 @@ mod monoio_backend {
             fut: F,
         ) -> Option<F::Output> {
             monoio::time::timeout(dur, fut).await.ok()
+        }
+        fn stale(&self) -> bool {
+            use std::os::fd::{AsRawFd, BorrowedFd};
+            // The socket may be in blocking mode under io_uring, so ask for
+            // a non-blocking peek explicitly (Linux flag values).
+            const MSG_PEEK: std::os::raw::c_int = 0x2;
+            const MSG_DONTWAIT: std::os::raw::c_int = 0x40;
+            // SAFETY: the descriptor belongs to `self.stream`, which outlives
+            // this borrow; it is only used for the recv call below.
+            let fd = unsafe { BorrowedFd::borrow_raw(self.stream.as_raw_fd()) };
+            let mut probe = [std::mem::MaybeUninit::<u8>::uninit(); 1];
+            match socket2::SockRef::from(&fd).recv_with_flags(&mut probe, MSG_PEEK | MSG_DONTWAIT) {
+                Err(e) => e.kind() != std::io::ErrorKind::WouldBlock,
+                Ok(_) => true, // data waiting (n > 0) or closed (n == 0)
+            }
         }
     }
 
@@ -2853,6 +2981,9 @@ mod tests {
         timed_reads: Vec<Duration>,
         /// Each read takes this long (a peer that trickles its data).
         read_delay: Option<Duration>,
+        /// `stale()` reports whether scripted reads are left (data the peer
+        /// sent without being asked).
+        stale_when_unread: bool,
         /// Another connection to observe: at every read on this one, how many
         /// bytes the watched one had been sent so far is appended to `seen`.
         watch: Option<Rc<std::cell::RefCell<MockConn>>>,
@@ -2881,6 +3012,10 @@ mod tests {
         }
         fn stalling_writes_after(self, bytes: usize) -> Self {
             self.opts.borrow_mut().stall_writes_after = Some(bytes);
+            self
+        }
+        fn stale_when_unread(self) -> Self {
+            self.opts.borrow_mut().stale_when_unread = true;
             self
         }
         fn slow_reads(self, each: Duration) -> Self {
@@ -2937,6 +3072,9 @@ mod tests {
         ) -> std::io::Result<usize> {
             self.opts.borrow_mut().timed_reads.push(dur);
             self.read_append(acc).await
+        }
+        fn stale(&self) -> bool {
+            self.opts.borrow().stale_when_unread && !self.conn.borrow().reads.is_empty()
         }
         /// These connections are never "slow": an operation either completes
         /// at once or never does. So one poll decides — pending means the
@@ -3532,6 +3670,98 @@ mod tests {
         );
         assert_eq!(client.as_bytes(), RESP_504);
         assert!(upstream.unread() > 0);
+    }
+
+    /// Regression: an upstream connection was reused without checking it,
+    /// so a response it had sent unasked (planted by a request smuggled in
+    /// the previous body) answered the next request — possibly another
+    /// client's, through the pool.
+    #[test]
+    fn upstream_with_unasked_data_is_not_reused() {
+        let planted: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nPLANTED!";
+        let first = SharedConn::new(vec![OK_2, planted]).stale_when_unread();
+        let second = SharedConn::new(vec![OK_2]);
+        // Same client: the fast path checks too.
+        let (client, connector) = run_forward_test(vec![GET, GET], &[first.clone(), second]);
+        assert_eq!(client.as_bytes(), [OK_2, OK_2].concat());
+        assert_eq!(connector.connects(), 2);
+
+        // Through the pool: a stale idle connection is skipped and closed.
+        let pool = new_pool(4, 16, Duration::ZERO, Duration::ZERO);
+        let stale = SharedConn::new(vec![planted]).stale_when_unread();
+        pool.borrow_mut()
+            .checkin("93.184.216.34".into(), 80, stale, std::time::Instant::now());
+        let fresh = SharedConn::new(vec![OK_2]);
+        let connector = ScriptConnect::new(std::slice::from_ref(&fresh));
+        let client = SharedConn::new(vec![GET]);
+        block_on(proxy_forward(
+            client.clone(),
+            connector.clone(),
+            forward_test_config(),
+            "10.0.0.8".parse().unwrap(),
+            Rc::clone(&pool),
+        ));
+        assert_eq!(client.written().as_bytes(), OK_2);
+        assert_eq!(connector.connects(), 1);
+    }
+
+    /// Regression: after a GET carrying a body, the upstream connection was
+    /// kept. An origin that ignores bodies on GET reads the body as a request
+    /// of its own, whose answer then waits for the next request.
+    #[test]
+    fn upstream_is_not_reused_after_a_body_on_get() {
+        let get_with_body: &[u8] =
+            b"GET http://93.184.216.34/a HTTP/1.1\r\nHost: 93.184.216.34\r\n\
+            Content-Length: 5\r\n\r\nhello";
+        let a = SharedConn::new(vec![OK_2, OK_2]);
+        let b = SharedConn::new(vec![OK_2]);
+        let (client, connector) = run_forward_test(vec![get_with_body, GET], &[a, b]);
+        assert_eq!(client.as_bytes(), [OK_2, OK_2].concat());
+        assert_eq!(connector.connects(), 2);
+
+        // A POST body is ordinary and doesn't stop reuse by this client.
+        let post: &[u8] = b"POST http://93.184.216.34/a HTTP/1.1\r\nHost: 93.184.216.34\r\n\
+            Content-Length: 5\r\n\r\nhello";
+        let a = SharedConn::new(vec![OK_2, OK_2]);
+        let (_, connector) = run_forward_test(vec![post, GET], &[a]);
+        assert_eq!(connector.connects(), 1);
+    }
+
+    /// Regression: an upstream connection on which NTLM or Negotiate was used
+    /// went back to the shared pool, handing the user's authenticated
+    /// connection to the next client. It stays with its own client.
+    #[test]
+    fn connection_authenticated_upstream_is_not_shared() {
+        let pooled_after = |request: &[u8], response: &[u8], again: bool| {
+            let pool = new_pool(4, 16, Duration::ZERO, Duration::ZERO);
+            let mut script = vec![response];
+            let mut requests = vec![request];
+            if again {
+                script.push(OK_2);
+                requests.push(request);
+            }
+            let upstream = SharedConn::new(script);
+            let connector = ScriptConnect::new(&[upstream]);
+            block_on(proxy_forward(
+                SharedConn::new(requests),
+                connector.clone(),
+                forward_test_config(),
+                "10.0.0.7".parse().unwrap(),
+                Rc::clone(&pool),
+            ));
+            let pooled = pool.borrow().total;
+            (pooled, connector.connects())
+        };
+        let ntlm: &[u8] = b"GET http://93.184.216.34/a HTTP/1.1\r\nHost: 93.184.216.34\r\n\
+            Authorization: NTLM TlRMTVNTUAADAAAA\r\n\r\n";
+        let challenge: &[u8] =
+            b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Negotiate\r\nContent-Length: 0\r\n\r\n";
+        // Baseline: an ordinary keep-alive connection is pooled.
+        assert_eq!(pooled_after(GET, OK_2, false), (1, 1));
+        assert_eq!(pooled_after(ntlm, OK_2, false), (0, 1));
+        assert_eq!(pooled_after(GET, challenge, false), (0, 1));
+        // Its own client keeps using it (the handshake needs that).
+        assert_eq!(pooled_after(ntlm, OK_2, true), (0, 1));
     }
 
     /// Regression: error responses were written with no time limit, so a

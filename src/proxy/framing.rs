@@ -690,11 +690,30 @@ pub enum ResponseHead {
         /// with `Connection: keep-alive`). Never true for `UntilClose`.
         keep_alive: bool,
         body: ResponseBody,
+        /// The status code.
+        status: u16,
+        /// A 401 offering NTLM or Negotiate: authentication that, once done,
+        /// belongs to the connection rather than to each request (see
+        /// `is_connection_auth`).
+        connection_auth: bool,
     },
     /// Need more bytes.
     Incomplete,
     /// Malformed head or rejected framing.
     Error(MessageError),
+}
+
+/// True if an `Authorization` value, or one challenge of a `WWW-Authenticate`
+/// value, is for NTLM or Negotiate. Those schemes authenticate the TCP
+/// connection, not the request: after the handshake every later request on
+/// that connection is treated as the user's. So a connection that has seen
+/// one must never be handed to another client.
+pub fn is_connection_auth(value: &[u8]) -> bool {
+    let scheme = trim_ows(value)
+        .split(|&c| c == b' ')
+        .next()
+        .unwrap_or_default();
+    eq_ignore_ascii_case_bytes(scheme, b"ntlm") || eq_ignore_ascii_case_bytes(scheme, b"negotiate")
 }
 
 /// True if any `Connection` header in `pairs` lists `token` (case-insensitive).
@@ -747,11 +766,19 @@ pub fn scan_response_head(buf: &[u8], head_request: bool) -> ResponseHead {
     } else {
         !connection_has_token(&pairs, b"close")
     };
+    let connection_auth = code == 401
+        && pairs
+            .iter()
+            .filter(|(name, _)| eq_ignore_ascii_case_bytes(name, b"www-authenticate"))
+            .flat_map(|(_, value)| value.split(|&c| c == b','))
+            .any(is_connection_auth);
     let complete = |interim: bool, keep_alive: bool, body: ResponseBody| ResponseHead::Complete {
         head: head_end,
         interim,
         keep_alive,
         body,
+        status: code,
+        connection_auth,
     };
 
     // (1) Responses that never carry a body.
@@ -941,6 +968,52 @@ mod tests {
         assert_eq!(
             find_head_end(b"HTTP/1.1 200 OK\r\n\r\na\nb"),
             HeadEnd::At(19)
+        );
+    }
+
+    #[test]
+    fn connection_auth_schemes_are_recognised() {
+        for yes in [
+            &b"NTLM TlRMTVNTUAABAAAA"[..],
+            b"Negotiate YIIGhgYGKwYBBQUC",
+            b"ntlm",
+            b"  negotiate",
+        ] {
+            assert!(is_connection_auth(yes), "{yes:?}");
+        }
+        for no in [
+            &b"Basic dXNlcjpwYXNz"[..],
+            b"Bearer x",
+            b"NTLMv2",
+            b"",
+            b"Digest a=NTLM",
+        ] {
+            assert!(!is_connection_auth(no), "{no:?}");
+        }
+        let scan = |raw: &[u8]| match scan_response_head(raw, false) {
+            ResponseHead::Complete {
+                status,
+                connection_auth,
+                ..
+            } => (status, connection_auth),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            scan(b"HTTP/1.1 401 No\r\nWWW-Authenticate: Basic realm=\"x\", NTLM\r\nContent-Length: 0\r\n\r\n"),
+            (401, true)
+        );
+        assert_eq!(
+            scan(b"HTTP/1.1 401 No\r\nWWW-Authenticate: Negotiate\r\nContent-Length: 0\r\n\r\n"),
+            (401, true)
+        );
+        assert_eq!(
+            scan(b"HTTP/1.1 401 No\r\nWWW-Authenticate: Basic realm=\"x\"\r\nContent-Length: 0\r\n\r\n"),
+            (401, false)
+        );
+        // Only a 401 asks for authentication.
+        assert_eq!(
+            scan(b"HTTP/1.1 200 OK\r\nWWW-Authenticate: NTLM\r\nContent-Length: 0\r\n\r\n"),
+            (200, false)
         );
     }
 
@@ -1587,6 +1660,7 @@ mod tests {
                 interim,
                 keep_alive,
                 body,
+                ..
             } => (head, interim, keep_alive, body),
         };
         let body_len = match body {
