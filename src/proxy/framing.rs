@@ -286,6 +286,39 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
+/// Where a message head ends, found the way the proxy forwards it: at the
+/// first CRLF CRLF.
+#[derive(Debug, PartialEq, Eq)]
+enum HeadEnd {
+    /// The head is the first this many bytes.
+    At(usize),
+    /// No end yet.
+    Incomplete,
+    /// A line ends in a bare LF.
+    BareLf,
+}
+
+/// Find the end of the head at the start of `buf`, rejecting bare LF line
+/// endings. httparse accepts those and stops at the first empty line, `\n\n`
+/// included, while the proxy forwards everything up to the first `\r\n\r\n`
+/// as the head. A head with a bare LF can therefore be read as ending earlier
+/// than what is forwarded — and the bytes in between, framed as nothing, would
+/// reach the client as the start of the next response.
+fn find_head_end(buf: &[u8]) -> HeadEnd {
+    let mut from = 0;
+    while let Some(offset) = buf[from..].iter().position(|&b| b == b'\n') {
+        let lf = from + offset;
+        if lf == 0 || buf[lf - 1] != b'\r' {
+            return HeadEnd::BareLf;
+        }
+        if lf >= 3 && &buf[lf - 3..=lf] == b"\r\n\r\n" {
+            return HeadEnd::At(lf + 1);
+        }
+        from = lf + 1;
+    }
+    HeadEnd::Incomplete
+}
+
 /// Max header bytes / count we'll parse before rejecting (slowloris / resource
 /// guard). A real proxy tunes these; these are sane defaults for the spike.
 pub const MAX_HEADERS: usize = 100;
@@ -395,10 +428,11 @@ pub fn scan_message_with_metadata(
     is_request: bool,
     max_body: u64,
 ) -> (MessageScan, Option<MessageMetadata>) {
-    // 1. Head must be terminated by CRLFCRLF.
-    let head_end = match find(buf, b"\r\n\r\n") {
-        Some(i) => i + 4,
-        None => return (MessageScan::Incomplete, None),
+    // 1. Head must be terminated by CRLFCRLF, with CRLF line endings throughout.
+    let head_end = match find_head_end(buf) {
+        HeadEnd::At(end) => end,
+        HeadEnd::Incomplete => return (MessageScan::Incomplete, None),
+        HeadEnd::BareLf => return (MessageScan::Error(MessageError::BadHead), None),
     };
 
     // 2. Parse the head with httparse to extract headers for framing.
@@ -407,8 +441,7 @@ pub fn scan_message_with_metadata(
     let pairs: Vec<(&[u8], &[u8])> = if is_request {
         let mut req = httparse::Request::new(&mut headers);
         match req.parse(buf) {
-            Ok(httparse::Status::Complete(n)) => {
-                debug_assert_eq!(n, head_end);
+            Ok(httparse::Status::Complete(n)) if n == head_end => {
                 // Build the metadata once, alongside the pairs Vec that
                 // analyze_framing needs — both come from the same httparse
                 // output, so this is the single source of truth per request.
@@ -438,23 +471,23 @@ pub fn scan_message_with_metadata(
             Err(httparse::Error::TooManyHeaders) => {
                 return (MessageScan::Error(MessageError::TooManyHeaders), None)
             }
-            Err(_) => return (MessageScan::Error(MessageError::BadHead), None),
+            // Malformed, or ending somewhere other than the head forwarded.
+            _ => return (MessageScan::Error(MessageError::BadHead), None),
         }
     } else {
         let mut resp = httparse::Response::new(&mut headers);
         match resp.parse(buf) {
-            Ok(httparse::Status::Complete(n)) => {
-                debug_assert_eq!(n, head_end);
-                resp.headers
-                    .iter()
-                    .map(|h| (h.name.as_bytes(), h.value))
-                    .collect()
-            }
+            Ok(httparse::Status::Complete(n)) if n == head_end => resp
+                .headers
+                .iter()
+                .map(|h| (h.name.as_bytes(), h.value))
+                .collect(),
             Ok(httparse::Status::Partial) => return (MessageScan::Incomplete, None),
             Err(httparse::Error::TooManyHeaders) => {
                 return (MessageScan::Error(MessageError::TooManyHeaders), None)
             }
-            Err(_) => return (MessageScan::Error(MessageError::BadHead), None),
+            // Malformed, or ending somewhere other than the head forwarded.
+            _ => return (MessageScan::Error(MessageError::BadHead), None),
         }
     };
 
@@ -544,19 +577,21 @@ pub enum RequestHead {
 /// on a request — route it, start forwarding it — before the body has arrived,
 /// and wait for the body by length instead of re-parsing on every read.
 pub fn parse_request_head(buf: &[u8], max_body: u64) -> RequestHead {
-    let head_end = match find(buf, b"\r\n\r\n") {
-        Some(i) => i + 4,
-        None => return RequestHead::Incomplete,
+    let head_end = match find_head_end(buf) {
+        HeadEnd::At(end) => end,
+        HeadEnd::Incomplete => return RequestHead::Incomplete,
+        HeadEnd::BareLf => return RequestHead::Error(MessageError::BadHead),
     };
     let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
     let mut req = httparse::Request::new(&mut headers);
     match req.parse(buf) {
-        Ok(httparse::Status::Complete(n)) => debug_assert_eq!(n, head_end),
+        Ok(httparse::Status::Complete(n)) if n == head_end => {}
         Ok(httparse::Status::Partial) => return RequestHead::Incomplete,
         Err(httparse::Error::TooManyHeaders) => {
             return RequestHead::Error(MessageError::TooManyHeaders)
         }
-        Err(_) => return RequestHead::Error(MessageError::BadHead),
+        // Malformed, or ending somewhere other than the head forwarded.
+        _ => return RequestHead::Error(MessageError::BadHead),
     }
     let pairs: Vec<(&[u8], &[u8])> = req
         .headers
@@ -658,19 +693,21 @@ fn connection_has_token(pairs: &[(&[u8], &[u8])], token: &[u8]) -> bool {
 ///   3. Content-Length => that many bytes.
 ///   4. Neither => the body runs until the upstream closes the connection.
 pub fn scan_response_head(buf: &[u8], head_request: bool) -> ResponseHead {
-    let head_end = match find(buf, b"\r\n\r\n") {
-        Some(i) => i + 4,
-        None => return ResponseHead::Incomplete,
+    let head_end = match find_head_end(buf) {
+        HeadEnd::At(end) => end,
+        HeadEnd::Incomplete => return ResponseHead::Incomplete,
+        HeadEnd::BareLf => return ResponseHead::Error(MessageError::BadHead),
     };
     let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
     let mut resp = httparse::Response::new(&mut headers);
     match resp.parse(buf) {
-        Ok(httparse::Status::Complete(n)) => debug_assert_eq!(n, head_end),
+        Ok(httparse::Status::Complete(n)) if n == head_end => {}
         Ok(httparse::Status::Partial) => return ResponseHead::Incomplete,
         Err(httparse::Error::TooManyHeaders) => {
             return ResponseHead::Error(MessageError::TooManyHeaders)
         }
-        Err(_) => return ResponseHead::Error(MessageError::BadHead),
+        // Malformed, or ending somewhere other than the head forwarded.
+        _ => return ResponseHead::Error(MessageError::BadHead),
     }
     let code = resp.code.unwrap_or(0);
     let http10 = resp.version == Some(0);
@@ -858,6 +895,65 @@ impl ChunkedTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn head_end_is_the_first_crlf_crlf_and_bare_lf_is_rejected() {
+        assert_eq!(
+            find_head_end(b"GET / HTTP/1.1\r\nHost: x\r\n\r\nbody"),
+            HeadEnd::At(27)
+        );
+        assert_eq!(
+            find_head_end(b"GET / HTTP/1.1\r\nHost: x\r\n"),
+            HeadEnd::Incomplete
+        );
+        assert_eq!(find_head_end(b""), HeadEnd::Incomplete);
+        assert_eq!(find_head_end(b"\n"), HeadEnd::BareLf);
+        assert_eq!(
+            find_head_end(b"GET / HTTP/1.1\nHost: x\r\n\r\n"),
+            HeadEnd::BareLf
+        );
+        // A bare LF in the body is not the head's business.
+        assert_eq!(
+            find_head_end(b"HTTP/1.1 200 OK\r\n\r\na\nb"),
+            HeadEnd::At(19)
+        );
+    }
+
+    /// Regression: httparse ends a head at a bare-LF empty line, while the
+    /// proxy forwarded everything up to the first CRLF CRLF as the head. A
+    /// website could so hide a second response inside the first one's head,
+    /// and it was served as the answer to the client's next request.
+    #[test]
+    fn a_response_head_with_bare_lf_line_endings_is_rejected() {
+        let smuggling: &[u8] = b"HTTP/1.1 200 OK\nContent-Length: 0\n\n\
+            HTTP/1.1 200 OK\nContent-Length: 12\n\nINJECTED!!!!\r\n\r\n";
+        assert_eq!(
+            scan_response_head(smuggling, false),
+            ResponseHead::Error(MessageError::BadHead)
+        );
+        assert_eq!(
+            scan_message_limited(smuggling, false, 0),
+            MessageScan::Error(MessageError::BadHead)
+        );
+        // Rejected as soon as the bare LF arrives, not when CRLF CRLF does.
+        assert_eq!(
+            scan_response_head(b"HTTP/1.1 200 OK\n", false),
+            ResponseHead::Error(MessageError::BadHead)
+        );
+    }
+
+    #[test]
+    fn a_request_head_with_bare_lf_line_endings_is_rejected() {
+        let request: &[u8] = b"GET / HTTP/1.1\nHost: x\n\nGET /b HTTP/1.1\r\nHost: y\r\n\r\n";
+        assert_eq!(
+            parse_request_head(request, 0),
+            RequestHead::Error(MessageError::BadHead)
+        );
+        assert_eq!(
+            scan_message_limited(request, true, 0),
+            MessageScan::Error(MessageError::BadHead)
+        );
+    }
 
     fn h(pairs: &[(&'static str, &'static str)]) -> Vec<(&'static [u8], &'static [u8])> {
         pairs
