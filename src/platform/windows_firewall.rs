@@ -15,6 +15,7 @@
 //! Changing rules needs administrator rights. When the process is not
 //! elevated it relaunches itself through a UAC prompt and waits.
 
+use super::windows_util::{strip_verbatim, system_dir, to_wide};
 use crate::config::Config;
 use std::ffi::c_void;
 use std::net::{IpAddr, SocketAddr};
@@ -70,6 +71,9 @@ pub enum Scope {
         local_ip: Option<IpAddr>,
         /// Empty means any source.
         remote_ips: Vec<String>,
+        /// Whether the rule also applies on networks Windows counts as
+        /// Public (`app.firewall_public_networks`).
+        public_networks: bool,
     },
     /// Any protocol, any port: upstream connections and DNS queries.
     Outbound,
@@ -91,6 +95,7 @@ impl RuleSpec {
                 protocol,
                 port,
                 remote_ips,
+                public_networks,
                 ..
             } => {
                 let from = if remote_ips.is_empty() {
@@ -98,7 +103,12 @@ impl RuleSpec {
                 } else {
                     remote_ips.join(",")
                 };
-                format!("in   {protocol} {port} from {from}")
+                let networks = if *public_networks {
+                    ""
+                } else {
+                    ", private/domain networks only"
+                };
+                format!("in   {protocol} {port} from {from}{networks}")
             }
         }
     }
@@ -118,31 +128,71 @@ fn inbound_reach(listen: &str, allowed: &[String]) -> Option<(u16, Option<IpAddr
         return Some((addr.port(), local_ip, Vec::new()));
     }
 
-    let entry_ip = |entry: &str| entry.split('/').next()?.parse::<IpAddr>().ok();
     // A listener on `::` may take IPv4 clients too; any other address takes
     // only its own family, and netsh rejects a rule that mixes them.
     let dual_stack = ip.is_unspecified() && ip.is_ipv6();
-    let remote: Vec<String> = allowed
+    let usable: Vec<(IpAddr, u8)> = allowed
         .iter()
-        .filter(|entry| {
-            entry_ip(entry)
-                .is_some_and(|e| !e.is_loopback() && (dual_stack || e.is_ipv4() == ip.is_ipv4()))
-        })
-        .cloned()
+        .filter_map(|entry| normalize_entry(entry))
+        .filter(|(net, _)| !net.is_loopback() && (dual_stack || net.is_ipv4() == ip.is_ipv4()))
         .collect();
-    if remote.is_empty() {
+    if usable.is_empty() {
         return None;
     }
     // An "everything" entry makes the list pointless, and netsh spells it `any`.
-    if remote.iter().any(|entry| entry.ends_with("/0")) {
+    if usable.iter().any(|(_, prefix)| *prefix == 0) {
         return Some((addr.port(), local_ip, Vec::new()));
     }
+    let mut remote: Vec<String> = Vec::new();
+    for (net, prefix) in usable {
+        let full = if net.is_ipv4() { 32 } else { 128 };
+        let entry = if prefix == full {
+            net.to_string()
+        } else {
+            format!("{net}/{prefix}")
+        };
+        if !remote.contains(&entry) {
+            remote.push(entry);
+        }
+    }
     Some((addr.port(), local_ip, remote))
+}
+
+/// An `allowed_source_ips` entry as its network address and prefix length,
+/// or `None` if it is not an address or CIDR block.
+///
+/// The config reads prefixes as numbers, so it takes spellings such as
+/// `/024`, `/+24` or `/00`, and blocks with host bits set
+/// (`192.168.1.7/24`). netsh may read those differently or refuse them, so
+/// it gets one plain spelling of the same block.
+fn normalize_entry(entry: &str) -> Option<(IpAddr, u8)> {
+    let (addr, prefix) = match entry.trim().split_once('/') {
+        Some((addr, prefix)) => (addr, Some(prefix)),
+        None => (entry.trim(), None),
+    };
+    let ip: IpAddr = addr.parse().ok()?;
+    let full: u8 = if ip.is_ipv4() { 32 } else { 128 };
+    let prefix = match prefix {
+        Some(p) => p.parse::<u8>().ok().filter(|p| *p <= full)?,
+        None => full,
+    };
+    let net = match ip {
+        IpAddr::V4(v4) => {
+            let mask = u32::MAX.checked_shl(u32::from(32 - prefix)).unwrap_or(0);
+            IpAddr::from(std::net::Ipv4Addr::from(u32::from(v4) & mask))
+        }
+        IpAddr::V6(v6) => {
+            let mask = u128::MAX.checked_shl(u32::from(128 - prefix)).unwrap_or(0);
+            IpAddr::from(std::net::Ipv6Addr::from(u128::from(v6) & mask))
+        }
+    };
+    Some((net, prefix))
 }
 
 /// The rules this config needs, bound to `program`.
 pub fn plan_rules(config: &Config, program: &str) -> Vec<RuleSpec> {
     let allowed = &config.proxy.security.allowed_source_ips;
+    let public_networks = config.app.firewall_public_networks;
     let mut rules = Vec::new();
     let mut inbound = |name: &'static str, protocol: &'static str, listen: &str| {
         if let Some((port, local_ip, remote_ips)) = inbound_reach(listen, allowed) {
@@ -154,6 +204,7 @@ pub fn plan_rules(config: &Config, program: &str) -> Vec<RuleSpec> {
                     port,
                     local_ip,
                     remote_ips,
+                    public_networks,
                 },
             });
         }
@@ -177,8 +228,17 @@ pub fn plan_rules(config: &Config, program: &str) -> Vec<RuleSpec> {
 /// Everything about `rule` except its name, as `netsh` arguments. Built as
 /// one raw string because netsh wants the quotes inside each `key="value"`.
 fn rule_settings(rule: &RuleSpec) -> String {
+    // Outbound is needed on every network. The text for `any` is what it
+    // always was, so the ids of existing rules stay valid.
+    let profile = match &rule.scope {
+        Scope::Inbound {
+            public_networks: false,
+            ..
+        } => "private,domain",
+        _ => "any",
+    };
     let mut args = format!(
-        "action=allow enable=yes profile=any program=\"{}\"",
+        "action=allow enable=yes profile={profile} program=\"{}\"",
         rule.program
     );
     match &rule.scope {
@@ -188,6 +248,7 @@ fn rule_settings(rule: &RuleSpec) -> String {
             port,
             local_ip,
             remote_ips,
+            ..
         } => {
             args.push_str(&format!(" dir=in protocol={protocol} localport={port}"));
             if let Some(ip) = local_ip {
@@ -219,10 +280,35 @@ pub fn fingerprint(rule: &RuleSpec) -> String {
 }
 
 /// The `netsh` command line that creates `rule`.
-pub fn netsh_add_command(rule: &RuleSpec) -> String {
+#[cfg(test)]
+fn netsh_add_command(rule: &RuleSpec) -> String {
+    netsh_add_command_named(rule, rule.name)
+}
+
+/// The ids of `rules`, as one argument for the elevated relaunch. The child
+/// reads the config again after the UAC prompt, and refuses to act when it
+/// no longer gives the rules the user asked for.
+fn plan_id(rules: &[RuleSpec]) -> String {
+    rules.iter().map(fingerprint).collect::<Vec<_>>().join(",")
+}
+
+/// In the elevated child: refuse unless the config, read again after the UAC
+/// prompt, gives the rules the parent planned. The config file can change
+/// while the prompt is open, and the user approved what the parent showed.
+fn check_plan(rules: &[RuleSpec], expected: Option<&str>) -> Result<(), String> {
+    match expected {
+        Some(expected) if expected == plan_id(rules) => Ok(()),
+        Some(_) => Err("the config file changed while the UAC prompt was open; \
+             no rules changed. Run the command again."
+            .to_string()),
+        None => Err("--expect-rules is missing; no rules changed".to_string()),
+    }
+}
+
+/// The `netsh` command line that creates `rule` under the name `name`.
+fn netsh_add_command_named(rule: &RuleSpec, name: &str) -> String {
     format!(
-        "advfirewall firewall add rule name=\"{}\" description=\"{MANAGED_MARK} (id {})\" {}",
-        rule.name,
+        "advfirewall firewall add rule name=\"{name}\" description=\"{MANAGED_MARK} (id {})\" {}",
         fingerprint(rule),
         rule_settings(rule)
     )
@@ -240,9 +326,9 @@ fn netsh_show_command(name: &str) -> String {
 /// what it printed. The text is localized, so callers must not parse it.
 fn run_netsh(raw_args: &str) -> std::io::Result<(bool, String)> {
     // Full path: this also runs elevated, where a `netsh.exe` earlier on PATH
-    // must not be picked up.
-    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
-    let output = Command::new(format!(r"{root}\System32\netsh.exe"))
+    // must not be picked up. The folder comes from Windows, not from
+    // `%SystemRoot%`, which the user's own environment can redirect.
+    let output = Command::new(system_dir()?.join("netsh.exe"))
         .raw_arg(raw_args)
         .output()?;
     let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -265,12 +351,16 @@ pub enum RuleState {
     /// More than one rule has this name. One of them may be Bunker's, but
     /// the others can allow anything.
     Duplicate,
+    /// Bunker's, with the right id, but its settings were changed since,
+    /// say in the Windows Firewall console.
+    Edited,
 }
 
 impl RuleState {
     fn label(self) -> &'static str {
         match self {
             Self::Ok => "ok",
+            Self::Edited => "edited",
             Self::Missing => "missing",
             Self::Stale => "other path",
             Self::Changed => "outdated",
@@ -290,7 +380,11 @@ fn state_from_show(found: bool, output: &str, rule: &RuleSpec) -> RuleState {
         return RuleState::Duplicate;
     }
     if output.contains(&fingerprint(rule)) {
-        return RuleState::Ok;
+        return if edited_fields(output, rule).is_empty() {
+            RuleState::Ok
+        } else {
+            RuleState::Edited
+        };
     }
     if !output.contains(MANAGED_MARK) {
         return RuleState::Foreign;
@@ -305,10 +399,84 @@ fn state_from_show(found: bool, output: &str, rule: &RuleSpec) -> RuleState {
     }
 }
 
+/// The fields of a rule, as `netsh ... show rule verbose` printed them, that
+/// differ from what Bunker created. The id in the description only says
+/// what the rule was made for; this reads what it does now.
+///
+/// Only English output can be read. A field whose label is not found is
+/// not checked, so on other languages this finds nothing.
+fn edited_fields(output: &str, rule: &RuleSpec) -> Vec<&'static str> {
+    let field = |label: &str| {
+        output
+            .lines()
+            .find_map(|l| english_field(l.trim_end(), label))
+    };
+    let mut edited = Vec::new();
+    let mut check = |label: &'static str, ok: &dyn Fn(&str) -> bool| {
+        if field(label).is_some_and(|value| !ok(value)) {
+            edited.push(label);
+        }
+    };
+    check("Enabled", &|v| v == "Yes");
+    check("Action", &|v| v == "Allow");
+    match &rule.scope {
+        Scope::Outbound => {
+            check("Direction", &|v| v == "Out");
+            check("Profiles", &|v| v == "Domain,Private,Public");
+        }
+        Scope::Inbound {
+            protocol,
+            port,
+            local_ip,
+            remote_ips,
+            public_networks,
+        } => {
+            check("Direction", &|v| v == "In");
+            check("Profiles", &|v| {
+                v == if *public_networks {
+                    "Domain,Private,Public"
+                } else {
+                    "Domain,Private"
+                }
+            });
+            check("Protocol", &|v| v.eq_ignore_ascii_case(protocol));
+            check("LocalPort", &|v| v == port.to_string());
+            check("LocalIP", &|v| match local_ip {
+                None => v == "Any",
+                Some(ip) => normalize_entry(v) == normalize_entry(&ip.to_string()),
+            });
+            check("RemoteIP", &|v| {
+                if remote_ips.is_empty() {
+                    return v == "Any";
+                }
+                let mut shown: Vec<_> = v.split(',').map(normalize_entry).collect();
+                let mut planned: Vec<_> = remote_ips.iter().map(|e| normalize_entry(e)).collect();
+                shown.sort();
+                planned.sort();
+                shown == planned
+            });
+        }
+    }
+    edited
+}
+
 pub fn rule_state(rule: &RuleSpec) -> RuleState {
+    rule_state_and_edits(rule).0
+}
+
+/// The rule's state, and for an edited rule, which fields were changed.
+fn rule_state_and_edits(rule: &RuleSpec) -> (RuleState, Vec<&'static str>) {
     match run_netsh(&netsh_show_command(rule.name)) {
-        Ok((found, output)) => state_from_show(found, &output, rule),
-        Err(_) => RuleState::Missing,
+        Ok((found, output)) => {
+            let state = state_from_show(found, &output, rule);
+            let edits = if state == RuleState::Edited {
+                edited_fields(&output, rule)
+            } else {
+                Vec::new()
+            };
+            (state, edits)
+        }
+        Err(_) => (RuleState::Missing, Vec::new()),
     }
 }
 
@@ -322,15 +490,6 @@ pub fn resolved_exe_path() -> std::io::Result<String> {
     let exe = std::env::current_exe()?;
     let real = std::fs::canonicalize(&exe).unwrap_or(exe);
     Ok(strip_verbatim(&real.to_string_lossy()))
-}
-
-/// Turn `\\?\C:\x` into `C:\x` and `\\?\UNC\host\share` into `\\host\share`.
-pub fn strip_verbatim(path: &str) -> String {
-    if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{rest}")
-    } else {
-        path.strip_prefix(r"\\?\").unwrap_or(path).to_string()
-    }
 }
 
 // ---- Elevation ----
@@ -385,10 +544,6 @@ const SEE_MASK_NOCLOSEPROCESS: u32 = 0x40;
 const SW_HIDE: i32 = 0;
 const INFINITE: u32 = 0xFFFF_FFFF;
 const ERROR_CANCELLED: i32 = 1223;
-
-fn to_wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
 
 pub fn is_elevated() -> bool {
     unsafe {
@@ -452,18 +607,73 @@ fn delete_all() {
     }
 }
 
-fn apply_add(rules: &[RuleSpec]) -> Result<(), String> {
+/// Delete rules an interrupted `add` left under their pending name.
+fn delete_pending() {
+    for name in RULE_NAMES {
+        let _ = run_netsh(&netsh_delete_command(&pending_name(name)));
+    }
+}
+
+fn remove_all() {
     delete_all();
+    delete_pending();
+}
+
+/// The name a new rule has between being created and replacing the old one.
+fn pending_name(name: &str) -> String {
+    format!("{name} (pending)")
+}
+
+/// Whether `name` is one of Bunker's rules, or one on its way to becoming one.
+fn is_own_rule_name(name: &str) -> bool {
+    let base = name.strip_suffix(" (pending)").unwrap_or(name);
+    RULE_NAMES.contains(&base)
+}
+
+fn netsh_rename_command(from: &str, to: &str) -> String {
+    format!("advfirewall firewall set rule name=\"{from}\" new name=\"{to}\"")
+}
+
+/// Replace Bunker's rules with `rules`.
+///
+/// The new rules are created under a pending name first, and the old ones
+/// are deleted only once all of them exist. Deleting first, as before, left
+/// fewer rules than there had been when netsh then refused one.
+fn apply_add(rules: &[RuleSpec]) -> Result<(), String> {
+    // Left over from an earlier run that stopped half-way.
+    delete_pending();
     for rule in rules {
-        let (ok, output) =
-            run_netsh(&netsh_add_command(rule)).map_err(|e| format!("could not run netsh: {e}"))?;
-        if !ok {
-            return Err(format!(
+        let command = netsh_add_command_named(rule, &pending_name(rule.name));
+        let refused = match run_netsh(&command) {
+            Ok((true, _)) => None,
+            Ok((false, output)) => Some(format!(
                 "netsh refused rule \"{}\": {}",
                 rule.name,
                 output.trim()
+            )),
+            Err(e) => Some(format!("could not run netsh: {e}")),
+        };
+        if let Some(problem) = refused {
+            delete_pending();
+            return Err(format!(
+                "{problem}\nThe existing rules were left as they were."
             ));
         }
+    }
+    delete_all();
+    let mut failed = Vec::new();
+    for rule in rules {
+        let renamed = run_netsh(&netsh_rename_command(&pending_name(rule.name), rule.name));
+        if !matches!(renamed, Ok((true, _))) {
+            failed.push(rule.name);
+        }
+    }
+    if !failed.is_empty() {
+        // The rules exist and work, under their pending names.
+        return Err(format!(
+            "could not rename the new rules into place: {}; run `bunker --firewall add` again",
+            failed.join(", ")
+        ));
     }
     Ok(())
 }
@@ -513,7 +723,7 @@ fn english_field<'a>(line: &'a str, label: &str) -> Option<&'a str> {
 fn other_rules_in(dump: &str, program: &str) -> Vec<FoundRule> {
     rules_for_program_in(dump, program)
         .into_iter()
-        .filter(|rule| !RULE_NAMES.contains(&rule.name.as_str()))
+        .filter(|rule| !is_own_rule_name(&rule.name))
         .collect()
 }
 
@@ -676,6 +886,21 @@ fn distinct(names: &[String]) -> Vec<&str> {
     seen
 }
 
+/// `rules` with the same state and name listed once, with how many there
+/// are, in first-seen order. Windows' "Allow access" prompt makes a TCP and
+/// a UDP rule of the same name, which `status` listed twice.
+fn grouped(rules: &[FoundRule]) -> Vec<(&'static str, &str, usize)> {
+    let mut groups: Vec<(&'static str, &str, usize)> = Vec::new();
+    for rule in rules {
+        let key = (rule.describe(), rule.name.as_str());
+        match groups.iter_mut().find(|g| (g.0, g.1) == key) {
+            Some(group) => group.2 += 1,
+            None => groups.push((key.0, key.1, 1)),
+        }
+    }
+    groups
+}
+
 /// Delete the rules bound to this executable that Bunker does not manage.
 fn delete_others(program: &str) {
     for name in distinct(&other_rules(program).names()) {
@@ -698,19 +923,27 @@ fn print_status(rules: &[RuleSpec], program: &str) -> bool {
     let mut outdated = false;
     let mut unchecked = false;
     let mut duplicate = false;
+    let mut edited = false;
     for rule in rules {
-        let state = rule_state(rule);
+        let (state, edits) = rule_state_and_edits(rule);
         all_ok &= state == RuleState::Ok;
         other_path |= state == RuleState::Stale;
         outdated |= state == RuleState::Changed;
         unchecked |= state == RuleState::Foreign;
         duplicate |= state == RuleState::Duplicate;
+        edited |= state == RuleState::Edited;
         println!(
             "  [{:<10}] {:<24} {}",
             state.label(),
             rule.name,
             rule.describe()
         );
+        if !edits.is_empty() {
+            println!(
+                "               changed since Bunker made it: {}",
+                edits.join(", ")
+            );
+        }
     }
     if outdated {
         println!("Note: \"outdated\" rules were made for settings the config no longer has.");
@@ -726,6 +959,10 @@ fn print_status(rules: &[RuleSpec], program: &str) -> bool {
     if duplicate {
         println!("Note: more than one rule has a \"duplicate\" rule's name, and Bunker cannot");
         println!("tell what the extra ones allow. `bunker --firewall add` replaces them all.");
+    }
+    if edited {
+        println!("Note: \"edited\" rules carry Bunker's id but were changed afterwards, so they");
+        println!("may allow more than the config says. `bunker --firewall add` restores them.");
     }
     for name in RULE_NAMES {
         let planned = rules.iter().any(|r| r.name == name);
@@ -743,8 +980,13 @@ fn print_status(rules: &[RuleSpec], program: &str) -> bool {
     if !others.is_empty() {
         println!("Other rules for this bunker.exe, not managed by Bunker:");
         for (dir, list) in [("in ", &others.inbound), ("out", &others.outbound)] {
-            for rule in list {
-                println!("  [{:<10}] {dir}  {}", rule.describe(), rule.name);
+            for (state, name, count) in grouped(list) {
+                let times = if count > 1 {
+                    format!(" ({count} rules)")
+                } else {
+                    String::new()
+                };
+                println!("  [{state:<10}] {dir}  {name}{times}");
             }
         }
         if others.open_inbound() {
@@ -771,11 +1013,14 @@ fn print_status(rules: &[RuleSpec], program: &str) -> bool {
 /// path it was loaded from, passed on to the elevated relaunch: that process
 /// may run as a different user, with a different home directory.
 /// `elevated_child` marks the relaunched process, which must not prompt again.
+/// `expected_plan` is what the process that asked for elevation passed in
+/// `--expect-rules`: the rules it planned from the config.
 pub fn run(
     action: Action,
     config: Option<&Config>,
     config_path: Option<&str>,
     elevated_child: bool,
+    expected_plan: Option<&str>,
 ) -> Result<(), String> {
     let program = resolved_exe_path().map_err(|e| format!("cannot find own path: {e}"))?;
     let rules = config.map(|c| plan_rules(c, &program));
@@ -804,8 +1049,14 @@ pub fn run(
 
     if is_elevated() {
         match action {
-            Action::Add => apply_add(rules.as_deref().ok_or("no config loaded")?)?,
-            Action::Remove => delete_all(),
+            Action::Add => {
+                let rules = rules.as_deref().ok_or("no config loaded")?;
+                if elevated_child {
+                    check_plan(rules, expected_plan)?;
+                }
+                apply_add(rules)?
+            }
+            Action::Remove => remove_all(),
             Action::RemoveOthers => delete_others(&program),
             Action::Status => unreachable!(),
         }
@@ -816,6 +1067,11 @@ pub fn run(
         if let Some(path) = config_path {
             params.push_str(&format!(" -c \"{path}\""));
         }
+        if let Some(rules) = rules.as_deref().filter(|_| action == Action::Add) {
+            params.push_str(&format!(" --expect-rules {}", plan_id(rules)));
+        }
+        // The elevated copy loads DLLs from its own folder first.
+        super::windows_acl::confirm_before_elevating()?;
         eprintln!("Administrator rights are needed; approve the UAC prompt.");
         match run_elevated(&params)? {
             None => return Err("cancelled at the UAC prompt; no rules changed".to_string()),
@@ -900,6 +1156,14 @@ fn hint_for(rules: &[RuleSpec], states: &[RuleState], open_inbound: bool) -> Opt
         return Some(
             "WARNING: more than one firewall rule has the name of one of Bunker's. \
              Run `bunker --firewall add` to replace them."
+                .to_string(),
+        );
+    }
+    if states.contains(&RuleState::Edited) {
+        return Some(
+            "WARNING: Bunker's firewall rules were changed after Bunker made them \
+             (in the Windows Firewall console?). `bunker --firewall status` shows which. \
+             Run `bunker --firewall add` to restore them."
                 .to_string(),
         );
     }
@@ -988,6 +1252,7 @@ dns:
                 local_ip: Some("192.168.1.1".parse().unwrap()),
                 // Loopback entries never cross the firewall and are left out.
                 remote_ips: vec!["192.168.1.0/24".to_string(), "10.0.0.5".to_string()],
+                public_networks: true,
             }
         );
         assert!(matches!(
@@ -1056,6 +1321,101 @@ dns:
         let allowed = ["0.0.0.0/0".to_string()];
         let (_, _, remote) = inbound_reach("192.168.1.1:8080", &allowed).unwrap();
         assert!(remote.is_empty());
+    }
+
+    /// Regression: entries went to netsh as written, so `/024`, `/+24`,
+    /// `/00` and blocks with host bits set reached it unnormalised.
+    #[test]
+    fn allowlist_entries_get_one_spelling() {
+        let allowed: Vec<String> = [
+            "192.168.1.7/24",
+            "192.168.1.0/+24",
+            "10.0.0.5/32",
+            "10.1.0.0/016",
+            "fd00::1/8",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let (_, _, remote) = inbound_reach("[::]:8080", &allowed).unwrap();
+        assert_eq!(
+            remote,
+            ["192.168.1.0/24", "10.0.0.5", "10.1.0.0/16", "fd00::/8"]
+        );
+
+        let (_, _, remote) =
+            inbound_reach("192.168.1.1:8080", &["0.0.0.0/00".to_string()]).unwrap();
+        assert!(remote.is_empty());
+        // Loopback blocks, however spelled, are still left out.
+        assert_eq!(
+            inbound_reach("192.168.1.1:8080", &["127.1.2.3/8".to_string()]),
+            None
+        );
+        assert_eq!(normalize_entry("10.0.0.0/33"), None);
+        assert_eq!(normalize_entry("10.0.0.0/-1"), None);
+        assert_eq!(normalize_entry("nonsense"), None);
+    }
+
+    #[test]
+    fn inbound_rules_can_leave_out_public_networks() {
+        let mut private = lan_config();
+        private.app.firewall_public_networks = false;
+        let rules = plan_rules(&private, EXE);
+        assert!(
+            rule_settings(&rules[0]).starts_with("action=allow enable=yes profile=private,domain ")
+        );
+        assert!(rules[0]
+            .describe()
+            .ends_with("private/domain networks only"));
+        // Outbound is needed wherever the machine is.
+        assert!(rule_settings(&rules[3]).contains(" profile=any "));
+        // Rules made under the other setting show as outdated, so `add`
+        // replaces them.
+        let any = &plan_rules(&lan_config(), EXE)[0];
+        assert_ne!(fingerprint(&rules[0]), fingerprint(any));
+        assert_eq!(
+            fingerprint(&rules[3]),
+            fingerprint(&plan_rules(&lan_config(), EXE)[3])
+        );
+    }
+
+    #[test]
+    fn elevated_child_refuses_a_changed_config() {
+        let rules = plan_rules(&lan_config(), EXE);
+        let id = plan_id(&rules);
+        assert_eq!(id.split(',').count(), rules.len());
+        assert!(check_plan(&rules, Some(&id)).is_ok());
+
+        // The config gained an allowlist entry while the prompt was open.
+        let mut changed = lan_config();
+        changed
+            .proxy
+            .security
+            .allowed_source_ips
+            .push("0.0.0.0/0".to_string());
+        let changed = plan_rules(&changed, EXE);
+        assert!(check_plan(&changed, Some(&id)).is_err());
+        // Fewer rules (DNS turned off) is a change too.
+        assert!(check_plan(&rules[..1], Some(&id)).is_err());
+        assert!(check_plan(&rules, None).is_err());
+    }
+
+    #[test]
+    fn new_rules_are_made_under_a_pending_name() {
+        let rule = &plan_rules(&lan_config(), EXE)[0];
+        let command = netsh_add_command_named(rule, &pending_name(rule.name));
+        assert!(command
+            .starts_with("advfirewall firewall add rule name=\"Bunker HTTP Proxy (pending)\" "));
+        assert!(command.contains(&fingerprint(rule)));
+        assert_eq!(
+            netsh_rename_command("Bunker HTTP Proxy (pending)", "Bunker HTTP Proxy"),
+            "advfirewall firewall set rule name=\"Bunker HTTP Proxy (pending)\" \
+             new name=\"Bunker HTTP Proxy\""
+        );
+        // A pending rule left behind is Bunker's, not someone else's.
+        assert!(is_own_rule_name("Bunker outbound (pending)"));
+        assert!(is_own_rule_name("Bunker outbound"));
+        assert!(!is_own_rule_name("bunker.exe (pending)"));
     }
 
     #[test]
@@ -1231,6 +1591,68 @@ dns:
         assert!(!outbound_only.open_inbound());
     }
 
+    /// Regression: "ok" only meant the id was in the description, so a rule
+    /// opened to any address in the Windows Firewall console still showed ok.
+    #[test]
+    fn edited_rules_are_reported() {
+        let rule = &plan_rules(&lan_config(), EXE)[0];
+        // As netsh printed one of Bunker's rules on Windows 11.
+        let shown = |remote: &str, enabled: &str| {
+            format!(
+                "\r\nRule Name:                            Bunker HTTP Proxy\r\n\
+                 ----------------------------------------------------------------------\r\n\
+                 Description:                          {MANAGED_MARK} (id {})\r\n\
+                 Enabled:                              {enabled}\r\n\
+                 Direction:                            In\r\n\
+                 Profiles:                             Domain,Private,Public\r\n\
+                 Grouping:                             \r\n\
+                 LocalIP:                              192.168.1.1/32\r\n\
+                 RemoteIP:                             {remote}\r\n\
+                 Protocol:                             TCP\r\n\
+                 LocalPort:                            8080\r\n\
+                 RemotePort:                           Any\r\n\
+                 Edge traversal:                       No\r\n\
+                 Program:                              {EXE}\r\n\
+                 InterfaceTypes:                       Any\r\n\
+                 Security:                             NotRequired\r\n\
+                 Rule source:                          Local Setting\r\n\
+                 Action:                               Allow\r\nOk.\r\n\r\n",
+                fingerprint(rule)
+            )
+        };
+        let as_made = shown("10.0.0.5/32,192.168.1.0/24", "Yes");
+        assert_eq!(state_from_show(true, &as_made, rule), RuleState::Ok);
+        assert!(edited_fields(&as_made, rule).is_empty());
+
+        let opened = shown("Any", "Yes");
+        assert_eq!(state_from_show(true, &opened, rule), RuleState::Edited);
+        assert_eq!(edited_fields(&opened, rule), ["RemoteIP"]);
+        let off = shown("10.0.0.5/32,192.168.1.0/24", "No");
+        assert_eq!(edited_fields(&off, rule), ["Enabled"]);
+        let widened = shown("10.0.0.5/32,192.168.0.0/16", "Yes");
+        assert_eq!(edited_fields(&widened, rule), ["RemoteIP"]);
+
+        // Labels in another language cannot be read; nothing is claimed.
+        let localized = as_made
+            .replace("RemoteIP:", "IP distante :")
+            .replace("10.0.0.5/32,", "");
+        assert_eq!(state_from_show(true, &localized, rule), RuleState::Ok);
+
+        let outbound = &plan_rules(&lan_config(), EXE)[3];
+        let out = format!(
+            "Rule Name:   Bunker outbound\r\n{}\r\nDescription:   {MANAGED_MARK} (id {})\r\n\
+             Enabled:   Yes\r\nDirection:   Out\r\nProfiles:   Domain,Private,Public\r\n\
+             LocalIP:   Any\r\nRemoteIP:   Any\r\nProtocol:   Any\r\nAction:   Allow\r\n",
+            "-".repeat(70),
+            fingerprint(outbound)
+        );
+        assert_eq!(state_from_show(true, &out, outbound), RuleState::Ok);
+        assert_eq!(
+            state_from_show(true, &out.replace("Allow", "Block"), outbound),
+            RuleState::Edited
+        );
+    }
+
     #[test]
     fn two_rules_with_one_name_are_reported() {
         let rule = &plan_rules(&lan_config(), EXE)[0];
@@ -1284,13 +1706,28 @@ dns:
     }
 
     #[test]
-    fn strip_verbatim_prefixes() {
-        assert_eq!(strip_verbatim(r"\\?\C:\a\bunker.exe"), r"C:\a\bunker.exe");
+    fn status_lists_each_other_rule_once() {
+        let rule = |name: &str, allows: bool| FoundRule {
+            name: name.to_string(),
+            enabled: Some(true),
+            allows: Some(allows),
+        };
+        // The TCP and UDP pair from the "Allow access" prompt, and a block
+        // rule of the same name.
+        let rules = [
+            rule("bunker.exe", true),
+            rule("bunker.exe", true),
+            rule("bunker.exe", false),
+            rule("mine", true),
+        ];
         assert_eq!(
-            strip_verbatim(r"\\?\UNC\host\share\b.exe"),
-            r"\\host\share\b.exe"
+            grouped(&rules),
+            [
+                ("allows", "bunker.exe", 2),
+                ("blocks", "bunker.exe", 1),
+                ("allows", "mine", 1),
+            ]
         );
-        assert_eq!(strip_verbatim(r"C:\a\bunker.exe"), r"C:\a\bunker.exe");
     }
 
     #[test]
@@ -1321,6 +1758,11 @@ dns:
         assert!(hint_for(&rules, &duplicate, false)
             .unwrap()
             .contains("more than one"));
+        let mut edited = all(RuleState::Ok);
+        edited[2] = RuleState::Edited;
+        assert!(hint_for(&rules, &edited, false)
+            .unwrap()
+            .contains("were changed after"));
 
         // Regression: all four rules "ok" said nothing while Windows' own
         // "Allow access" rules let anyone in.

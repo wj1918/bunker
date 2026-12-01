@@ -160,3 +160,8 @@ logging:
 # ============================================================
 app:
   tray_enabled: true                  # Windows only - ignored on other platforms
+  # Windows only: false limits the inbound rules `bunker --firewall add`
+  # makes to networks Windows counts as Private or Domain, so strangers on
+  # a public Wi-Fi with the same subnet are not let in. Leave it on if your
+  # LAN shows as Public (common for a network Windows cannot identify).
+  # firewall_public_networks: true

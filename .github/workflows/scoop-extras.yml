@@ -7,11 +7,16 @@ on:
         description: 'Version to submit (e.g. 0.1.0)'
         required: true
 
+# GITHUB_TOKEN is not used to write anything; the fork is written with
+# WINGET_TOKEN.
+permissions:
+  contents: read
+
 jobs:
   submit:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       # The version is taken from the environment, never pasted into the
       # script, and must look like a version before anything uses it.
       - name: Submit PR to Scoop Extras

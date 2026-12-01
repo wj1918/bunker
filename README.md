@@ -59,7 +59,7 @@ notepad "$env:USERPROFILE\.bunker\config.yaml"
 
 **Option C: Download from [GitHub Releases](https://github.com/wj1918/bunker/releases)**
 
-Install into a folder only you can write to. `%LOCALAPPDATA%\Programs` is one: it lives in your profile, where other users have no access. Avoid a new folder at the top of the drive, such as `C:\Bunker`. By default every signed-in user may modify a folder created there. Anyone could then replace `bunker.exe`, which your startup entry runs at sign-in. They could also plant a DLL beside it, which would run with administrator rights the next time you approve the UAC prompt for `bunker --firewall`.
+Install into a folder only you can write to. `%LOCALAPPDATA%\Programs` is one: it lives in your profile, where other users have no access. Avoid a new folder at the top of the drive, such as `C:\Bunker`. By default every signed-in user may modify a folder created there. Anyone could then replace `bunker.exe`, which your startup entry runs at sign-in. They could also plant a DLL beside it, which would run with administrator rights the next time you approve the UAC prompt for `bunker --firewall`. Bunker checks this: it warns at startup when accounts other than you and the administrators can change its folder, and `bunker --firewall` asks you to type `yes` before it asks for administrator rights from such a folder.
 
 ```powershell
 $dir = "$env:LOCALAPPDATA\Programs\Bunker"
@@ -245,7 +245,16 @@ This asks for administrator rights (one UAC prompt) and creates rules from your 
 | Bunker DNS Server (TCP) | Inbound TCP on the DNS port, used for answers too large for UDP |
 | Bunker outbound | Outbound traffic from `bunker.exe`, needed on hosts that block outbound by default |
 
-Every rule applies only to `bunker.exe`. Inbound rules are limited to the listen address and to `allowed_source_ips`, and apply on all network profiles. A listener on `127.0.0.1` gets no inbound rule.
+Every rule applies only to `bunker.exe`. Inbound rules are limited to the listen address and to `allowed_source_ips`. A listener on `127.0.0.1` gets no inbound rule.
+
+By default the inbound rules apply on every network profile, Public included. Windows calls a network Public until told otherwise, and always for one it cannot identify (such as a LAN with no gateway), so limiting the rules to Private networks would cut many LANs off. On a laptop that joins public Wi-Fi, an allowlist like `192.168.1.0/24` also matches strangers on a café network that uses the same subnet. If your LAN is set to Private (Settings > Network & internet > Properties), limit the rules to Private and Domain networks:
+
+```yaml
+app:
+  firewall_public_networks: false
+```
+
+Then run `bunker --firewall add` again; `status` shows the old rules as outdated until you do.
 
 ```powershell
 bunker --firewall status   # show which rules exist (no administrator rights needed)
@@ -272,19 +281,25 @@ If Windows Firewall blocks outbound traffic by default and no outbound rule cove
 `--firewall` and `--startup` are new after 0.1.5. On 0.1.5, create the rules by hand in **PowerShell as Administrator**, and use `--install` / `--uninstall` for startup:
 
 ```powershell
-New-NetFirewallRule -DisplayName "Bunker HTTP Proxy" `
+# Set these to your bunker.exe and your allowed_source_ips
+$exe = "$env:LOCALAPPDATA\Programs\Bunker\bunker.exe"
+$from = "192.168.1.0/24"
+
+New-NetFirewallRule -DisplayName "Bunker HTTP Proxy" -Program $exe -RemoteAddress $from `
     -Direction Inbound -Protocol TCP -LocalPort 8080 -Action Allow
 
 # Only if using the DNS feature
-New-NetFirewallRule -DisplayName "Bunker DNS Server" `
+New-NetFirewallRule -DisplayName "Bunker DNS Server" -Program $exe -RemoteAddress $from `
     -Direction Inbound -Protocol UDP -LocalPort 53 -Action Allow
-New-NetFirewallRule -DisplayName "Bunker DNS Server (TCP)" `
+New-NetFirewallRule -DisplayName "Bunker DNS Server (TCP)" -Program $exe -RemoteAddress $from `
     -Direction Inbound -Protocol TCP -LocalPort 53 -Action Allow
 
 # Only if your host blocks outbound traffic by default
-New-NetFirewallRule -DisplayName "Bunker outbound" `
-    -Direction Outbound -Program "$env:LOCALAPPDATA\Programs\Bunker\bunker.exe" -Action Allow
+New-NetFirewallRule -DisplayName "Bunker outbound" -Program $exe `
+    -Direction Outbound -Action Allow
 ```
+
+`-Program` limits each rule to `bunker.exe`, and `-RemoteAddress` to your clients. Without them, the rules open ports 8080 and 53 to every program on the machine and every host that can reach it.
 
 ### Step 4: Run Bunker
 
@@ -311,7 +326,7 @@ bunker --startup remove   # Remove auto-start
 bunker --startup status   # Show the startup entry
 ```
 
-Add `-c C:\path\to\config.yaml` to `--startup add` to start with a config other than the default. `--install` and `--uninstall` still work as older names for `add` and `remove`.
+Add `-c C:\path\to\config.yaml` to `--startup add` to start with a config other than the default. `--startup add` checks the config first and refuses an invalid one, since nobody sees the error at login. The entry starts `bunker.exe` directly; entries made by 0.1.5 go through `cmd` and keep working, and `--startup add` replaces them. `--install` and `--uninstall` still work as older names for `add` and `remove`.
 
 ### Step 5: Verify
 

@@ -17,6 +17,13 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
+# Read-only unless a job says otherwise: only `release` and `scoop` write.
+permissions:
+  contents: read
+
+# Actions are pinned to commits, with the tag they were at in the comment: a
+# tag or branch can be moved to other code, a commit cannot. This matters
+# most for the signing action, which receives the Azure credentials.
 jobs:
   guard:
     name: Refuse to overwrite existing release
@@ -49,19 +56,44 @@ jobs:
     if: ${{ github.event_name == 'push' }}
     needs: guard
     runs-on: windows-latest
+    permissions:
+      contents: read
+    # The signing secrets can be moved into this environment and the
+    # environment given required reviewers (repository Settings >
+    # Environments). Until then it has no rules and changes nothing.
+    environment: release
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
         with:
+          toolchain: stable
           targets: x86_64-pc-windows-msvc
 
+      # Exactly the dependency versions in Cargo.lock, and tested, before
+      # anything is signed. .cargo/config.toml links the C runtime
+      # statically; a RUSTFLAGS variable would override that, so none is set.
+      - name: Test
+        run: cargo test --locked --release --target x86_64-pc-windows-msvc
+
       - name: Build
-        run: cargo build --release --target x86_64-pc-windows-msvc
+        run: cargo build --locked --release --target x86_64-pc-windows-msvc
+
+      - name: Check the exe does not load DLLs from its own folder
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -property installationPath
+          $dumpbin = Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Select-Object -First 1
+          $exe = "target\x86_64-pc-windows-msvc\release\bunker.exe"
+          $deps = & $dumpbin.FullName /nologo /dependents $exe | Out-String
+          $load = & $dumpbin.FullName /nologo /loadconfig $exe | Out-String
+          if ($deps -match '(?i)vcruntime|api-ms-win-crt') { throw "bunker.exe links the C runtime dynamically:`n$deps" }
+          if ($load -notmatch '800 Dependent Load Flag') { throw "bunker.exe lacks /DEPENDENTLOADFLAG:0x800:`n$load" }
 
       - name: Sign with Azure Trusted Signing
-        uses: azure/trusted-signing-action@v0.5.0
+        uses: azure/trusted-signing-action@07c81171dd46a04e1b9f382b6c693815828bbbf7 # v0.5.0
         with:
           azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
@@ -74,6 +106,21 @@ jobs:
           file-digest: SHA256
           timestamp-rfc3161: http://timestamp.acs.microsoft.com
           timestamp-digest: SHA256
+
+      - name: Verify the signature
+        shell: pwsh
+        run: |
+          $exe = "target\x86_64-pc-windows-msvc\release\bunker.exe"
+          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if ($signtool) {
+            & $signtool.FullName verify /pa /v $exe
+            if ($LASTEXITCODE -ne 0) { throw "signtool verify failed" }
+          } else {
+            $sig = Get-AuthenticodeSignature $exe
+            if ($sig.Status -ne 'Valid') { throw "Signature status: $($sig.Status) $($sig.StatusMessage)" }
+            if (-not $sig.TimeStamperCertificate) { throw "The signature has no timestamp" }
+          }
 
       # The tag is passed through the environment, never pasted into the
       # script, so its text cannot become code.
@@ -96,7 +143,7 @@ jobs:
           7z a "bunker-$env:TAG-x86_64-pc-windows-msvc.zip" bunker.exe README.md
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: bunker-x86_64-pc-windows-msvc
           path: dist/bunker-*
@@ -109,10 +156,10 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: artifacts
 
@@ -124,7 +171,7 @@ jobs:
           cat ../SHA256SUMS.txt
 
       - name: Create Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           files: artifacts/**/*
           generate_release_notes: true
@@ -141,12 +188,12 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: main
 
       - name: Download Windows artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: bunker-x86_64-pc-windows-msvc
           path: artifacts
@@ -189,8 +236,12 @@ jobs:
     needs: release
     if: ${{ always() && (github.event_name == 'workflow_dispatch' || (needs.release.result == 'success' && !contains(github.ref_name, '-'))) }}
     runs-on: ubuntu-latest
+    # GITHUB_TOKEN only downloads the release asset; the winget fork is
+    # written with WINGET_TOKEN.
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       # The version goes into shell commands, a git branch and YAML manifests,
       # so it is taken from the environment and must look like a version.
@@ -212,7 +263,7 @@ jobs:
 
       - name: Download artifact from workflow
         if: ${{ github.event_name == 'push' }}
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: bunker-x86_64-pc-windows-msvc
           path: artifacts
@@ -262,7 +313,7 @@ jobs:
           PackageName: Bunker
           PackageUrl: https://github.com/wj1918/bunker
           License: Apache-2.0
-          LicenseUrl: https://github.com/wj1918/bunker/blob/master/LICENSE
+          LicenseUrl: https://github.com/wj1918/bunker/blob/main/LICENSE
           ShortDescription: A lightweight HTTP/HTTPS and DNS proxy
           Description: |-
             Bunker is a lightweight HTTP/HTTPS and DNS proxy built with Rust.
