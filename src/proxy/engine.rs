@@ -652,7 +652,13 @@ fn admit(
     // Rate-limit check AFTER the slot is reserved. If the limiter rejects we
     // must give the slot back so the cap stays accurate. (Order: cap before
     // limiter keeps capacity rejection cheaper than per-IP lookup.)
-    if !limiter.lock().unwrap().is_allowed(peer) {
+    // A panic elsewhere while holding the lock must not take every worker's
+    // accept loop down with it: the limiter's table is still usable.
+    let allowed = limiter
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .is_allowed(peer);
+    if !allowed {
         conns.fetch_sub(1, Ordering::AcqRel);
         warn!(client = %peer, "Connection refused: rate limit exceeded");
         return AdmitDecision::Reject(crate::helpers::ACCEPT_RATELIMIT_RESP);
@@ -1732,11 +1738,13 @@ mod tokio_backend {
                 });
             }));
         }
-        accept_loop(listener, &senders, threads);
+        // Returns only when no worker is left to take connections. Dropping
+        // the senders (moved into it) lets any worker still running finish.
+        let result = accept_loop(listener, senders);
         for w in workers {
             let _ = w.join();
         }
-        Ok(())
+        result
     }
 
     /// The proxy's listening socket (single shared, acceptor model), which no
@@ -1799,16 +1807,22 @@ mod tokio_backend {
         Ok(())
     }
 
-    /// Blocking accept loop on the calling thread; round-robins sockets to workers.
+    /// Blocking accept loop on the calling thread; round-robins sockets to
+    /// workers.
+    ///
+    /// A worker that has stopped (its thread panicked) is taken out of the
+    /// rotation and the connection goes to the next one. This used to end the
+    /// loop, so one dead worker stopped the proxy from accepting anything
+    /// while the process kept running. Returns an error only when every
+    /// worker has stopped.
     fn accept_loop(
         listener: std::net::TcpListener,
-        senders: &[tokio::sync::mpsc::UnboundedSender<std::net::TcpStream>],
-        threads: usize,
-    ) {
+        mut senders: Vec<tokio::sync::mpsc::UnboundedSender<std::net::TcpStream>>,
+    ) -> std::io::Result<()> {
         let mut i = 0usize;
         let mut failures = 0u32;
         for stream in listener.incoming() {
-            let stream = match stream {
+            let mut stream = match stream {
                 Ok(s) => {
                     failures = 0;
                     s
@@ -1820,11 +1834,30 @@ mod tokio_backend {
                     continue;
                 }
             };
-            if senders[i % threads].send(stream).is_err() {
-                break;
+            loop {
+                if senders.is_empty() {
+                    return Err(std::io::Error::other(
+                        "every proxy worker thread has stopped",
+                    ));
+                }
+                let next = i % senders.len();
+                match senders[next].send(stream) {
+                    Ok(()) => {
+                        i = next + 1;
+                        break;
+                    }
+                    Err(tokio::sync::mpsc::error::SendError(back)) => {
+                        tracing::error!(
+                            remaining = senders.len() - 1,
+                            "A proxy worker thread stopped; the others take its connections"
+                        );
+                        senders.remove(next);
+                        stream = back;
+                    }
+                }
             }
-            i += 1;
         }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -1866,6 +1899,29 @@ mod tokio_backend {
             };
             let conn = off.connect(addr).await.unwrap();
             assert!(!socket2::SockRef::from(&conn.0).keepalive().unwrap());
+        }
+
+        /// Regression: the accept loop stopped for good as soon as one worker
+        /// had died, while the process kept running.
+        #[test]
+        fn accept_loop_skips_a_dead_worker_and_stops_when_none_is_left() {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (dead_tx, dead_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (live_tx, mut live_rx) = tokio::sync::mpsc::unbounded_channel();
+            drop(dead_rx);
+            let looping = std::thread::spawn(move || accept_loop(listener, vec![dead_tx, live_tx]));
+
+            let _a = std::net::TcpStream::connect(addr).unwrap();
+            let _b = std::net::TcpStream::connect(addr).unwrap();
+            assert!(live_rx.blocking_recv().is_some());
+            assert!(live_rx.blocking_recv().is_some());
+
+            // With the last worker gone, the loop reports it instead of
+            // carrying on with nobody to serve the connections.
+            drop(live_rx);
+            let _c = std::net::TcpStream::connect(addr).unwrap();
+            assert!(looping.join().unwrap().is_err());
         }
 
         /// Regression: the listener set SO_REUSEADDR, which on Windows let a
@@ -2610,6 +2666,27 @@ mod tests {
             pool,
         ));
         (client.written(), connector)
+    }
+
+    /// Regression: admission unwrapped the rate limiter's lock, so one panic
+    /// while it was held made every later accept panic, and with it the
+    /// worker thread's accept loop.
+    #[test]
+    fn admit_survives_a_poisoned_rate_limiter_lock() {
+        let cfg = forward_test_engine_config();
+        let limiter = Arc::new(Mutex::new(RateLimiter::new(cfg.rate_limit.clone())));
+        let held = Arc::clone(&limiter);
+        let _ = std::thread::spawn(move || {
+            let _guard = held.lock().unwrap();
+            panic!("poison the lock");
+        })
+        .join();
+        assert!(limiter.is_poisoned());
+        let conns = AtomicUsize::new(0);
+        assert!(matches!(
+            admit(&cfg, &limiter, &conns, "10.0.0.7".parse().unwrap()),
+            AdmitDecision::Allowed
+        ));
     }
 
     const GET: &[u8] = b"GET http://93.184.216.34/a HTTP/1.1\r\nHost: 93.184.216.34\r\n\r\n";
