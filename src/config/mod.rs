@@ -236,6 +236,9 @@ impl Config {
                 })?;
             }
         }
+        if let Some(file) = &self.logging.file {
+            check_log_file_prefix(&file.file_prefix)?;
+        }
         Ok(())
     }
 
@@ -888,6 +891,24 @@ fn default_log_dir() -> String {
 
 fn default_log_file_prefix() -> String {
     "proxy.log".to_string()
+}
+
+/// A log file prefix must be a plain file name. Old log files are found by
+/// their name in `log_dir`, then compressed and eventually deleted; an empty
+/// prefix, or one naming another folder, would aim that at other files.
+fn check_log_file_prefix(prefix: &str) -> Result<(), String> {
+    let plain = !prefix.is_empty()
+        && prefix != "."
+        && prefix != ".."
+        && !prefix.contains(['/', '\\', ':'])
+        && !prefix.chars().any(char::is_control);
+    if plain {
+        Ok(())
+    } else {
+        Err(format!(
+            "logging.file.file_prefix {prefix:?} must be a plain file name, such as \"proxy.log\""
+        ))
+    }
 }
 
 fn default_max_age_days() -> u64 {
@@ -2051,6 +2072,31 @@ app:
                 .is_ok()
         );
         assert!(Config::default_for_tests().validate().is_ok());
+    }
+
+    /// Regression: an empty prefix made log cleanup compress, and later
+    /// delete, every file in the log folder.
+    #[test]
+    fn validate_rejects_a_log_file_prefix_that_is_not_a_plain_name() {
+        let prefix = |p: &str| {
+            config_from(&format!(
+                "logging:\n  file:\n    log_dir: logs\n    file_prefix: {p:?}\n"
+            ))
+            .validate()
+        };
+        assert!(prefix("proxy.log").is_ok());
+        assert!(prefix("bunker").is_ok());
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../proxy.log",
+            r"logs\proxy.log",
+            "C:proxy.log",
+        ] {
+            let err = prefix(bad).unwrap_err();
+            assert!(err.contains("file_prefix"), "{bad:?}: {err}");
+        }
     }
 
     #[test]

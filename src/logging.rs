@@ -153,40 +153,74 @@ pub fn spawn_log_cleanup_task(config: Arc<LoggingConfig>) {
     if let Some(ref file_config) = config.file {
         let log_dir = file_config.log_dir.clone();
         let file_prefix = file_config.file_prefix.clone();
+        let rotation = file_config.rotation.clone();
         let max_age_days = file_config.max_age_days;
         let compress = file_config.compress;
 
         tokio::spawn(async move {
             // Initial run after 1 minute
             tokio::time::sleep(Duration::from_secs(60)).await;
-            if compress {
-                compress_rotated_logs(&log_dir, &file_prefix);
-            }
-            if max_age_days > 0 {
-                cleanup_old_logs(&log_dir, &file_prefix, max_age_days);
-            }
-
-            // Then hourly (to catch rotated logs promptly)
             loop {
-                tokio::time::sleep(Duration::from_secs(3600)).await;
                 if compress {
-                    compress_rotated_logs(&log_dir, &file_prefix);
+                    compress_rotated_logs(&log_dir, &file_prefix, &rotation);
                 }
                 if max_age_days > 0 {
-                    cleanup_old_logs(&log_dir, &file_prefix, max_age_days);
+                    cleanup_old_logs(&log_dir, &file_prefix, &rotation, max_age_days);
                 }
+                // Then hourly (to catch rotated logs promptly)
+                tokio::time::sleep(Duration::from_secs(3600)).await;
             }
         });
     }
 }
 
+/// A file in the log folder that Bunker's file writer produced, told by its
+/// name: `{prefix}.{date}`, optionally gzipped, where the date is
+/// `YYYY-MM-DD` (daily rotation) or `YYYY-MM-DD-HH` (hourly).
+#[derive(Debug, PartialEq, Eq)]
+struct RotatedLog<'a> {
+    /// The date part, which sorts in time order.
+    date: &'a str,
+    compressed: bool,
+}
+
+/// Recognise a rotated log file by its name. Anything else in the folder —
+/// even a name that merely starts with the prefix, such as `proxy.log.bak` —
+/// is not Bunker's to compress or delete.
+fn rotated_log<'a>(filename: &'a str, prefix: &str) -> Option<RotatedLog<'a>> {
+    let rest = filename.strip_prefix(prefix)?.strip_prefix('.')?;
+    let (date, compressed) = match rest.strip_suffix(".gz") {
+        Some(date) => (date, true),
+        None => (rest, false),
+    };
+    let shape_ok = |pattern: &str| {
+        date.len() == pattern.len()
+            && date.bytes().zip(pattern.bytes()).all(|(c, p)| match p {
+                b'9' => c.is_ascii_digit(),
+                _ => c == p,
+            })
+    };
+    (shape_ok("9999-99-99") || shape_ok("9999-99-99-99")).then_some(RotatedLog { date, compressed })
+}
+
+/// The date part of the file being written now, in the writer's own format
+/// (tracing-appender names files in UTC). `None` without rotation: then the
+/// file is the bare prefix, which `rotated_log` never matches.
+fn active_log_date(rotation: &LogRotation) -> Option<String> {
+    let format = match rotation {
+        LogRotation::Daily => "%Y-%m-%d",
+        LogRotation::Hourly => "%Y-%m-%d-%H",
+        LogRotation::Never => return None,
+    };
+    Some(chrono::Utc::now().format(format).to_string())
+}
+
 /// Compress rotated log files that haven't been compressed yet.
-/// Rotated files have a date suffix like "proxy.log.2024-01-15".
-/// With tracing-appender DAILY rotation, current file is "proxy.log.{today's date}".
-fn compress_rotated_logs(log_dir: &str, file_prefix: &str) {
-    // Get today's date suffix (UTC) - tracing-appender uses this format
-    let today_suffix = chrono::Utc::now().format(".%Y-%m-%d").to_string();
-    let today_filename = format!("{}{}", file_prefix, today_suffix);
+/// Rotated files have a date suffix like "proxy.log.2024-01-15". The file for
+/// the current period, and the newest one whatever the clock says, may still
+/// be written to and are left alone.
+fn compress_rotated_logs(log_dir: &str, file_prefix: &str, rotation: &LogRotation) {
+    let active = active_log_date(rotation);
 
     let entries = match fs::read_dir(log_dir) {
         Ok(e) => e,
@@ -196,6 +230,7 @@ fn compress_rotated_logs(log_dir: &str, file_prefix: &str) {
         }
     };
 
+    let mut candidates = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
 
@@ -217,27 +252,26 @@ fn compress_rotated_logs(log_dir: &str, file_prefix: &str) {
             continue;
         }
 
-        let filename = match path.file_name().and_then(|n| n.to_str()) {
-            Some(name) => name,
-            None => continue,
+        let Some(filename) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
         };
-
-        // Skip if not a log file with our prefix
-        if !filename.starts_with(file_prefix) {
+        let Some(log) = rotated_log(filename, file_prefix) else {
             continue;
+        };
+        if !log.compressed {
+            candidates.push((log.date.to_string(), path));
         }
+    }
 
-        // Skip the current active log file (exact match with prefix, or today's dated file)
-        if filename == file_prefix || filename == today_filename {
-            continue;
-        }
+    // The newest file may be the one being written, even when the clock and
+    // the writer disagree on the period (or nothing was logged since it
+    // turned); it is compressed once a newer one appears. The file for the
+    // current period is never compressed.
+    candidates.sort();
+    candidates.pop();
+    candidates.retain(|(date, _)| active.as_deref() != Some(date.as_str()));
 
-        // Skip already compressed files
-        if filename.ends_with(".gz") {
-            continue;
-        }
-
-        // This is a rotated log file - compress it
+    for (_, path) in candidates {
         if let Err(e) = compress_file(&path) {
             tracing::warn!(path = %path.display(), error = %e, "Failed to compress log file");
         } else {
@@ -258,8 +292,12 @@ fn compress_file(path: &Path) -> io::Result<()> {
     let input = File::open(path)?;
     let reader = BufReader::new(input);
 
-    // Create compressed output file
-    let output = File::create(&gz_path)?;
+    // Create the compressed file, never replacing one: an existing .gz holds
+    // an earlier copy of these lines.
+    let output = File::options()
+        .write(true)
+        .create_new(true)
+        .open(&gz_path)?;
     let writer = BufWriter::new(output);
     let mut encoder = GzEncoder::new(writer, Compression::default());
 
@@ -273,8 +311,9 @@ fn compress_file(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn cleanup_old_logs(log_dir: &str, file_prefix: &str, max_age_days: u64) {
-    let max_age = Duration::from_secs(max_age_days * 24 * 60 * 60);
+fn cleanup_old_logs(log_dir: &str, file_prefix: &str, rotation: &LogRotation, max_age_days: u64) {
+    let max_age = Duration::from_secs(max_age_days.saturating_mul(24 * 60 * 60));
+    let active = active_log_date(rotation);
 
     let entries = match fs::read_dir(log_dir) {
         Ok(e) => e,
@@ -299,15 +338,13 @@ fn cleanup_old_logs(log_dir: &str, file_prefix: &str, max_age_days: u64) {
             continue;
         }
 
-        // Only process files starting with our prefix
-        let filename = match path.file_name().and_then(|n| n.to_str()) {
-            Some(name) if name.starts_with(file_prefix) => name,
-            _ => continue,
-        };
-
-        // Skip the current log file (exact match with prefix)
-        if filename == file_prefix {
+        // Only rotated log files, never the one being written.
+        let Some(filename) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
+        };
+        match rotated_log(filename, file_prefix) {
+            Some(log) if active.as_deref() != Some(log.date) => {}
+            _ => continue,
         }
 
         // Check file age via symlink_metadata so we never follow a symlink
@@ -379,6 +416,133 @@ mod tests {
     fn log_requests_off_still_leaves_warnings_on() {
         assert_eq!(default_level(true), "info");
         assert_eq!(default_level(false), "warn");
+    }
+
+    #[test]
+    fn only_dated_files_with_the_prefix_are_rotated_logs() {
+        let log = |date, compressed| Some(RotatedLog { date, compressed });
+        assert_eq!(
+            rotated_log("proxy.log.2026-01-15", "proxy.log"),
+            log("2026-01-15", false)
+        );
+        assert_eq!(
+            rotated_log("proxy.log.2026-01-15-07", "proxy.log"),
+            log("2026-01-15-07", false)
+        );
+        assert_eq!(
+            rotated_log("proxy.log.2026-01-15.gz", "proxy.log"),
+            log("2026-01-15", true)
+        );
+        for other in [
+            "proxy.log",
+            "proxy.log.bak",
+            "proxy.logs-old.zip",
+            "proxy.log.2026-01-15.bak",
+            "proxy.log.2026-1-15",
+            "proxy.log.2026-01-15-7",
+            "proxy.log2026-01-15",
+            "config.yaml",
+        ] {
+            assert_eq!(rotated_log(other, "proxy.log"), None, "{other}");
+        }
+    }
+
+    /// A fresh, empty folder for one test.
+    fn scratch_dir(name: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("bunker-log-test-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Regression: every file whose name merely started with the prefix was
+    /// compressed and later deleted, and with hourly rotation the file being
+    /// written was too (the "current file" was worked out as a daily one).
+    #[test]
+    fn compression_touches_only_finished_rotated_logs() {
+        let dir = scratch_dir("compress");
+        let current = active_log_date(&LogRotation::Hourly).unwrap();
+        for name in [
+            "config.yaml".to_string(),
+            "proxy.log.bak".to_string(),
+            "proxy.log.2020-01-01-00".to_string(),
+            "proxy.log.2020-01-01-01".to_string(),
+            format!("proxy.log.{current}"),
+        ] {
+            fs::write(dir.join(name), "line\n").unwrap();
+        }
+
+        compress_rotated_logs(dir.to_str().unwrap(), "proxy.log", &LogRotation::Hourly);
+        assert_eq!(
+            names_in(&dir),
+            [
+                "config.yaml".to_string(),
+                "proxy.log.2020-01-01-00.gz".to_string(),
+                "proxy.log.2020-01-01-01.gz".to_string(),
+                format!("proxy.log.{current}"),
+                "proxy.log.bak".to_string(),
+            ]
+        );
+
+        // An existing .gz is never overwritten.
+        fs::write(dir.join("proxy.log.2020-01-01-00"), "again\n").unwrap();
+        compress_rotated_logs(dir.to_str().unwrap(), "proxy.log", &LogRotation::Hourly);
+        assert!(dir.join("proxy.log.2020-01-01-00").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_newest_rotated_log_is_left_for_the_writer() {
+        let dir = scratch_dir("newest");
+        // Dates in the past: the writer may not have rolled over yet.
+        fs::write(dir.join("proxy.log.2020-01-01"), "a\n").unwrap();
+        fs::write(dir.join("proxy.log.2020-01-02"), "b\n").unwrap();
+        compress_rotated_logs(dir.to_str().unwrap(), "proxy.log", &LogRotation::Daily);
+        assert_eq!(
+            names_in(&dir),
+            ["proxy.log.2020-01-01.gz", "proxy.log.2020-01-02"]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deletion_by_age_touches_only_rotated_logs() {
+        let dir = scratch_dir("delete");
+        for name in [
+            "config.yaml",
+            "proxy.log.bak",
+            "proxy.log.2020-01-01.gz",
+            "proxy.log",
+        ] {
+            fs::write(dir.join(name), "x\n").unwrap();
+        }
+        let old = SystemTime::now() - Duration::from_secs(30 * 24 * 3600);
+        for name in names_in(&dir) {
+            File::options()
+                .write(true)
+                .open(dir.join(&name))
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+
+        cleanup_old_logs(dir.to_str().unwrap(), "proxy.log", &LogRotation::Daily, 7);
+        assert_eq!(
+            names_in(&dir),
+            ["config.yaml", "proxy.log", "proxy.log.bak"]
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
