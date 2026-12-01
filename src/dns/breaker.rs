@@ -258,6 +258,13 @@ impl State {
         }
     }
 
+    /// Whether the check task for `epoch` still has work to do. A client
+    /// lookup can end the episode while the task sleeps between checks;
+    /// the task must then stop before replacing sockets or sending anything.
+    fn check_wanted(&self, epoch: u64) -> bool {
+        epoch == self.epoch && self.mode != Mode::Closed
+    }
+
     fn check_result(&mut self, epoch: u64, alive: bool, now: Instant) -> Next {
         if epoch != self.epoch || self.mode == Mode::Closed {
             return Next::Stop;
@@ -408,6 +415,12 @@ impl Breaker {
     /// all is well.
     async fn run_checks(self: Arc<Self>, epoch: u64) {
         loop {
+            // The episode may have ended while this task slept: a client
+            // lookup let through as a probe, or one sent before the outage,
+            // got an answer. Then there is nothing to check.
+            if !self.state().check_wanted(epoch) {
+                return;
+            }
             // New sockets for the check itself, and for every lookup after
             // it. See "Sockets" at the top of this file.
             self.replace_sockets();
@@ -1177,6 +1190,50 @@ mod tests {
         let ports = up.lookup_ports();
         assert_eq!(ports.len(), 2);
         assert_ne!(ports[0], ports[1]);
+    }
+
+    #[test]
+    fn a_check_is_no_longer_wanted_once_a_lookup_ends_the_episode() {
+        let base = Instant::now();
+        let mut s = State::new(timing());
+        let epoch = open(&mut s, base);
+        assert!(s.check_wanted(epoch));
+        // A client lookup answers while the check task sleeps.
+        s.after_lookup(Permit::Proceed, true, at(base, 20));
+        assert!(!s.check_wanted(epoch));
+        // Nor does a later episode revive the old task.
+        let next = suspect(&mut s, base, 30);
+        assert!(!s.check_wanted(epoch));
+        assert!(s.check_wanted(next));
+    }
+
+    #[tokio::test]
+    async fn a_sleeping_check_does_nothing_after_a_lookup_recovered() {
+        // The case seen in the field: the breaker is open, the check task is
+        // waiting, and a client lookup gets an answer first. When the task
+        // wakes it must neither replace sockets nor send a check.
+        let silent = upstream(false).await;
+        let timing = Timing {
+            socket_floor: Duration::from_millis(1),
+            ..fast(400)
+        };
+        let lookups = lookups(&silent, timing);
+        for _ in 0..3 {
+            assert!(lookup(&lookups, &silent).await.is_err());
+        }
+        settle(200).await;
+        assert!(lookups.breaker.is_open());
+        let generation = lookups.breaker.socket_generation();
+        let checks = silent.received.load(Ordering::SeqCst);
+
+        // An answer arrives through a lookup before the next check (due 400ms
+        // after the trip).
+        lookups.breaker.after_lookup(Permit::Proceed, true);
+        assert!(!lookups.breaker.is_open());
+
+        settle(700).await; // past the time the task wakes
+        assert_eq!(lookups.breaker.socket_generation(), generation);
+        assert_eq!(silent.received.load(Ordering::SeqCst), checks);
     }
 
     #[test]
