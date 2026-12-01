@@ -169,7 +169,8 @@ proxy:
     # and see slowloris-style timeouts on legitimate POSTs.
     header_read_timeout_seconds: 30
     # Longest wait for the origin to send more of a response. An idle limit,
-    # not a total, so long downloads and event streams are unaffected.
+    # not a total, so long downloads and event streams are unaffected
+    # (the response head alone must arrive within it in total).
     upstream_read_timeout_seconds: 120
     # Longest wait for the client to send more of an upload or accept more of
     # a download. CONNECT tunnels are exempt; they have their own limit.

@@ -629,7 +629,9 @@ pub struct SecurityConfig {
     /// (0 = unlimited, default 120s). Applies to each wait, not to the whole
     /// response, so long downloads and event streams that keep sending are
     /// unaffected; an origin that goes silent gets a 504 or a closed
-    /// connection instead of holding one forever. Engine path only.
+    /// connection instead of holding one forever. The response head is the
+    /// exception: it must arrive within this time in total, so an origin
+    /// can't hold a request by trickling it. Engine path only.
     #[serde(default = "default_upstream_read_timeout_seconds")]
     pub upstream_read_timeout_seconds: u64,
     /// Longest wait, in seconds, for the client to send more of a request
@@ -637,7 +639,8 @@ pub struct SecurityConfig {
     /// Applies to each wait, not to the whole transfer, so a slow but moving
     /// upload or download is unaffected; a client that stops altogether is
     /// disconnected instead of holding its connection (and an upstream one)
-    /// forever. Does not apply to CONNECT tunnels, which may legitimately sit
+    /// forever. A body small enough to be read whole before it is forwarded
+    /// (up to 64 KiB) must arrive within this time in total. Does not apply to CONNECT tunnels, which may legitimately sit
     /// idle; see `tunnel_idle_timeout_seconds`. Engine path only.
     #[serde(default = "default_client_idle_timeout_seconds")]
     pub client_idle_timeout_seconds: u64,

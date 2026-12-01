@@ -185,7 +185,10 @@ pub enum BodyRest {
 /// pipelined next request.
 ///
 /// * `head_timeout` bounds the *total* time to receive the head (slowloris).
-/// * `body_idle_timeout` bounds each wait for more of the body, not the whole.
+/// * `body_timeout` bounds the *total* time to receive the part of the body
+///   read here (at most `stream_above` bytes), so a client can't hold the
+///   connection by trickling a small body a byte at a time. Whatever is
+///   streamed after it is bounded per wait instead (`pump_request_body`).
 /// * `max_body` (> 0) rejects a larger body: up front when it is declared, and
 ///   as soon as it is exceeded when it is chunked.
 ///
@@ -199,7 +202,7 @@ pub async fn read_request<C: ProxyIo>(
     src: &mut C,
     acc: &mut BytesMut,
     head_timeout: Option<Duration>,
-    body_idle_timeout: Option<Duration>,
+    body_timeout: Option<Duration>,
     max_body: u64,
     stream_above: usize,
 ) -> Result<RequestRead, RelayErr> {
@@ -242,14 +245,18 @@ pub async fn read_request<C: ProxyIo>(
     let head_end = meta.head_end;
 
     // ---- body ----
-    // One more read of the body, bounded by the idle limit if there is one.
+    let body_deadline = body_timeout.map(|t| std::time::Instant::now() + t);
+    // One more read of the body, if the deadline hasn't passed.
     async fn more<C: ProxyIo>(
         src: &mut C,
         acc: &mut BytesMut,
-        idle: Option<Duration>,
+        deadline: Option<std::time::Instant>,
     ) -> Result<(), RelayErr> {
-        let read = match idle {
-            Some(t) => src.read_append_timeout(acc, t).await,
+        let read = match deadline {
+            Some(at) => match at.checked_duration_since(std::time::Instant::now()) {
+                Some(left) if !left.is_zero() => src.read_append_timeout(acc, left).await,
+                _ => return Err(RelayErr::Closed), // body too slow
+            },
             None => src.read_append(acc).await,
         };
         match read {
@@ -276,7 +283,7 @@ pub async fn read_request<C: ProxyIo>(
                 return Err(RelayErr::Malformed);
             };
             if acc.len() < total && go_ahead_due {
-                if src.write_all(CONTINUE_100).await.is_err() {
+                if write_client(src, CONTINUE_100, body_timeout).await.is_err() {
                     return Err(RelayErr::Closed);
                 }
                 go_ahead_due = false;
@@ -295,7 +302,7 @@ pub async fn read_request<C: ProxyIo>(
                 });
             }
             while acc.len() < total {
-                more(src, acc, body_idle_timeout).await?;
+                more(src, acc, body_deadline).await?;
             }
             Ok(whole(acc, total, meta))
         }
@@ -328,12 +335,12 @@ pub async fn read_request<C: ProxyIo>(
                     });
                 }
                 if go_ahead_due {
-                    if src.write_all(CONTINUE_100).await.is_err() {
+                    if write_client(src, CONTINUE_100, body_timeout).await.is_err() {
                         return Err(RelayErr::Closed);
                     }
                     go_ahead_due = false;
                 }
-                more(src, acc, body_idle_timeout).await?;
+                more(src, acc, body_deadline).await?;
             }
         }
     }
@@ -614,7 +621,8 @@ fn new_pool<C>(
     )))
 }
 
-/// Longest the runners spend writing a refusal (429/503) to a client.
+/// Longest spent writing a refusal or error response (403, 429, 502, ...)
+/// to a client.
 const REJECT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Sent when a client already holds `max_connections_per_client` connections.
@@ -908,12 +916,12 @@ pub async fn proxy_forward<K: Connect>(
             Ok(x) => x,
             Err(RelayErr::TooLarge) => {
                 warn!(client = %client_ip, limit = max_body, "Request body over the size limit");
-                let _ = client.write_all(RESP_413).await;
+                reply(&mut client, RESP_413).await;
                 break;
             }
             Err(RelayErr::Malformed) => {
                 warn!(client = %client_ip, "Malformed request rejected (bad head or body framing)");
-                let _ = client.write_all(RESP_400).await;
+                reply(&mut client, RESP_400).await;
                 break;
             }
             Err(RelayErr::Closed) => break, // EOF / slowloris timeout / stalled upload
@@ -931,21 +939,21 @@ pub async fn proxy_forward<K: Connect>(
                 Err(ForwardError::IsConnect) if !matches!(rest, BodyRest::Complete) => {
                     // A CONNECT announcing a large body is not a tunnel request.
                     warn!(client = %client_ip, "CONNECT with a request body rejected");
-                    let _ = client.write_all(RESP_400).await;
+                    reply(&mut client, RESP_400).await;
                     break;
                 }
                 Err(ForwardError::IsConnect) => {
                     // CONNECT tunnel: validate target, connect, 200, then pump bytes.
                     let Some(target) = parse_connect_target(&req) else {
                         warn!(client = %client_ip, "CONNECT without a valid host:port");
-                        let _ = client.write_all(RESP_400).await;
+                        reply(&mut client, RESP_400).await;
                         break;
                     };
                     if let Some(reason) =
                         is_blocked_target(&target.host, Some(target.port), security)
                     {
                         log_blocked(client_ip, &target, reason);
-                        let _ = client.write_all(RESP_403).await;
+                        reply(&mut client, RESP_403).await;
                         break;
                     }
                     if cfg.log_requests {
@@ -967,21 +975,28 @@ pub async fn proxy_forward<K: Connect>(
                             Ok((c, _)) => c, // tunnel conn isn't pooled; created_at unused
                             Err(AcquireErr::Blocked) => {
                                 log_blocked(client_ip, &target, REBINDING);
-                                let _ = client.write_all(RESP_403).await;
+                                reply(&mut client, RESP_403).await;
                                 break;
                             }
                             Err(AcquireErr::Failed(why)) => {
                                 log_upstream_failure(client_ip, &target, why);
-                                let _ = client.write_all(RESP_502).await;
+                                reply(&mut client, RESP_502).await;
                                 break;
                             }
                         };
-                    if client.write_all(CONNECT_OK).await.is_err() {
+                    if write_client(&mut client, CONNECT_OK, client_timeout)
+                        .await
+                        .is_err()
+                    {
                         break;
                     }
                     // Forward any bytes the client pipelined after the CONNECT head
                     // (e.g. an eager TLS ClientHello) before starting the pump.
-                    if !req_acc.is_empty() && upstream.write_all(&req_acc).await.is_err() {
+                    if !req_acc.is_empty()
+                        && write_client(&mut upstream, &req_acc, read_timeout)
+                            .await
+                            .is_err()
+                    {
                         break;
                     }
                     K::tunnel(client, upstream, tunnel_idle).await; // consumes both
@@ -996,14 +1011,14 @@ pub async fn proxy_forward<K: Connect>(
                         _ => "malformed request",
                     };
                     warn!(client = %client_ip, reason, "Request rejected");
-                    let _ = client.write_all(RESP_400).await;
+                    reply(&mut client, RESP_400).await;
                     break;
                 }
             };
         // SSRF: blocklist / port allowlist / literal private-IP.
         if let Some(reason) = is_blocked_target(&target.host, Some(target.port), security) {
             log_blocked(client_ip, &target, reason);
-            let _ = client.write_all(RESP_403).await;
+            reply(&mut client, RESP_403).await;
             break;
         }
         if cfg.log_requests {
@@ -1056,12 +1071,12 @@ pub async fn proxy_forward<K: Connect>(
             Ok(triple) => triple,
             Err(AcquireErr::Blocked) => {
                 log_blocked(client_ip, &target, REBINDING);
-                let _ = client.write_all(RESP_403).await;
+                reply(&mut client, RESP_403).await;
                 break;
             }
             Err(AcquireErr::Failed(why)) => {
                 log_upstream_failure(client_ip, &target, why);
-                let _ = client.write_all(RESP_502).await;
+                reply(&mut client, RESP_502).await;
                 break;
             }
         };
@@ -1102,12 +1117,12 @@ pub async fn proxy_forward<K: Connect>(
                 }),
                 Err(PumpErr::TooLarge) => {
                     warn!(client = %client_ip, limit = max_body, "Request body over the size limit");
-                    let _ = client.write_all(RESP_413).await;
+                    reply(&mut client, RESP_413).await;
                     break;
                 }
                 Err(PumpErr::Malformed) => {
                     warn!(client = %client_ip, "Malformed request rejected (bad body framing)");
-                    let _ = client.write_all(RESP_400).await;
+                    reply(&mut client, RESP_400).await;
                     break;
                 }
                 // The client went away or stalled mid-upload: nobody to answer.
@@ -1155,7 +1170,7 @@ pub async fn proxy_forward<K: Connect>(
                     (RESP_502, "no valid response")
                 };
                 log_upstream_failure(client_ip, &target, why);
-                let _ = client.write_all(status).await;
+                reply(&mut client, status).await;
                 break;
             }
         };
@@ -1298,6 +1313,12 @@ async fn write_client<C: ProxyIo>(
     }
 }
 
+/// Send a refusal or error response, with a bounded wait: the connection is
+/// closed right after, so a client that doesn't read it gets no longer.
+async fn reply<C: ProxyIo>(client: &mut C, response: &[u8]) {
+    let _ = write_client(client, response, Some(REJECT_WRITE_TIMEOUT)).await;
+}
+
 /// One read from the upstream, bounded by the idle timeout when one is set.
 async fn read_upstream<C: ProxyIo>(
     conn: &mut C,
@@ -1438,12 +1459,17 @@ async fn pump_request_body<C: ProxyIo>(
 }
 
 /// Read from the upstream until the final response head is in.
+///
+/// `read_timeout` bounds the whole head (interim responses included), not
+/// just each wait: an upstream sending a byte now and then could otherwise
+/// hold the request open indefinitely.
 async fn read_response_head<C: ProxyIo>(
     conn: &mut C,
     head_request: bool,
     forward_interim: bool,
     read_timeout: Option<Duration>,
 ) -> Result<ResponseStarted, RoundtripFailed> {
+    let deadline = read_timeout.map(|t| std::time::Instant::now() + t);
     let mut acc: BytesMut = BytesMut::with_capacity(4096);
     let mut interim: Option<BytesMut> = None; // forwarded 1xx bytes, if any
     let mut interim_count = 0usize;
@@ -1486,7 +1512,19 @@ async fn read_response_head<C: ProxyIo>(
                     return Err(RoundtripFailed::BAD_RESPONSE); // head never ends
                 }
                 let nothing_yet = interim_count == 0 && acc.is_empty();
-                match read_upstream(conn, &mut acc, read_timeout).await {
+                let left = match deadline {
+                    Some(at) => match at.checked_duration_since(std::time::Instant::now()) {
+                        Some(left) if !left.is_zero() => Some(left),
+                        _ => {
+                            return Err(RoundtripFailed {
+                                retryable: false,
+                                timed_out: true,
+                            })
+                        }
+                    },
+                    None => None,
+                };
+                match read_upstream(conn, &mut acc, left).await {
                     Ok(n) if n > 0 => {}
                     Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
                         return Err(RoundtripFailed {
@@ -2795,6 +2833,8 @@ mod tests {
         stall_writes_after: Option<usize>,
         /// The limit passed with each read that asked for one.
         timed_reads: Vec<Duration>,
+        /// Each read takes this long (a peer that trickles its data).
+        read_delay: Option<Duration>,
         /// Another connection to observe: at every read on this one, how many
         /// bytes the watched one had been sent so far is appended to `seen`.
         watch: Option<Rc<std::cell::RefCell<MockConn>>>,
@@ -2825,6 +2865,10 @@ mod tests {
             self.opts.borrow_mut().stall_writes_after = Some(bytes);
             self
         }
+        fn slow_reads(self, each: Duration) -> Self {
+            self.opts.borrow_mut().read_delay = Some(each);
+            self
+        }
         fn timed_reads(&self) -> Vec<Duration> {
             self.opts.borrow().timed_reads.clone()
         }
@@ -2839,6 +2883,9 @@ mod tests {
     impl ProxyIo for SharedConn {
         async fn read_append(&mut self, acc: &mut bytes::BytesMut) -> std::io::Result<usize> {
             let mut opts = self.opts.borrow_mut();
+            if let Some(delay) = opts.read_delay {
+                std::thread::sleep(delay);
+            }
             if let Some(watched) = opts.watch.clone() {
                 opts.seen.push(watched.borrow().written.len());
             }
@@ -3428,6 +3475,61 @@ mod tests {
         assert_eq!(spare.written(), "");
     }
 
+    /// Regression: the request body read before forwarding had only a
+    /// per-read idle limit, so a client could keep a connection by sending
+    /// one byte just inside it, indefinitely. It now has a total deadline.
+    #[test]
+    fn trickled_request_body_hits_its_total_deadline() {
+        let head: &[u8] = b"POST http://h/ HTTP/1.1\r\nHost: h\r\nContent-Length: 10\r\n\r\n";
+        let mut chunks: Vec<&[u8]> = vec![head];
+        chunks.extend(std::iter::repeat_n(&b"x"[..], 10));
+        let mut conn = SharedConn::new(chunks).slow_reads(Duration::from_millis(10));
+        let mut acc = BytesMut::new();
+        let result = block_on(relay_once_with_metadata(
+            &mut conn,
+            &mut acc,
+            None,
+            Some(Duration::from_millis(40)),
+            0,
+        ));
+        assert!(matches!(result, Err(RelayErr::Closed)), "{result:?}");
+        assert!(conn.unread() > 0, "gave up before the body was in");
+    }
+
+    /// Regression: the response head had only a per-read idle limit, so an
+    /// origin trickling it a byte at a time held the request open forever.
+    #[test]
+    fn trickled_response_head_gets_504() {
+        let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK";
+        let chunks: Vec<&[u8]> = resp.chunks(2).collect();
+        let upstream = SharedConn::new(chunks).slow_reads(Duration::from_millis(10));
+        let cfg = Arc::new(EngineConfig {
+            upstream_read_timeout: Duration::from_millis(40),
+            ..forward_test_engine_config()
+        });
+        let (client, _) = run_forward_cfg(
+            SharedConn::new(vec![GET]),
+            std::slice::from_ref(&upstream),
+            cfg,
+        );
+        assert_eq!(client.as_bytes(), RESP_504);
+        assert!(upstream.unread() > 0);
+    }
+
+    /// Regression: error responses were written with no time limit, so a
+    /// client that stopped reading held its connection forever.
+    #[test]
+    fn error_response_to_a_client_that_does_not_read_is_bounded() {
+        let client = SharedConn::new(vec![
+            b"GET http://127.0.0.1/ HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        ])
+        .stalling_writes_after(0);
+        // Returns (instead of hanging) although the 403 is never taken.
+        let (written, connector) = run_forward_with(client, &[]);
+        assert_eq!(written, "");
+        assert_eq!(connector.connects(), 0);
+    }
+
     /// With the timeouts on, ordinary traffic is unaffected.
     #[test]
     fn forward_with_idle_timeouts_serves_normally() {
@@ -3439,16 +3541,17 @@ mod tests {
         );
         assert_eq!(client.as_bytes(), [OK_2, OK_2].concat());
         assert_eq!(connector.connects(), 1);
-        // Upstream reads carry the upstream limit, not the client one.
+        // Upstream reads carry (what is left of) the upstream limit, not the
+        // client one.
         assert!(upstream
             .timed_reads()
             .iter()
-            .all(|d| *d == Duration::from_secs(7)));
+            .all(|d| *d <= Duration::from_secs(7) && *d > Duration::from_secs(6)));
         assert!(!upstream.timed_reads().is_empty());
     }
 
     /// Regression: once the head had arrived, a request body could trickle in
-    /// (or stop) with no limit at all. Body reads now carry the idle limit;
+    /// (or stop) with no limit at all. Body reads now carry the body limit;
     /// head reads keep the separate head deadline.
     #[test]
     fn stalled_upload_is_dropped_by_the_body_idle_limit() {
@@ -3468,10 +3571,12 @@ mod tests {
         assert!(matches!(result, Err(RelayErr::Closed)), "{result:?}");
         let limits = conn.timed_reads();
         // Two reads for the head (bounded by what is left of its deadline),
-        // then the body reads, each with the full idle limit.
+        // then the body reads, bounded by what is left of the body's.
         assert_eq!(limits.len(), 4, "{limits:?}");
         assert!(limits[..2].iter().all(|d| *d <= head_limit && *d > idle));
-        assert_eq!(limits[2..], [idle, idle]);
+        assert!(limits[2..]
+            .iter()
+            .all(|d| *d <= idle && *d > idle - Duration::from_secs(1)));
 
         // Without the limit the body reads are untimed, as before.
         let mut conn = SharedConn::new(vec![head, b"abc", b"defghij"]);
