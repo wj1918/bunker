@@ -935,6 +935,8 @@ pub fn run(
         if let Some(rules) = rules.as_deref().filter(|_| action == Action::Add) {
             params.push_str(&format!(" --expect-rules {}", plan_id(rules)));
         }
+        // The elevated copy loads DLLs from its own folder first.
+        super::windows_acl::confirm_before_elevating()?;
         eprintln!("Administrator rights are needed; approve the UAC prompt.");
         match run_elevated(&params)? {
             None => return Err("cancelled at the UAC prompt; no rules changed".to_string()),

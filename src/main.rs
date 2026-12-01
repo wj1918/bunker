@@ -293,6 +293,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 eprintln!("{hint}");
                 warn!("{hint}");
             }
+            if let Some(warning) = platform::windows_acl::folder_warning() {
+                eprintln!("{warning}");
+                warn!("{warning}");
+            }
         });
     }
 

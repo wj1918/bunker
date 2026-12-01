@@ -59,7 +59,7 @@ notepad "$env:USERPROFILE\.bunker\config.yaml"
 
 **Option C: Download from [GitHub Releases](https://github.com/wj1918/bunker/releases)**
 
-Install into a folder only you can write to. `%LOCALAPPDATA%\Programs` is one: it lives in your profile, where other users have no access. Avoid a new folder at the top of the drive, such as `C:\Bunker`. By default every signed-in user may modify a folder created there. Anyone could then replace `bunker.exe`, which your startup entry runs at sign-in. They could also plant a DLL beside it, which would run with administrator rights the next time you approve the UAC prompt for `bunker --firewall`.
+Install into a folder only you can write to. `%LOCALAPPDATA%\Programs` is one: it lives in your profile, where other users have no access. Avoid a new folder at the top of the drive, such as `C:\Bunker`. By default every signed-in user may modify a folder created there. Anyone could then replace `bunker.exe`, which your startup entry runs at sign-in. They could also plant a DLL beside it, which would run with administrator rights the next time you approve the UAC prompt for `bunker --firewall`. Bunker checks this: it warns at startup when accounts other than you and the administrators can change its folder, and `bunker --firewall` asks you to type `yes` before it asks for administrator rights from such a folder.
 
 ```powershell
 $dir = "$env:LOCALAPPDATA\Programs\Bunker"
