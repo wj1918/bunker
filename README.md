@@ -227,6 +227,14 @@ bunker --firewall status   # show which rules exist (no administrator rights nee
 bunker --firewall remove   # delete them
 ```
 
+`status` also lists any other rules that apply to this `bunker.exe` but were not created by Bunker: ones you made by hand, or the pair Windows adds when you click **Allow access** on its first-run prompt. Those are usually broader than Bunker's own (any port, any source). Once Bunker's rules are in place you can delete them:
+
+```powershell
+bunker --firewall remove others   # asks for administrator rights
+```
+
+It only touches rules for the `bunker.exe` you run it from, and never Bunker's own four.
+
 Run `bunker --firewall add` again after you:
 
 - change `listen` addresses, ports or `allowed_source_ips` in the config — the rules are a snapshot of it;

@@ -35,6 +35,9 @@ pub const RULE_NAMES: [&str; 4] = [RULE_PROXY, RULE_DNS_UDP, RULE_DNS_TCP, RULE_
 pub enum Action {
     Add,
     Remove,
+    /// `remove others`: delete rules bound to this `bunker.exe` that Bunker
+    /// does not manage. Only valid for `--firewall`.
+    RemoveOthers,
     Status,
 }
 
@@ -52,6 +55,7 @@ impl Action {
         match self {
             Self::Add => "add",
             Self::Remove => "remove",
+            Self::RemoveOthers => "remove others",
             Self::Status => "status",
         }
     }
@@ -170,31 +174,58 @@ pub fn plan_rules(config: &Config, program: &str) -> Vec<RuleSpec> {
     rules
 }
 
-/// The `netsh` command line that creates `rule`. Built as one raw string
-/// because netsh wants the quotes inside each `key="value"` pair.
-pub fn netsh_add_command(rule: &RuleSpec) -> String {
-    let mut cmd = format!(
-        "advfirewall firewall add rule name=\"{}\" action=allow enable=yes profile=any program=\"{}\"",
-        rule.name, rule.program
+/// Everything about `rule` except its name, as `netsh` arguments. Built as
+/// one raw string because netsh wants the quotes inside each `key="value"`.
+fn rule_settings(rule: &RuleSpec) -> String {
+    let mut args = format!(
+        "action=allow enable=yes profile=any program=\"{}\"",
+        rule.program
     );
     match &rule.scope {
-        Scope::Outbound => cmd.push_str(" dir=out protocol=any"),
+        Scope::Outbound => args.push_str(" dir=out protocol=any"),
         Scope::Inbound {
             protocol,
             port,
             local_ip,
             remote_ips,
         } => {
-            cmd.push_str(&format!(" dir=in protocol={protocol} localport={port}"));
+            args.push_str(&format!(" dir=in protocol={protocol} localport={port}"));
             if let Some(ip) = local_ip {
-                cmd.push_str(&format!(" localip={ip}"));
+                args.push_str(&format!(" localip={ip}"));
             }
             if !remote_ips.is_empty() {
-                cmd.push_str(&format!(" remoteip={}", remote_ips.join(",")));
+                args.push_str(&format!(" remoteip={}", remote_ips.join(",")));
             }
         }
     }
-    cmd
+    args
+}
+
+/// Text every rule Bunker creates carries in its description.
+const MANAGED_MARK: &str = "Managed by bunker --firewall";
+
+/// A short id of a rule's settings, stored in its description when it is
+/// created. Reading the settings back out of netsh's localized, reformatted
+/// listing is not reliable; finding this id in it is. A rule whose stored id
+/// differs from the one the current config gives was made for other settings.
+pub fn fingerprint(rule: &RuleSpec) -> String {
+    // FNV-1a, 64-bit. Not secret, only a compact comparison key.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in rule_settings(rule).to_lowercase().bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("bunker-{hash:016x}")
+}
+
+/// The `netsh` command line that creates `rule`.
+pub fn netsh_add_command(rule: &RuleSpec) -> String {
+    format!(
+        "advfirewall firewall add rule name=\"{}\" description=\"{MANAGED_MARK} (id {})\" {}",
+        rule.name,
+        fingerprint(rule),
+        rule_settings(rule)
+    )
 }
 
 fn netsh_delete_command(name: &str) -> String {
@@ -221,32 +252,61 @@ fn run_netsh(raw_args: &str) -> std::io::Result<(bool, String)> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuleState {
-    /// Exists and is bound to this `bunker.exe`.
+    /// Exists, for this `bunker.exe` and the current config.
     Ok,
     Missing,
-    /// Exists but is bound to another path, as after a Scoop update.
+    /// Bunker's, but bound to another path, as after a Scoop update.
     Stale,
+    /// Bunker's and for this path, but made for different settings: the
+    /// config's ports, addresses or `allowed_source_ips` changed since.
+    Changed,
+    /// A rule with this name that Bunker did not create.
+    Foreign,
+}
+
+impl RuleState {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Missing => "missing",
+            Self::Stale => "other path",
+            Self::Changed => "outdated",
+            Self::Foreign => "unchecked",
+        }
+    }
 }
 
 /// Decide a rule's state from what `netsh ... show rule` returned.
-fn state_from_show(found: bool, output: &str, program: &str) -> RuleState {
+fn state_from_show(found: bool, output: &str, rule: &RuleSpec) -> RuleState {
     if !found {
         return RuleState::Missing;
     }
+    if output.contains(&fingerprint(rule)) {
+        return RuleState::Ok;
+    }
+    if !output.contains(MANAGED_MARK) {
+        return RuleState::Foreign;
+    }
     // netsh prints in the console code page, so a path with non-ASCII
-    // characters may not survive the round trip. Don't call that stale.
-    if !program.is_ascii() || output.to_lowercase().contains(&program.to_lowercase()) {
-        RuleState::Ok
-    } else {
+    // characters may not survive the round trip. Don't call that another path.
+    let program = &rule.program;
+    if program.is_ascii() && !output.to_lowercase().contains(&program.to_lowercase()) {
         RuleState::Stale
+    } else {
+        RuleState::Changed
     }
 }
 
-pub fn rule_state(name: &str, program: &str) -> RuleState {
-    match run_netsh(&netsh_show_command(name)) {
-        Ok((found, output)) => state_from_show(found, &output, program),
+pub fn rule_state(rule: &RuleSpec) -> RuleState {
+    match run_netsh(&netsh_show_command(rule.name)) {
+        Ok((found, output)) => state_from_show(found, &output, rule),
         Err(_) => RuleState::Missing,
     }
+}
+
+/// Whether any rule with this name exists, whoever made it.
+fn rule_exists(name: &str) -> bool {
+    matches!(run_netsh(&netsh_show_command(name)), Ok((true, _)))
 }
 
 /// The real path of the running executable, the one Windows Firewall sees.
@@ -400,27 +460,115 @@ fn apply_add(rules: &[RuleSpec]) -> Result<(), String> {
     Ok(())
 }
 
+/// Names of rules in a full `netsh ... show rule name=all verbose` dump that
+/// are bound to `program` but are not ones Bunker manages: rules made by hand,
+/// or by Windows' own "Allow access?" prompt.
+///
+/// The dump is one block per rule, separated by blank lines: the name line, a
+/// line of dashes, then one `Label: value` line per field. Labels are
+/// localized, so the name is taken by position and the program by its value.
+fn other_rules_in(dump: &str, program: &str) -> Vec<String> {
+    let program = program.to_lowercase();
+    let mut found = Vec::new();
+    let mut block: Vec<&str> = Vec::new();
+    let mut finish = |block: &mut Vec<&str>| {
+        let dashes = block.iter().position(|l| l.starts_with("----"));
+        if let Some(name_line) = dashes.and_then(|i| i.checked_sub(1)).map(|i| block[i]) {
+            let name = name_line.split_once(':').map_or("", |(_, v)| v.trim());
+            let bound = block
+                .iter()
+                .any(|l| *l != name_line && l.to_lowercase().ends_with(&program));
+            if bound && !name.is_empty() && !RULE_NAMES.contains(&name) {
+                found.push(name.to_string());
+            }
+        }
+        block.clear();
+    };
+    for line in dump.lines().map(str::trim_end) {
+        if line.is_empty() {
+            finish(&mut block);
+        } else {
+            block.push(line);
+        }
+    }
+    finish(&mut block);
+    found
+}
+
+/// Rules bound to this executable that Bunker does not manage.
+fn other_rules(program: &str) -> Vec<String> {
+    // A non-ASCII path may not survive netsh's console code page.
+    if !program.is_ascii() {
+        return Vec::new();
+    }
+    match run_netsh("advfirewall firewall show rule name=all verbose") {
+        Ok((true, dump)) => other_rules_in(&dump, program),
+        _ => Vec::new(),
+    }
+}
+
+/// The `netsh` command that deletes the rules called `name` that are bound
+/// to `program`, and no others of that name.
+fn netsh_delete_other_command(name: &str, program: &str) -> String {
+    format!("advfirewall firewall delete rule name=\"{name}\" program=\"{program}\"")
+}
+
+/// Each distinct name once, in first-seen order.
+fn distinct(names: &[String]) -> Vec<&str> {
+    let mut seen: Vec<&str> = Vec::new();
+    for name in names {
+        if !seen.contains(&name.as_str()) {
+            seen.push(name);
+        }
+    }
+    seen
+}
+
+/// Delete the rules bound to this executable that Bunker does not manage.
+fn delete_others(program: &str) {
+    for name in distinct(&other_rules(program)) {
+        // A quote cannot be passed inside netsh's name="..."; such a rule is
+        // left in place and reported by the check that follows.
+        if !name.contains('"') {
+            let _ = run_netsh(&netsh_delete_other_command(name, program));
+        }
+    }
+}
+
 /// Print each rule's state. Returns true when every planned rule is in place.
 fn print_status(rules: &[RuleSpec], program: &str) -> bool {
     println!("Firewall rules for {program}");
     let mut all_ok = true;
+    let mut other_path = false;
+    let mut outdated = false;
+    let mut unchecked = false;
     for rule in rules {
-        let label = match rule_state(rule.name, program) {
-            RuleState::Ok => "ok",
-            RuleState::Missing => {
-                all_ok = false;
-                "missing"
-            }
-            RuleState::Stale => {
-                all_ok = false;
-                "other path"
-            }
-        };
-        println!("  [{label:<10}] {:<24} {}", rule.name, rule.describe());
+        let state = rule_state(rule);
+        all_ok &= state == RuleState::Ok;
+        other_path |= state == RuleState::Stale;
+        outdated |= state == RuleState::Changed;
+        unchecked |= state == RuleState::Foreign;
+        println!(
+            "  [{:<10}] {:<24} {}",
+            state.label(),
+            rule.name,
+            rule.describe()
+        );
+    }
+    if outdated {
+        println!("Note: \"outdated\" rules were made for settings the config no longer has.");
+        println!("`bunker --firewall add` replaces them.");
+    }
+    if unchecked {
+        println!(
+            "Note: \"unchecked\" rules have the right name but no Bunker id, so Bunker cannot"
+        );
+        println!("tell what they allow: made by hand, or by a Bunker build older than the id.");
+        println!("`bunker --firewall add` replaces them with checked ones.");
     }
     for name in RULE_NAMES {
         let planned = rules.iter().any(|r| r.name == name);
-        if !planned && rule_state(name, program) != RuleState::Missing {
+        if !planned && rule_exists(name) {
             println!("  [{:<10}] {name:<24} not needed by this config", "extra");
         }
     }
@@ -429,6 +577,23 @@ fn print_status(rules: &[RuleSpec], program: &str) -> bool {
         .any(|r| matches!(r.scope, Scope::Inbound { .. }))
     {
         println!("  No inbound rules needed: nothing listens beyond this machine.");
+    }
+    let others = other_rules(program);
+    if !others.is_empty() {
+        println!("Other rules for this bunker.exe, not managed by Bunker:");
+        for name in &others {
+            println!("  {name}");
+        }
+        println!(
+            "They may already allow its traffic. `--firewall add` and `remove` leave them alone."
+        );
+        println!("To delete them, run `bunker --firewall remove others`.");
+    }
+    if other_path {
+        println!("Note: the rules marked \"other path\" belong to a different bunker.exe.");
+        println!(
+            "`bunker --firewall add` from this one moves them here; the other copy loses them."
+        );
     }
     all_ok
 }
@@ -456,10 +621,25 @@ pub fn run(
         return Ok(());
     }
 
+    // Listing needs no administrator rights, so say what will go, and skip
+    // the UAC prompt when there is nothing to delete.
+    if action == Action::RemoveOthers && !elevated_child {
+        let others = other_rules(&program);
+        if others.is_empty() {
+            println!("No other rules for {program}.");
+            return Ok(());
+        }
+        println!("Rules for {program}, not managed by Bunker:");
+        for name in &others {
+            println!("  {name}");
+        }
+    }
+
     if is_elevated() {
         match action {
             Action::Add => apply_add(rules.as_deref().ok_or("no config loaded")?)?,
             Action::Remove => delete_all(),
+            Action::RemoveOthers => delete_others(&program),
             Action::Status => unreachable!(),
         }
     } else if elevated_child {
@@ -496,12 +676,22 @@ pub fn run(
         Action::Remove => {
             let left: Vec<&str> = RULE_NAMES
                 .into_iter()
-                .filter(|name| rule_state(name, &program) != RuleState::Missing)
+                .filter(|name| rule_exists(name))
                 .collect();
             if !left.is_empty() {
                 return Err(format!("rules still present: {}", left.join(", ")));
             }
             println!("Firewall rules removed.");
+        }
+        Action::RemoveOthers => {
+            let left = other_rules(&program);
+            if !left.is_empty() {
+                return Err(format!("rules still present: {}", left.join(", ")));
+            }
+            println!("Other rules removed.");
+            println!(
+                "Run `bunker --firewall status` to check that Bunker's own rules are in place."
+            );
         }
         Action::Status => unreachable!(),
     }
@@ -517,7 +707,7 @@ pub fn run(
 pub fn startup_hint(config: &Config) -> Option<String> {
     let program = resolved_exe_path().ok()?;
     let rules = plan_rules(config, &program);
-    let states: Vec<RuleState> = rules.iter().map(|r| rule_state(r.name, &program)).collect();
+    let states: Vec<RuleState> = rules.iter().map(rule_state).collect();
     hint_for(&rules, &states)
 }
 
@@ -529,6 +719,17 @@ fn hint_for(rules: &[RuleSpec], states: &[RuleState]) -> Option<String> {
         return Some(
             "WARNING: Bunker's firewall rules point at a different bunker.exe \
              (moved or updated?). Run `bunker --firewall add` to repair them."
+                .to_string(),
+        );
+    }
+    if states
+        .iter()
+        .any(|s| matches!(s, RuleState::Changed | RuleState::Foreign))
+    {
+        return Some(
+            "WARNING: Bunker's firewall rules do not match the config \
+             (ports, addresses or allowed_source_ips changed?). \
+             Run `bunker --firewall add` to update them."
                 .to_string(),
         );
     }
@@ -666,32 +867,132 @@ dns:
     fn add_command_quotes_name_and_program() {
         let rules = plan_rules(&lan_config(), EXE);
         assert_eq!(
-            netsh_add_command(&rules[0]),
-            "advfirewall firewall add rule name=\"Bunker HTTP Proxy\" action=allow enable=yes \
-             profile=any program=\"C:\\Program Files\\Bunker\\bunker.exe\" dir=in protocol=TCP \
+            rule_settings(&rules[0]),
+            "action=allow enable=yes profile=any \
+             program=\"C:\\Program Files\\Bunker\\bunker.exe\" dir=in protocol=TCP \
              localport=8080 localip=192.168.1.1 remoteip=192.168.1.0/24,10.0.0.5"
         );
         assert_eq!(
-            netsh_add_command(&rules[3]),
-            "advfirewall firewall add rule name=\"Bunker outbound\" action=allow enable=yes \
-             profile=any program=\"C:\\Program Files\\Bunker\\bunker.exe\" dir=out protocol=any"
+            rule_settings(&rules[3]),
+            "action=allow enable=yes profile=any \
+             program=\"C:\\Program Files\\Bunker\\bunker.exe\" dir=out protocol=any"
+        );
+        let id = fingerprint(&rules[0]);
+        assert_eq!(
+            netsh_add_command(&rules[0]),
+            format!(
+                "advfirewall firewall add rule name=\"Bunker HTTP Proxy\" \
+                 description=\"Managed by bunker --firewall (id {id})\" {}",
+                rule_settings(&rules[0])
+            )
+        );
+    }
+
+    #[test]
+    fn fingerprint_follows_the_settings() {
+        let rules = plan_rules(&lan_config(), EXE);
+        let id = fingerprint(&rules[0]);
+        assert_eq!(id.len(), "bunker-".len() + 16);
+        assert_eq!(id, fingerprint(&plan_rules(&lan_config(), EXE)[0]));
+        // Path case does not matter; Windows paths are case-insensitive.
+        assert_eq!(
+            id,
+            fingerprint(&plan_rules(&lan_config(), &EXE.to_uppercase())[0])
+        );
+
+        let mut other_port = lan_config();
+        other_port.proxy.listen = "192.168.1.1:3128".to_string();
+        assert_ne!(id, fingerprint(&plan_rules(&other_port, EXE)[0]));
+
+        let mut other_sources = lan_config();
+        other_sources
+            .proxy
+            .security
+            .allowed_source_ips
+            .push("10.1.0.0/16".to_string());
+        assert_ne!(id, fingerprint(&plan_rules(&other_sources, EXE)[0]));
+
+        assert_ne!(
+            id,
+            fingerprint(&plan_rules(&lan_config(), r"C:\old\bunker.exe")[0])
         );
     }
 
     #[test]
     fn show_output_decides_state() {
-        let out = "Program:  c:\\program files\\bunker\\BUNKER.EXE\r\n";
-        assert_eq!(state_from_show(true, out, EXE), RuleState::Ok);
+        let rule = &plan_rules(&lan_config(), EXE)[0];
+        let shown = |description: &str, program: &str| {
+            format!("Description:  {description}\r\nProgram:  {program}\r\n")
+        };
+        let ours = format!("{MANAGED_MARK} (id {})", fingerprint(rule));
+        let older = format!("{MANAGED_MARK} (id bunker-0000000000000000)");
+
+        assert_eq!(state_from_show(false, "", rule), RuleState::Missing);
         assert_eq!(
-            state_from_show(true, "Program: C:\\old\\bunker.exe", EXE),
-            RuleState::Stale
-        );
-        assert_eq!(state_from_show(false, "", EXE), RuleState::Missing);
-        // A path netsh may have mangled is not reported as stale.
-        assert_eq!(
-            state_from_show(true, "garbled", "C:\\Users\\Jos\u{e9}\\bunker.exe"),
+            state_from_show(true, &shown(&ours, EXE), rule),
             RuleState::Ok
         );
+        // Same exe, made for other settings: the config changed since.
+        assert_eq!(
+            state_from_show(true, &shown(&older, &EXE.to_lowercase()), rule),
+            RuleState::Changed
+        );
+        assert_eq!(
+            state_from_show(true, &shown(&older, r"C:\old\bunker.exe"), rule),
+            RuleState::Stale
+        );
+        // A rule with Bunker's name that someone made by hand.
+        assert_eq!(
+            state_from_show(true, &shown("", EXE), rule),
+            RuleState::Foreign
+        );
+        // A path netsh may have mangled is not reported as another path.
+        let accented = &plan_rules(&lan_config(), "C:\\Users\\Jos\u{e9}\\bunker.exe")[0];
+        assert_eq!(
+            state_from_show(true, &shown(&older, "garbled"), accented),
+            RuleState::Changed
+        );
+    }
+
+    #[test]
+    fn other_rules_are_found_by_program_value() {
+        let dashes = "-".repeat(70);
+        let block = |name_line: &str, program_line: &str| {
+            format!("{name_line}\r\n{dashes}\r\nEnabled:        Yes\r\n{program_line}\r\n\r\n")
+        };
+        let dump = [
+            block(
+                "Rule Name:       bunker.exe",
+                r"Program:         c:\program files\bunker\bunker.exe",
+            ),
+            block(
+                "Rule Name:       Bunker outbound",
+                r"Program:         C:\Program Files\Bunker\bunker.exe",
+            ),
+            block(
+                "Nom de la r\u{e8}gle:  autre: chose",
+                r"Programme:       C:\Program Files\Bunker\bunker.exe",
+            ),
+            block(
+                "Rule Name:       unrelated",
+                r"Program:         C:\other\bunker.exe",
+            ),
+        ]
+        .concat();
+        // Bunker's own rule and the rule for another path are left out; the
+        // label language does not matter, and a colon in the name survives.
+        assert_eq!(other_rules_in(&dump, EXE), ["bunker.exe", "autre: chose"]);
+    }
+
+    #[test]
+    fn deleting_others_is_limited_to_this_program() {
+        assert_eq!(
+            netsh_delete_other_command("bunker.exe", EXE),
+            "advfirewall firewall delete rule name=\"bunker.exe\" \
+             program=\"C:\\Program Files\\Bunker\\bunker.exe\""
+        );
+        let names = ["a".to_string(), "b".to_string(), "a".to_string()];
+        assert_eq!(distinct(&names), ["a", "b"]);
     }
 
     #[test]
@@ -717,6 +1018,11 @@ dns:
         assert!(hint_for(&rules, &stale)
             .unwrap()
             .contains("different bunker.exe"));
+        let mut changed = all(RuleState::Ok);
+        changed[0] = RuleState::Changed;
+        assert!(hint_for(&rules, &changed)
+            .unwrap()
+            .contains("do not match the config"));
         let mut partial = all(RuleState::Ok);
         partial[1] = RuleState::Missing;
         assert!(hint_for(&rules, &partial).unwrap().contains("missing"));

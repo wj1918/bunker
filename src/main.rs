@@ -84,6 +84,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 cli_dns_upstream = args.get(i).cloned();
             }
             "-h" | "--help" => {
+                // After `--startup` or `--firewall`, help is about that command.
+                #[cfg(windows)]
+                match windows_command {
+                    Some(WindowsCommand::Startup(_)) => print_startup_help(),
+                    Some(WindowsCommand::Firewall(_)) => print_firewall_help(),
+                    None => print_usage(),
+                }
+                #[cfg(not(windows))]
                 print_usage();
                 return Ok(());
             }
@@ -107,14 +115,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             #[cfg(windows)]
             flag @ ("--startup" | "--firewall") => {
                 i += 1;
+                if matches!(args.get(i).map(String::as_str), Some("-h" | "--help")) {
+                    if flag == "--startup" {
+                        print_startup_help();
+                    } else {
+                        print_firewall_help();
+                    }
+                    return Ok(());
+                }
                 let action = args.get(i).and_then(|s| FirewallAction::parse(s));
                 let Some(action) = action else {
                     eprintln!("Error: {flag} needs an action: add, remove or status.");
-                    eprintln!("Try `bunker --help` for usage.");
+                    eprintln!("Try `bunker {flag} --help` for usage.");
                     std::process::exit(1);
                 };
                 windows_command = Some(if flag == "--startup" {
                     WindowsCommand::Startup(action)
+                } else if action == FirewallAction::Remove
+                    && args.get(i + 1).is_some_and(|s| s == "others")
+                {
+                    // `--firewall remove others`
+                    i += 1;
+                    WindowsCommand::Firewall(FirewallAction::RemoveOthers)
                 } else {
                     WindowsCommand::Firewall(action)
                 });
@@ -820,7 +842,11 @@ fn print_usage() {
         println!("                            add       create or replace the rules");
         println!("                                      (asks for administrator rights)");
         println!("                            remove    delete them (same)");
+        println!("                            remove others");
+        println!("                                      delete other rules for this bunker.exe,");
+        println!("                                      ones Bunker did not create (same)");
         println!("                            status    show which rules exist");
+        println!("                          Add --help after either for details.");
     }
     println!();
     println!("Init: write a config file (refuses to overwrite an existing one).");
@@ -860,7 +886,61 @@ fn print_usage() {
             "  bunker --firewall add                        # open the firewall for this config"
         );
         println!("  bunker --firewall status                     # check the rules");
+        println!(
+            "  bunker --firewall remove others              # drop hand-made rules for this exe"
+        );
     }
+}
+
+#[cfg(windows)]
+fn print_startup_help() {
+    println!("Usage: bunker --startup <action> [-c <path>]");
+    println!();
+    println!("Start Bunker when you log in to Windows. The entry is per user and");
+    println!("needs no administrator rights.");
+    println!();
+    println!("Actions:");
+    println!("  add       Add the startup entry, or point it at this bunker.exe.");
+    println!("            With -c <path>, Bunker starts with that config file;");
+    println!("            otherwise with ~/.bunker/config.yaml.");
+    println!("  remove    Remove the startup entry.");
+    println!("  status    Show the entry and whether it points at this bunker.exe.");
+    println!();
+    println!("Examples:");
+    println!("  bunker --startup add");
+    println!(r"  bunker --startup add -c C:\path\to\config.yaml");
+    println!("  bunker --startup status");
+    println!();
+    println!("--install and --uninstall are older names for add and remove.");
+}
+
+#[cfg(windows)]
+fn print_firewall_help() {
+    println!("Usage: bunker --firewall <action> [-c <path>]");
+    println!();
+    println!("Manage the Windows Firewall rules Bunker needs, worked out from the");
+    println!("config file: one inbound rule per listener that other machines can");
+    println!("reach, limited to its port, its address and allowed_source_ips, and");
+    println!("one outbound rule. All of them apply only to this bunker.exe.");
+    println!();
+    println!("Actions:");
+    println!("  add             Create or replace Bunker's rules.");
+    println!("  remove          Delete Bunker's rules.");
+    println!("  remove others   Delete other rules for this bunker.exe: ones made by");
+    println!("                  hand, or by Windows' \"Allow access\" prompt.");
+    println!("  status          Show Bunker's rules and any others for this bunker.exe.");
+    println!();
+    println!("add and both remove actions ask for administrator rights (a UAC");
+    println!("prompt). status does not.");
+    println!();
+    println!("Run add again after changing listen addresses, ports or");
+    println!("allowed_source_ips, or after bunker.exe moves (a Scoop update moves it).");
+    println!("Bunker warns at startup when the rules no longer match.");
+    println!();
+    println!("Examples:");
+    println!("  bunker --firewall add");
+    println!(r"  bunker --firewall status -c C:\path\to\config.yaml");
+    println!("  bunker --firewall remove others");
 }
 
 /// A Windows-only command that runs instead of the proxy.
@@ -881,12 +961,19 @@ fn run_windows_command(
         WindowsCommand::Startup(FirewallAction::Add) => return install_startup(config_path),
         WindowsCommand::Startup(FirewallAction::Remove) => return uninstall_startup(),
         WindowsCommand::Startup(FirewallAction::Status) => return startup_status(),
+        // The parser only builds this for `--firewall`.
+        WindowsCommand::Startup(FirewallAction::RemoveOthers) => {
+            return Err("--startup has no `remove others`".into())
+        }
         WindowsCommand::Firewall(action) => action,
     };
 
     // `remove` deletes by name and needs no config; the others derive the
     // rules from it.
-    let (config, config_abs) = if action == FirewallAction::Remove {
+    let (config, config_abs) = if matches!(
+        action,
+        FirewallAction::Remove | FirewallAction::RemoveOthers
+    ) {
         (None, None)
     } else {
         let Some(config) = load_config(config_path)? else {
@@ -988,9 +1075,21 @@ fn startup_status() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     println!("Bunker is in Windows startup.");
     println!("Registry value: {command}");
     if let Some(exe) = startup_exe_path(&command) {
+        // Compare real files, so a Scoop `current` junction and the folder
+        // it points at count as the same executable.
+        let real = |p: &std::path::Path| std::fs::canonicalize(p).ok();
+        let this_exe = std::env::current_exe().ok();
         if !std::path::Path::new(exe).exists() {
             println!("WARNING: {exe} no longer exists.");
             println!("Run `bunker --startup add` to point the entry at this bunker.exe.");
+        } else if let Some(this_exe) = this_exe {
+            if real(std::path::Path::new(exe)) != real(&this_exe) {
+                println!(
+                    "Note: that is a different bunker.exe from the one you just ran ({}).",
+                    windows_firewall::strip_verbatim(&this_exe.to_string_lossy())
+                );
+                println!("Run `bunker --startup add` from this one to switch the entry to it.");
+            }
         }
     }
     Ok(())
