@@ -1658,7 +1658,7 @@ mod tokio_backend {
         cfg: Arc<EngineConfig>,
         threads: usize,
     ) -> std::io::Result<()> {
-        let listener = reuseaddr_listener(listen)?;
+        let listener = exclusive_listener(listen)?;
         // Shared across workers: per-IP rate limiter + global connection count.
         let limiter = Arc::new(Mutex::new(RateLimiter::new(cfg.rate_limit.clone())));
         super::spawn_rate_limiter_cleanup(Arc::clone(&limiter));
@@ -1739,18 +1739,64 @@ mod tokio_backend {
         Ok(())
     }
 
-    /// SO_REUSEADDR listener (single shared, acceptor model — no REUSEPORT) so a
-    /// restart doesn't fail while the old listener is in TIME_WAIT.
-    fn reuseaddr_listener(addr: SocketAddr) -> std::io::Result<std::net::TcpListener> {
+    /// The proxy's listening socket (single shared, acceptor model), which no
+    /// other socket may bind while it is open.
+    ///
+    /// On Unix, SO_REUSEADDR only lets a restart bind while old connections
+    /// are in TIME_WAIT; a second listener on the same port still fails. On
+    /// Windows it means something else: any later socket that also sets it
+    /// can bind the same port, so a second Bunker (say, one started by hand
+    /// next to the one started at login, perhaps with an older config) would
+    /// share the port and take an unpredictable share of the connections,
+    /// instead of failing with "address in use". SO_EXCLUSIVEADDRUSE is
+    /// what Windows servers use to own their port.
+    fn exclusive_listener(addr: SocketAddr) -> std::io::Result<std::net::TcpListener> {
         let sock = socket2::Socket::new(
             socket2::Domain::for_address(addr),
             socket2::Type::STREAM,
             Some(socket2::Protocol::TCP),
         )?;
+        #[cfg(windows)]
+        set_exclusive_address_use(&sock)?;
+        #[cfg(not(windows))]
         sock.set_reuse_address(true)?;
         sock.bind(&addr.into())?;
         sock.listen(1024)?;
         Ok(sock.into())
+    }
+
+    /// Set SO_EXCLUSIVEADDRUSE, which socket2 has no setter for.
+    #[cfg(windows)]
+    fn set_exclusive_address_use(sock: &socket2::Socket) -> std::io::Result<()> {
+        use std::os::windows::io::AsRawSocket;
+        #[link(name = "ws2_32")]
+        extern "system" {
+            fn setsockopt(
+                s: usize,
+                level: i32,
+                optname: i32,
+                optval: *const u8,
+                optlen: i32,
+            ) -> i32;
+        }
+        const SOL_SOCKET: i32 = 0xffff;
+        const SO_EXCLUSIVEADDRUSE: i32 = !4; // ~SO_REUSEADDR, as in winsock2.h
+        let on: i32 = 1;
+        // SAFETY: the socket handle is valid for the duration of the call, and
+        // `optval` points at a live i32 whose size is passed as `optlen`.
+        let rc = unsafe {
+            setsockopt(
+                sock.as_raw_socket() as usize,
+                SOL_SOCKET,
+                SO_EXCLUSIVEADDRUSE,
+                (&on as *const i32).cast(),
+                std::mem::size_of::<i32>() as i32,
+            )
+        };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
     }
 
     /// Blocking accept loop on the calling thread; round-robins sockets to workers.
@@ -1820,6 +1866,24 @@ mod tokio_backend {
             };
             let conn = off.connect(addr).await.unwrap();
             assert!(!socket2::SockRef::from(&conn.0).keepalive().unwrap());
+        }
+
+        /// Regression: the listener set SO_REUSEADDR, which on Windows let a
+        /// second listener bind the same port and share its connections.
+        #[test]
+        fn a_second_listener_cannot_bind_the_proxy_port() {
+            let first = exclusive_listener("127.0.0.1:0".parse().unwrap()).unwrap();
+            let addr = first.local_addr().unwrap();
+            assert!(exclusive_listener(addr).is_err());
+            // Nor can a socket that asks to share the address.
+            let other = socket2::Socket::new(
+                socket2::Domain::IPV4,
+                socket2::Type::STREAM,
+                Some(socket2::Protocol::TCP),
+            )
+            .unwrap();
+            other.set_reuse_address(true).unwrap();
+            assert!(other.bind(&addr.into()).is_err());
         }
     }
 }
