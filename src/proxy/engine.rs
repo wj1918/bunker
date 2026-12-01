@@ -1062,8 +1062,15 @@ pub async fn proxy_forward<K: Connect>(
         let head_request = method == b"HEAD";
         let idempotent = is_idempotent_method(method);
         // 1xx interim responses are forwarded, except to HTTP/1.0 clients,
-        // which don't know them (RFC 7231 §6.2).
-        let forward_interim = meta.version != 0;
+        // which don't know them (RFC 7231 §6.2). And except the origin's
+        // `100 Continue` when the client sent `Expect: 100-continue`: the
+        // proxy answers that itself (`read_request`), so the origin's would
+        // be a second one; or the body came along with the head, and the
+        // client needs none.
+        let interim = Interim {
+            forward: meta.version != 0,
+            drop_continue: request_header_has_token(&req, &meta, b"expect", b"100-continue"),
+        };
         // A body still on its way from the client can be sent only once, so
         // such a request is treated like a non-idempotent one below: it gets
         // a fresh connection and is never replayed.
@@ -1140,9 +1147,7 @@ pub async fn proxy_forward<K: Connect>(
                 }),
             };
             match sent {
-                Ok(()) => {
-                    read_response_head(&mut conn, head_request, forward_interim, read_timeout).await
-                }
+                Ok(()) => read_response_head(&mut conn, head_request, interim, read_timeout).await,
                 Err(PumpErr::Upstream { timed_out }) => Err(RoundtripFailed {
                     retryable: false,
                     timed_out,
@@ -1161,15 +1166,8 @@ pub async fn proxy_forward<K: Connect>(
                 Err(PumpErr::ClientGone) => break,
             }
         } else {
-            match begin_roundtrip(
-                &mut conn,
-                &head,
-                &body,
-                head_request,
-                forward_interim,
-                read_timeout,
-            )
-            .await
+            match begin_roundtrip(&mut conn, &head, &body, head_request, interim, read_timeout)
+                .await
             {
                 Ok(r) => Ok(r),
                 Err(failed) if reused && idempotent && failed.retryable => {
@@ -1183,7 +1181,7 @@ pub async fn proxy_forward<K: Connect>(
                                 &head,
                                 &body,
                                 head_request,
-                                forward_interim,
+                                interim,
                                 read_timeout,
                             )
                             .await
@@ -1276,13 +1274,19 @@ pub async fn proxy_forward<K: Connect>(
     }
 }
 
-/// True if the request has `Connection: close`.
-fn asks_to_close(req: &[u8], meta: &MessageMetadata) -> bool {
+/// True if a `name` header of the request lists `token` (both compared
+/// case-insensitively).
+fn request_header_has_token(req: &[u8], meta: &MessageMetadata, name: &[u8], token: &[u8]) -> bool {
     meta.headers
         .iter()
-        .filter(|h| req[h.name.clone()].eq_ignore_ascii_case(b"connection"))
+        .filter(|h| req[h.name.clone()].eq_ignore_ascii_case(name))
         .flat_map(|h| req[h.value.clone()].split(|&c| c == b','))
-        .any(|token| token.trim_ascii().eq_ignore_ascii_case(b"close"))
+        .any(|t| t.trim_ascii().eq_ignore_ascii_case(token))
+}
+
+/// True if the request has `Connection: close`.
+fn asks_to_close(req: &[u8], meta: &MessageMetadata) -> bool {
+    request_header_has_token(req, meta, b"connection", b"close")
 }
 
 /// An upstream connection kept by a client connection for its next request.
@@ -1405,6 +1409,16 @@ impl RoundtripFailed {
     };
 }
 
+/// Which 1xx interim responses from the upstream are relayed to the client.
+#[derive(Debug, Clone, Copy)]
+struct Interim {
+    /// Relay them at all (not to HTTP/1.0 clients).
+    forward: bool,
+    /// Except `100 Continue`, when the request carried
+    /// `Expect: 100-continue`: the proxy has handled that itself.
+    drop_continue: bool,
+}
+
 /// Upper bound on 1xx interim responses per request, so an upstream can't keep
 /// a worker reading them forever.
 const MAX_INTERIM_RESPONSES: usize = 16;
@@ -1455,7 +1469,7 @@ async fn read_upstream<C: ProxyIo>(
 ///
 /// The head is framed with the response rules of RFC 7230 §3.3.3 (see
 /// `scan_response_head`): `head_request` suppresses the body, and 1xx interim
-/// responses are skipped over (and kept for relaying when `forward_interim`).
+/// responses are skipped over (and kept for relaying as `interim` says).
 /// Nothing is written to the client here, so a failure can still be answered
 /// with an error status or, when `retryable`, a second attempt.
 async fn begin_roundtrip<C: ProxyIo>(
@@ -1463,11 +1477,11 @@ async fn begin_roundtrip<C: ProxyIo>(
     head: &Bytes,
     body: &Bytes,
     head_request: bool,
-    forward_interim: bool,
+    interim: Interim,
     read_timeout: Option<Duration>,
 ) -> Result<ResponseStarted, RoundtripFailed> {
     send_request(conn, head, body, read_timeout).await?;
-    read_response_head(conn, head_request, forward_interim, read_timeout).await
+    read_response_head(conn, head_request, interim, read_timeout).await
 }
 
 /// Write a request head and the body bytes in hand to the upstream.
@@ -1586,7 +1600,7 @@ async fn pump_request_body<C: ProxyIo>(
 async fn read_response_head<C: ProxyIo>(
     conn: &mut C,
     head_request: bool,
-    forward_interim: bool,
+    policy: Interim,
     read_timeout: Option<Duration>,
 ) -> Result<ResponseStarted, RoundtripFailed> {
     let deadline = read_timeout.map(|t| std::time::Instant::now() + t);
@@ -1606,6 +1620,7 @@ async fn read_response_head<C: ProxyIo>(
             ResponseHead::Complete {
                 head,
                 interim: true,
+                status,
                 ..
             } => {
                 interim_count += 1;
@@ -1613,7 +1628,7 @@ async fn read_response_head<C: ProxyIo>(
                     return Err(RoundtripFailed::BAD_RESPONSE);
                 }
                 let msg = acc.split_to(head);
-                if forward_interim {
+                if policy.forward && !(status == 100 && policy.drop_continue) {
                     interim
                         .get_or_insert_with(BytesMut::new)
                         .extend_from_slice(&msg);
@@ -3427,7 +3442,7 @@ mod tests {
     /// Regression: `100 Continue` was returned as the whole response and the
     /// real one stayed queued on the upstream, to be served to the next request.
     #[test]
-    fn forward_interim_response_is_followed_by_the_final_one() {
+    fn interim_response_is_followed_by_the_final_one() {
         let upstream = SharedConn::new(vec![
             b"HTTP/1.1 100 Continue\r\n\r\n",
             b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfirst",
@@ -3435,8 +3450,9 @@ mod tests {
         ]);
         let (client, connector) = run_forward_test(
             vec![
+                // No Expect: the 100 is the origin's own idea, and relayed.
                 b"PUT http://93.184.216.34/a HTTP/1.1\r\nHost: 93.184.216.34\r\n\
-                  Expect: 100-continue\r\nContent-Length: 1\r\n\r\nx",
+                  Content-Length: 1\r\n\r\nx",
                 GET,
             ],
             &[upstream],
@@ -3452,7 +3468,7 @@ mod tests {
 
     /// An HTTP/1.0 client doesn't know 1xx responses: drop them, keep the final.
     #[test]
-    fn forward_interim_response_is_not_sent_to_http10_clients() {
+    fn interim_response_is_not_sent_to_http10_clients() {
         let upstream = SharedConn::new(vec![b"HTTP/1.1 100 Continue\r\n\r\n", OK_2]);
         let (client, _) = run_forward_test(
             vec![b"GET http://93.184.216.34/a HTTP/1.0\r\nHost: 93.184.216.34\r\n\r\n"],
@@ -3785,6 +3801,37 @@ mod tests {
         );
         assert_eq!(client.as_bytes(), RESP_504);
         assert!(upstream.unread() > 0);
+    }
+
+    /// Regression: with `Expect: 100-continue` the proxy sent its own 100 and
+    /// then relayed the origin's, so the client saw two.
+    #[test]
+    fn expect_100_continue_gets_a_single_100() {
+        let upstream = SharedConn::new(vec![b"HTTP/1.1 100 Continue\r\n\r\n", OK_2]);
+        let client = SharedConn::new(vec![
+            b"POST http://93.184.216.34/up HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\
+              Expect: 100-continue\r\n\r\n",
+            b"hello",
+        ]);
+        let (received, _) = run_forward_with(client, std::slice::from_ref(&upstream));
+        assert_eq!(received.as_bytes(), [CONTINUE_100, OK_2].concat());
+        // Other interim responses still get through.
+        let upstream = SharedConn::new(vec![
+            b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\n",
+            OK_2,
+        ]);
+        let client = SharedConn::new(vec![
+            b"POST http://93.184.216.34/up HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\
+              Expect: 100-continue\r\n\r\nhello",
+        ]);
+        let (received, _) = run_forward_with(client, std::slice::from_ref(&upstream));
+        assert_eq!(
+            received,
+            format!(
+                "HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\n{}",
+                std::str::from_utf8(OK_2).unwrap()
+            )
+        );
     }
 
     /// Regression: a small body sent with CONNECT was read and silently
