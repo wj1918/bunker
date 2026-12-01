@@ -2,17 +2,19 @@
 
 use crate::config::{DnsCacheConfig, DnsFailoverConfig, DnsSecurityConfig, LoggingConfig};
 use crate::dns::breaker::Breaker;
-use crate::dns::cache::DnsCache;
+use crate::dns::cache::{cacheable_ttl, CacheKey, DnsCache};
+use crate::dns::os;
 use crate::dns::resolver::{DnsResolver, UdpDnsResolver};
 use crate::dns::validation::{create_dns_error_response, validate_dns_query};
 use crate::dns::wire::{
-    builder, fit_for_udp, is_truncated, DnsQuery, DnsResponse, RecordType, ResponseCode,
+    answer_for, builder, extract_ips, fit_within, udp_payload_limit, DnsQuery, DnsResponse,
+    RecordType, ResponseCode, EDNS_UDP_SIZE,
 };
 use crate::error::DnsError;
 use crate::security::{is_source_ip_allowed, DnsRateLimiter};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::Mutex;
@@ -21,8 +23,8 @@ use tracing::{debug, error, info, warn};
 /// Bind the DNS UDP socket. Call this synchronously on the main thread before
 /// spawning the loop, so bind failures (notably EACCES on port 53 when running
 /// non-root on Linux) are reported deterministically rather than fire-and-forget
-/// inside a spawned task â€” the latter caused a UX bug where main printed
-/// "DNS server listening on â€¦" even when the server had failed to start.
+/// inside a spawned task — the latter caused a UX bug where main printed
+/// "DNS server listening on …" even when the server had failed to start.
 pub async fn bind_dns_socket(listen_addr: SocketAddr) -> std::io::Result<Arc<UdpSocket>> {
     let socket = UdpSocket::bind(listen_addr).await?;
     #[cfg(windows)]
@@ -31,7 +33,7 @@ pub async fn bind_dns_socket(listen_addr: SocketAddr) -> std::io::Result<Arc<Udp
 }
 
 /// Run the DNS server with caching and failover support. Thin wrapper that
-/// binds then runs â€” for callers that want the legacy combined behavior. New
+/// binds then runs — for callers that want the legacy combined behavior. New
 /// code should call `bind_dns_socket` + `run_dns_server_on` separately so the
 /// bind error is observable on the main thread.
 #[allow(dead_code)] // kept for external/test callers; the bin uses bind+run_on
@@ -63,7 +65,7 @@ pub async fn run_dns_server(
 
 /// Run the DNS server loop on an already-bound socket.
 ///
-/// `cache` is the shared `Arc<Mutex<DnsCache>>` instance â€” same Arc handed to
+/// `cache` is the shared `Arc<Mutex<DnsCache>>` instance — same Arc handed to
 /// the proxy's `DnsClient` so cache entries warm both sides. The cache config
 /// (`max_entries`, `min/max_ttl_seconds`, `enabled`) was already applied when
 /// the cache was built; `cache_config` is passed in here only for the startup
@@ -106,7 +108,7 @@ pub async fn run_dns_server_on(
     let resolver = Arc::new(UdpDnsResolver::new((*security).clone()).with_breaker(breaker.clone()));
 
     if enable_logging {
-        // Clean human-readable startup banner via println â€” keeps startup
+        // Clean human-readable startup banner via println — keeps startup
         // output consistent with main.rs's other "X started/listening on Y"
         // lines (no timestamp / module-path noise from the tracing format).
         // Drops down to bunker's structured logger at debug! for anyone
@@ -191,10 +193,11 @@ pub async fn run_dns_server_on(
     }
 
     // Room for the largest possible datagram. Real queries are small, but a
-    // smaller buffer lets anyone â€” before the allowlist is even consulted â€”
+    // smaller buffer lets anyone — before the allowlist is even consulted —
     // make every read fail (Windows: WSAEMSGSIZE) by sending big datagrams.
     let mut recv_buf = vec![0u8; MAX_DATAGRAM];
     let mut consecutive_recv_errors: u32 = 0;
+    let large_answers = Arc::new(LargeAnswers::default());
     loop {
         // A receive error must never end the serve loop. Errors that concern
         // one datagram (see `is_per_datagram_error`) say nothing about the
@@ -232,7 +235,7 @@ pub async fn run_dns_server_on(
         }
 
         // Only queries get an answer. Responses (QR=1) are dropped before
-        // anything â€” even the rate limiter's REFUSED â€” can reply to them: a
+        // anything — even the rate limiter's REFUSED — can reply to them: a
         // response forged to come from this server's own address would
         // otherwise be answered by the server to itself, forever.
         if !is_answerable(&recv_buf[..len], src) {
@@ -248,10 +251,11 @@ pub async fn run_dns_server_on(
         {
             let mut limiter = rate_limiter.lock().await;
             if !limiter.is_allowed(src.ip()) {
-                if enable_logging {
+                if let Some(suppressed) = throttled(enable_logging, "rate", src.ip()) {
                     warn!(
                         client = %src.ip(),
                         max_qps = security.max_qps,
+                        suppressed,
                         "DNS rate limit exceeded"
                     );
                 }
@@ -266,9 +270,10 @@ pub async fn run_dns_server_on(
         let socket_clone = Arc::clone(&socket);
         let security_clone = Arc::clone(&security);
         let cache_clone = Arc::clone(&cache);
+        let large_answers = Arc::clone(&large_answers);
 
         if os_resolver_mode {
-            // Mode 2: no upstreams â€” answer each query by calling getaddrinfo
+            // Mode 2: no upstreams — answer each query by calling getaddrinfo
             // and synthesizing a wire response. The server-level cache check +
             // serve-stale logic lives inside handle_dns_query_os so it works
             // exactly like the Upstream path from the operator's perspective.
@@ -286,6 +291,7 @@ pub async fn run_dns_server_on(
                         enable_logging,
                     )
                     .await,
+                    &large_answers,
                     enable_logging,
                 )
                 .await;
@@ -311,6 +317,7 @@ pub async fn run_dns_server_on(
                         enable_logging,
                     )
                     .await,
+                    &large_answers,
                     enable_logging,
                 )
                 .await;
@@ -340,10 +347,123 @@ const MAX_TCP_CONNECTIONS: usize = 64;
 const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Queries answered on one TCP connection before it is closed.
 const MAX_TCP_QUERIES_PER_CONNECTION: usize = 100;
+/// TCP connections one client may hold at once, so that no client can take
+/// all `MAX_TCP_CONNECTIONS` (by opening them and sending nothing, say).
+const MAX_TCP_CONNECTIONS_PER_CLIENT: usize = 8;
+
+/// Who a client is, for per-client limits: its address, or for IPv6 its
+/// /64, the block one host can pick addresses from at will.
+fn client_key(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => {
+            let mut octets = v6.octets();
+            octets[8..].fill(0);
+            IpAddr::from(octets)
+        }
+        v4 => v4,
+    }
+}
+
+/// Open TCP connections per client (see `client_key`).
+#[derive(Default)]
+struct TcpClients {
+    open: std::sync::Mutex<std::collections::HashMap<IpAddr, usize>>,
+}
+
+/// One client's claim on a connection, given back when dropped.
+struct TcpClientSlot {
+    clients: Arc<TcpClients>,
+    key: IpAddr,
+}
+
+impl TcpClients {
+    /// A connection for `ip`, unless it already holds the most it may.
+    fn claim(self: &Arc<Self>, ip: IpAddr) -> Option<TcpClientSlot> {
+        let key = client_key(ip);
+        let mut open = self.open.lock().unwrap_or_else(|p| p.into_inner());
+        let count = open.entry(key).or_insert(0);
+        if *count >= MAX_TCP_CONNECTIONS_PER_CLIENT {
+            return None;
+        }
+        *count += 1;
+        Some(TcpClientSlot {
+            clients: Arc::clone(self),
+            key,
+        })
+    }
+}
+
+impl Drop for TcpClientSlot {
+    fn drop(&mut self) {
+        let mut open = self.clients.open.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(count) = open.get_mut(&self.key) {
+            *count -= 1;
+            if *count == 0 {
+                open.remove(&self.key);
+            }
+        }
+    }
+}
+
+/// The classic UDP answer size, which every client can take.
+const PLAIN_UDP_SIZE: usize = 512;
+/// Bytes of large UDP answers (over `PLAIN_UDP_SIZE`) a client may receive
+/// per second, and at most at once.
+const LARGE_ANSWER_RATE: f64 = 4096.0;
+const LARGE_ANSWER_BURST: f64 = 16384.0;
+/// Clients whose budget is remembered at once.
+const LARGE_ANSWER_CLIENTS: usize = 4096;
+
+/// A per-client budget for large answers over UDP.
+///
+/// A UDP query's source address can be forged, so the server can be made to
+/// send its answers to someone else, an allowed address on the LAN: a query
+/// of 40-odd bytes for a name with a large answer bought up to about 70
+/// times that, 20 times a second (`max_qps`). Two limits bring that down.
+/// No UDP answer is larger than 1232 bytes, the size recommended to avoid
+/// fragmentation, whatever the client advertises. And answers over 512
+/// bytes come out of a budget of 4 KB a second per client (16 KB at once);
+/// past it, the client gets the "truncated, ask over TCP" reply instead,
+/// which is no larger than its query. A real client then asks over TCP,
+/// which a forged address cannot do. What is left is 512-byte answers
+/// within `max_qps`.
+#[derive(Default)]
+struct LargeAnswers {
+    budgets: std::sync::Mutex<std::collections::HashMap<IpAddr, (f64, Instant)>>,
+}
+
+impl LargeAnswers {
+    /// Whether `bytes` more may go to `ip` now (and if so, take them).
+    fn allow(&self, ip: IpAddr, bytes: usize, now: Instant) -> bool {
+        let key = client_key(ip);
+        let mut budgets = self.budgets.lock().unwrap_or_else(|p| p.into_inner());
+        let refill = |(tokens, at): (f64, Instant)| {
+            let gained = now.saturating_duration_since(at).as_secs_f64() * LARGE_ANSWER_RATE;
+            (tokens + gained).min(LARGE_ANSWER_BURST)
+        };
+        if !budgets.contains_key(&key) && budgets.len() >= LARGE_ANSWER_CLIENTS {
+            // A full budget is the same as none remembered.
+            budgets.retain(|_, budget| refill(*budget) < LARGE_ANSWER_BURST);
+            if budgets.len() >= LARGE_ANSWER_CLIENTS {
+                return false;
+            }
+        }
+        let budget = budgets.entry(key).or_insert((LARGE_ANSWER_BURST, now));
+        let tokens = refill(*budget);
+        let cost = bytes as f64;
+        if tokens < cost {
+            *budget = (tokens, now);
+            return false;
+        }
+        *budget = (tokens - cost, now);
+        true
+    }
+}
 
 /// Accept loop for DNS over TCP.
 async fn serve_tcp(listener: TcpListener, ctx: TcpContext) {
     let slots = Arc::new(tokio::sync::Semaphore::new(MAX_TCP_CONNECTIONS));
+    let clients = Arc::new(TcpClients::default());
     let mut failures = 0u32;
     loop {
         let (stream, peer) = match listener.accept().await {
@@ -366,19 +486,22 @@ async fn serve_tcp(listener: TcpListener, ctx: TcpContext) {
         {
             continue;
         }
-        // At the limit the connection is simply closed.
+        // At either limit the connection is simply closed.
+        let Some(client_slot) = clients.claim(peer.ip()) else {
+            continue;
+        };
         let Ok(slot) = Arc::clone(&slots).try_acquire_owned() else {
             continue;
         };
         let ctx = ctx.clone();
         tokio::spawn(async move {
-            let _slot = slot;
+            let _slots = (slot, client_slot);
             serve_tcp_connection(stream, peer, &ctx).await;
         });
     }
 }
 
-/// Answer the queries on one DNS-over-TCP connection (RFC 1035 Â§4.2.2: every
+/// Answer the queries on one DNS-over-TCP connection (RFC 1035 §4.2.2: every
 /// message is preceded by its length as two bytes).
 async fn serve_tcp_connection(mut stream: TcpStream, peer: SocketAddr, ctx: &TcpContext) {
     for _ in 0..MAX_TCP_QUERIES_PER_CONNECTION {
@@ -395,8 +518,8 @@ async fn serve_tcp_connection(mut stream: TcpStream, peer: SocketAddr, ctx: &Tcp
         };
 
         let response = if !ctx.rate_limiter.lock().await.is_allowed(peer.ip()) {
-            if ctx.enable_logging {
-                warn!(client = %peer.ip(), max_qps = ctx.security.max_qps, "DNS rate limit exceeded");
+            if let Some(suppressed) = throttled(ctx.enable_logging, "rate", peer.ip()) {
+                warn!(client = %peer.ip(), max_qps = ctx.security.max_qps, suppressed, "DNS rate limit exceeded");
             }
             create_dns_error_response(&query, ResponseCode::Refused)
         } else {
@@ -524,6 +647,15 @@ fn recv_error_backoff(consecutive: u32) -> std::time::Duration {
     std::time::Duration::from_millis((u64::from(over) * 10).min(1000))
 }
 
+/// Whether to write a log line of kind `what` about `client`: `Some` with the
+/// number of such lines left out since the last one. See `log_throttle`.
+pub(crate) fn throttled(enable_logging: bool, what: &'static str, client: IpAddr) -> Option<u64> {
+    if !enable_logging {
+        return None;
+    }
+    crate::dns::log_throttle::log_throttle().allow(what, client)
+}
+
 /// Common path for both Upstream and Os spawn arms: send the response on
 /// success, or build + send a SERVFAIL on error. Extracted to keep the spawn
 /// blocks tight.
@@ -532,20 +664,30 @@ async fn send_or_servfail(
     query_buf: &[u8],
     src: SocketAddr,
     result: Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>>,
+    large_answers: &LargeAnswers,
     enable_logging: bool,
 ) {
     match result {
         Ok(response) => {
             // An answer larger than this client can take over UDP (a cached
             // one fetched for a client with a bigger limit, say) goes out as
-            // "truncated, retry over TCP" instead.
-            let response = fit_for_udp(query_buf, response);
+            // "truncated, retry over TCP" instead. So does one larger than
+            // Bunker sends over UDP at all, or beyond this client's budget
+            // for large answers (see `LargeAnswers`).
+            let mut limit = udp_payload_limit(query_buf).min(usize::from(EDNS_UDP_SIZE));
+            if response.len() > PLAIN_UDP_SIZE
+                && response.len() <= limit
+                && !large_answers.allow(src.ip(), response.len(), Instant::now())
+            {
+                limit = PLAIN_UDP_SIZE;
+            }
+            let response = fit_within(response, limit);
             if enable_logging {
                 debug!(bytes = response.len(), client = %src, "DNS sending response");
             }
             if let Err(e) = socket.send_to(&response, src).await {
-                if enable_logging {
-                    error!(client = %src, error = %e, "DNS failed to send response");
+                if let Some(suppressed) = throttled(enable_logging, "send", src.ip()) {
+                    error!(client = %src, error = %e, suppressed, "DNS failed to send response");
                 }
             } else if enable_logging {
                 debug!(client = %src, "DNS response sent");
@@ -558,8 +700,8 @@ async fn send_or_servfail(
             );
             if enable_logging && not_asked {
                 debug!(client = %src, "DNS lookup answered SERVFAIL: upstreams not answering");
-            } else if enable_logging {
-                error!(client = %src, error = %e, "DNS query handling failed");
+            } else if let Some(suppressed) = throttled(enable_logging, "failed", src.ip()) {
+                error!(client = %src, error = %e, suppressed, "DNS query handling failed");
             }
             if let Some(response) = create_dns_error_response(query_buf, ResponseCode::ServFail) {
                 let _ = socket.send_to(&response, src).await;
@@ -585,11 +727,12 @@ pub async fn handle_dns_query<R: DnsResolver>(
     let query = match DnsQuery::parse(query_buf) {
         Ok(q) => q,
         Err(e) => {
-            if enable_logging {
+            if let Some(suppressed) = throttled(enable_logging, "parse", client.ip()) {
                 warn!(
                     client = %client,
                     error = %e,
                     bytes = query_buf.len(),
+                    suppressed,
                     "DNS failed to parse query"
                 );
             }
@@ -602,7 +745,7 @@ pub async fn handle_dns_query<R: DnsResolver>(
     let query_type = query.query_type();
 
     if enable_logging {
-        // Per-query at DEBUG (was INFO) â€” keeps default `logging.level: info`
+        // Per-query at DEBUG (was INFO) — keeps default `logging.level: info`
         // production output quiet. Set `logging.level: debug` (or
         // RUST_LOG=debug) to see every received query.
         debug!(
@@ -614,24 +757,28 @@ pub async fn handle_dns_query<R: DnsResolver>(
         );
     }
 
-    // Validate query (block ANY, zone transfers)
-    if let Err(reason) = validate_dns_query(&query, security) {
-        if enable_logging {
+    // Validate query (standard query, block ANY, zone transfers)
+    if let Err((rcode, reason)) = validate_dns_query(&query, security) {
+        if let Some(suppressed) = throttled(enable_logging, "blocked", client.ip()) {
             warn!(
                 id = id,
                 client = %client,
                 reason = %reason,
+                suppressed,
                 "DNS query blocked"
             );
         }
-        return create_dns_error_response(query_buf, ResponseCode::Refused)
+        return create_dns_error_response(query_buf, rcode)
             .ok_or_else(|| "Failed to create error response".into());
     }
 
-    // Check cache first
-    {
-        let cache_guard = cache.lock().await;
-        if let Some(cached_response) = cache_guard.get(&query_name, query_type, id) {
+    // Check cache first. A question in an unusual form (a compression
+    // pointer, say) has no key and is simply not cached.
+    let key = CacheKey::for_query(query_buf);
+    if let Some(key) = &key {
+        let cached = cache.lock().await.get(key);
+        if let Some(cached) = cached {
+            let cached_response = answer_for(query_buf, &cached);
             if enable_logging {
                 debug!(
                     name = %crate::helpers::Escaped(&query_name),
@@ -677,26 +824,18 @@ pub async fn handle_dns_query<R: DnsResolver>(
                     );
                 }
 
-                // Only cache successful responses with answers
-                // (A truncated answer is incomplete by definition: not cached.)
-                if response.response_code() == ResponseCode::NoError
-                    && answer_count > 0
-                    && !is_truncated(&response_buf)
-                {
-                    let min_ttl = response.min_ttl();
-
-                    let mut cache_guard = cache.lock().await;
-                    cache_guard.put(
-                        &query_name,
-                        query_type,
-                        response_buf.clone(),
-                        min_ttl as u64,
-                    );
+                // The same policy as the proxy's lookups (`cacheable_ttl`).
+                // An answer fetched with CD (checking disabled) may be one
+                // that does not validate: fine for the client that asked for
+                // that, not for every other client, so it is not kept.
+                let ttl = cacheable_ttl(&response_buf).filter(|_| !query.checking_disabled());
+                if let (Some(key), Some(ttl)) = (key, ttl) {
+                    cache.lock().await.put(key, response_buf.clone(), ttl);
                     if enable_logging {
                         debug!(
                             name = %crate::helpers::Escaped(&query_name),
                             qtype = %query_type,
-                            ttl = min_ttl,
+                            ttl = ttl,
                             "DNS cached"
                         );
                     }
@@ -711,33 +850,37 @@ pub async fn handle_dns_query<R: DnsResolver>(
             let not_asked = matches!(e, DnsError::UpstreamsNotAnswering);
 
             // All upstreams failed - try serve stale if enabled
-            if failover.serve_stale {
-                let cache_guard = cache.lock().await;
-                if let Some(stale_response) = cache_guard.get_stale(&query_name, query_type, id) {
-                    if enable_logging && not_asked {
-                        debug!(
-                            name = %crate::helpers::Escaped(&query_name),
-                            qtype = %query_type,
-                            "DNS serving stale cache (upstreams not answering)"
-                        );
-                    } else if enable_logging {
-                        warn!(
-                            name = %crate::helpers::Escaped(&query_name),
-                            qtype = %query_type,
-                            "DNS serving stale cache (upstreams failed)"
-                        );
-                    }
-                    return Ok(stale_response);
+            let stale = match (&key, failover.serve_stale) {
+                (Some(key), true) => cache.lock().await.get_stale(key),
+                _ => None,
+            };
+            if let Some(stale) = stale {
+                if enable_logging && not_asked {
+                    debug!(
+                        name = %crate::helpers::Escaped(&query_name),
+                        qtype = %query_type,
+                        "DNS serving stale cache (upstreams not answering)"
+                    );
+                } else if let Some(suppressed) = throttled(enable_logging, "stale", client.ip()) {
+                    warn!(
+                        name = %crate::helpers::Escaped(&query_name),
+                        qtype = %query_type,
+                        suppressed,
+                        "DNS serving stale cache (upstreams failed)"
+                    );
                 }
+                return Ok(answer_for(query_buf, &stale));
             }
 
             if not_asked {
                 return Err(Box::new(e));
             }
-            if enable_logging {
+            if let Some(suppressed) = throttled(enable_logging, "all failed", client.ip()) {
                 error!(
                     upstreams = upstreams.len(),
                     attempts = 1 + failover.max_retries,
+                    client = %client,
+                    suppressed,
                     "DNS all upstreams failed"
                 );
             }
@@ -779,10 +922,15 @@ pub async fn try_upstreams_with_resolver<R: DnsResolver>(
 /// so an operator switching between Mode 1 and Mode 2 sees the same
 /// behavioral shape (just a different source of records).
 ///
-/// Non-A/AAAA queries get a `NOTIMP` response â€” bunker in this mode is a
+/// Non-A/AAAA queries get a `NOTIMP` response — bunker in this mode is a
 /// thin getaddrinfo wrapper, not a full forwarder, so types the OS resolver
-/// can't satisfy (MX, TXT, PTR, â€¦) get an honest "not implemented" rather
+/// can't satisfy (MX, TXT, PTR, …) get an honest "not implemented" rather
 /// than a fabricated empty answer.
+///
+/// Names only this machine can resolve (`localhost`, its own name, names
+/// asked of the local network) are refused; see `os::lookup_for_clients`. A
+/// lookup that fails for want of a network or time gets SERVFAIL, and only
+/// a definite "no such name" NXDOMAIN.
 pub async fn handle_dns_query_os(
     query_buf: &[u8],
     client: SocketAddr,
@@ -791,11 +939,37 @@ pub async fn handle_dns_query_os(
     min_ttl_seconds: u32,
     enable_logging: bool,
 ) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
+    handle_dns_query_os_with(
+        query_buf,
+        client,
+        security,
+        cache,
+        min_ttl_seconds,
+        enable_logging,
+        |name| async move { os::lookup_for_clients(&name).await },
+    )
+    .await
+}
+
+/// `handle_dns_query_os` with the lookup given (tests use a stand-in).
+async fn handle_dns_query_os_with<F, Fut>(
+    query_buf: &[u8],
+    client: SocketAddr,
+    security: &DnsSecurityConfig,
+    cache: Arc<Mutex<DnsCache>>,
+    min_ttl_seconds: u32,
+    enable_logging: bool,
+    lookup: F,
+) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<IpAddr>, os::LookupError>>,
+{
     let query = match DnsQuery::parse(query_buf) {
         Ok(q) => q,
         Err(e) => {
-            if enable_logging {
-                warn!(client = %client, error = %e, bytes = query_buf.len(),
+            if let Some(suppressed) = throttled(enable_logging, "parse", client.ip()) {
+                warn!(client = %client, error = %e, bytes = query_buf.len(), suppressed,
                       "DNS failed to parse query (os-resolver mode)");
             }
             return Err(format!("Failed to parse query: {}", e).into());
@@ -811,64 +985,88 @@ pub async fn handle_dns_query_os(
                "DNS query (os-resolver mode)");
     }
 
-    // Validate (block ANY, AXFR/IXFR).
-    if let Err(reason) = validate_dns_query(&query, security) {
-        if enable_logging {
-            warn!(id = id, client = %client, reason = %reason, "DNS query blocked");
+    // Validate (standard query, block ANY, AXFR/IXFR).
+    if let Err((rcode, reason)) = validate_dns_query(&query, security) {
+        if let Some(suppressed) = throttled(enable_logging, "blocked", client.ip()) {
+            warn!(id = id, client = %client, reason = %reason, suppressed, "DNS query blocked");
         }
-        return create_dns_error_response(query_buf, ResponseCode::Refused)
+        return create_dns_error_response(query_buf, rcode)
             .ok_or_else(|| "Failed to create error response".into());
     }
 
     // Only A and AAAA are answerable by getaddrinfo. Everything else gets
-    // NOTIMP â€” honest rather than silently empty.
+    // NOTIMP — honest rather than silently empty.
     if !matches!(query_type, RecordType::A | RecordType::AAAA) {
         if enable_logging {
             debug!(qtype = %query_type, client = %client,
-                   "DNS qtype not supported in os-resolver mode â†’ NOTIMP");
+                   "DNS qtype not supported in os-resolver mode → NOTIMP");
         }
         return create_dns_error_response(query_buf, ResponseCode::NotImp)
             .ok_or_else(|| "Failed to create NOTIMP response".into());
     }
 
-    // Cache check â€” uses the same shared Arc<Mutex<DnsCache>> the proxy's
+    // Names that only mean something on this machine. Checked before the
+    // cache, which the proxy's own lookups (not limited this way) fill too.
+    let refuse = |why: &str| -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
+        if enable_logging {
+            debug!(name = %crate::helpers::Escaped(&query_name), client = %client, reason = why,
+                   "DNS query refused (os-resolver mode)");
+        }
+        create_dns_error_response(query_buf, ResponseCode::Refused)
+            .ok_or_else(|| "Failed to create REFUSED response".into())
+    };
+    if let Some(why) = os::refused_name(&query_name) {
+        return refuse(why);
+    }
+
+    // Cache check — uses the same shared Arc<Mutex<DnsCache>> the proxy's
     // DnsClient::Os also writes to, so a proxy lookup warms the LAN-side
     // response and vice versa.
-    {
-        let cache_guard = cache.lock().await;
-        if let Some(cached) = cache_guard.get(&query_name, query_type, id) {
+    let key = CacheKey::for_query(query_buf);
+    if let Some(key) = &key {
+        let cached = cache.lock().await.get(key);
+        if let Some(cached) = cached {
+            if os::points_at_this_machine(&extract_ips(&cached, query_type)) {
+                return refuse("resolves to this machine");
+            }
             if enable_logging {
                 debug!(name = %crate::helpers::Escaped(&query_name), qtype = %query_type, client = %client,
                        "DNS cache hit (os-resolver mode)");
             }
-            return Ok(cached);
+            return Ok(answer_for(query_buf, &cached));
         }
     }
 
-    // getaddrinfo. Strip the trailing dot DnsQuery::parse adds â€” `lookup_host`
-    // is happy without it and the OS expects bare hostnames.
-    let bare_name = query_name.trim_end_matches('.');
-    let resolve_result = tokio::net::lookup_host((bare_name, 0)).await;
-    let ips: Vec<IpAddr> = match resolve_result {
-        Ok(iter) => iter.map(|sa| sa.ip()).collect(),
+    let ips: Vec<IpAddr> = match lookup(query_name.clone()).await {
+        Ok(ips) => ips,
+        Err(os::LookupError::Refused(why)) => return refuse(why),
         Err(e) => {
-            // Resolution failure â†’ NXDOMAIN. Serve-stale takes priority if
-            // the operator has a stale entry from before the failure.
             if enable_logging {
-                warn!(name = %crate::helpers::Escaped(&query_name), client = %client, error = %e,
-                      "DNS os-resolver lookup failed");
+                debug!(name = %crate::helpers::Escaped(&query_name), client = %client, error = %e,
+                       "DNS os-resolver lookup failed");
             }
-            let cache_guard = cache.lock().await;
-            if let Some(stale) = cache_guard.get_stale(&query_name, query_type, id) {
-                if enable_logging {
-                    warn!(name = %crate::helpers::Escaped(&query_name), qtype = %query_type,
+            // Serve-stale takes priority if there is an entry from before
+            // the failure — but not over a definite "no such name".
+            let stale = match (&key, &e) {
+                (Some(key), os::LookupError::Failed(_)) => cache.lock().await.get_stale(key),
+                _ => None,
+            };
+            if let Some(stale) = stale {
+                if let Some(suppressed) = throttled(enable_logging, "stale", client.ip()) {
+                    warn!(name = %crate::helpers::Escaped(&query_name), qtype = %query_type, suppressed,
                           "DNS serving stale cache (os-resolver lookup failed)");
                 }
-                return Ok(stale);
+                return Ok(answer_for(query_buf, &stale));
             }
-            drop(cache_guard);
-            return create_dns_error_response(query_buf, ResponseCode::NxDomain)
-                .ok_or_else(|| "Failed to create NXDOMAIN response".into());
+            // Only "no such name" is NXDOMAIN. A lookup that failed (no
+            // network, timed out, too many at once) may work next time,
+            // and NXDOMAIN would tell the client the name does not exist.
+            let rcode = match e {
+                os::LookupError::NotFound => ResponseCode::NxDomain,
+                _ => ResponseCode::ServFail,
+            };
+            return create_dns_error_response(query_buf, rcode)
+                .ok_or_else(|| "Failed to create error response".into());
         }
     };
 
@@ -883,11 +1081,10 @@ pub async fn handle_dns_query_os(
                "DNS os-resolver response built");
     }
 
-    // Cache the response. TTL=0 â†’ DnsCache::put's clamp raises it to
+    // Cache the response. TTL=0 → DnsCache::put's clamp raises it to
     // min_ttl_seconds.
-    {
-        let mut cache_guard = cache.lock().await;
-        cache_guard.put(&query_name, query_type, response.clone(), 0);
+    if let Some(key) = key {
+        cache.lock().await.put(key, response.clone(), 0);
     }
 
     Ok(response)
@@ -912,6 +1109,59 @@ mod tests {
         assert_eq!(recv_error_backoff(u32::MAX), Duration::from_secs(1));
     }
 
+    /// Regression: with its source forged, a 40-byte query bought answers of
+    /// up to 4 KB for another address, at 20 queries a second.
+    #[test]
+    fn large_udp_answers_come_out_of_a_per_client_budget() {
+        let budget = LargeAnswers::default();
+        let t0 = Instant::now();
+        let a: IpAddr = "192.0.2.1".parse().unwrap();
+        for i in 0..16 {
+            assert!(budget.allow(a, 1000, t0), "answer {i}");
+        }
+        assert!(!budget.allow(a, 1000, t0), "burst used up");
+        assert!(budget.allow("192.0.2.2".parse().unwrap(), 1000, t0));
+        // It refills at 4 KB a second.
+        let later = t0 + Duration::from_secs(1);
+        for _ in 0..4 {
+            assert!(budget.allow(a, 1000, later));
+        }
+        assert!(!budget.allow(a, 1000, later));
+        // An IPv6 client counts by its /64.
+        let v6 = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert!(budget.allow(v6("2001:db8::1"), 16000, t0));
+        assert!(!budget.allow(v6("2001:db8::2"), 1000, t0));
+    }
+
+    /// Regression: one client could hold all 64 DNS-over-TCP connections.
+    #[test]
+    fn tcp_connections_are_limited_per_client() {
+        let clients = Arc::new(TcpClients::default());
+        let a: IpAddr = "192.0.2.1".parse().unwrap();
+        let mut held: Vec<_> = (0..MAX_TCP_CONNECTIONS_PER_CLIENT)
+            .map(|_| clients.claim(a).expect("within the limit"))
+            .collect();
+        assert!(clients.claim(a).is_none());
+        // The IPv4-mapped form is the same client.
+        assert!(clients.claim("::ffff:192.0.2.1".parse().unwrap()).is_none());
+        assert!(clients.claim("192.0.2.2".parse().unwrap()).is_some());
+        held.pop();
+        assert!(
+            clients.claim(a).is_some(),
+            "a closed connection frees its place"
+        );
+
+        // IPv6 addresses count by /64.
+        let v6: Vec<_> = (0..MAX_TCP_CONNECTIONS_PER_CLIENT)
+            .map(|i| clients.claim(format!("2001:db8::{i:x}").parse().unwrap()))
+            .collect();
+        assert!(v6.iter().all(Option::is_some));
+        assert!(clients.claim("2001:db8::ffff".parse().unwrap()).is_none());
+        assert!(clients.claim("2001:db8:0:1::1".parse().unwrap()).is_some());
+        drop((held, v6));
+        assert!(clients.open.lock().unwrap().is_empty());
+    }
+
     #[test]
     fn only_queries_from_a_real_port_are_answerable() {
         let client: SocketAddr = "192.0.2.7:40000".parse().unwrap();
@@ -929,6 +1179,44 @@ mod tests {
             !is_answerable(&query, "192.0.2.7:0".parse().unwrap()),
             "port 0"
         );
+    }
+
+    /// On Windows, a reply that meets ICMP "port unreachable" makes the
+    /// socket's next receive fail with WSAECONNRESET, so anyone could fail
+    /// the serve loop's reads with queries forged from a closed port of an
+    /// allowed host. The DNS socket has that switched off: its receive just
+    /// waits for the next datagram. (A plain socket shows the error, so the
+    /// test can tell.)
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn the_dns_socket_does_not_report_unreachable_ports() {
+        async fn reply_to_closed_port(socket: &UdpSocket) -> Option<std::io::Result<usize>> {
+            let closed = {
+                let gone = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+                gone.local_addr().unwrap()
+            };
+            socket.send_to(b"reply", closed).await.unwrap();
+            let mut buf = [0u8; 64];
+            tokio::time::timeout(Duration::from_millis(300), socket.recv_from(&mut buf))
+                .await
+                .ok()
+                .map(|r| r.map(|(len, _)| len))
+        }
+
+        let plain = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let reported = reply_to_closed_port(&plain).await;
+        assert!(
+            matches!(&reported, Some(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionReset),
+            "a plain socket reports it: {reported:?}"
+        );
+
+        let dns = bind_dns_socket("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        for _ in 0..3 {
+            let reported = reply_to_closed_port(&dns).await;
+            assert!(reported.is_none(), "the DNS socket reported {reported:?}");
+        }
     }
 
     #[test]
@@ -1000,6 +1288,7 @@ mod tests {
             verify_upstream_source: true,
             max_tracked_ips: 50000,
             ipv6_subnet_rate_limit: true,
+            randomize_name_case: true,
         }
     }
 
@@ -1158,7 +1447,11 @@ mod tests {
         let cache = Arc::new(Mutex::new(DnsCache::new(test_cache_config())));
         {
             let mut cache_guard = cache.lock().await;
-            cache_guard.put("cached.example.com.", RecordType::A, response.clone(), 300);
+            cache_guard.put(
+                CacheKey::for_host("cached.example.com.", RecordType::A).unwrap(),
+                response.clone(),
+                300,
+            );
         }
 
         let resolver = MockDnsResolver::always_fail(); // Should never be called
@@ -1246,8 +1539,7 @@ mod tests {
             let mut cache_guard = cache.lock().await;
             // Store with TTL 0 so it becomes stale immediately
             cache_guard.put(
-                "stale.example.com.",
-                RecordType::A,
+                CacheKey::for_host("stale.example.com.", RecordType::A).unwrap(),
                 stale_response.clone(),
                 0,
             );
@@ -1368,6 +1660,61 @@ mod tests {
         assert_eq!(resolver.calls(), 1); // Still 1, cache hit
     }
 
+    async fn ask_twice(query: &[u8], resolver: &MockDnsResolver) -> (Vec<u8>, Vec<u8>) {
+        let upstreams: Vec<SocketAddr> = vec!["8.8.8.8:53".parse().unwrap()];
+        let client: SocketAddr = "192.168.1.100:12345".parse().unwrap();
+        let cache = Arc::new(Mutex::new(DnsCache::new(test_cache_config())));
+        let (security, failover) = (test_security_config(), test_failover_config());
+        let mut replies = Vec::new();
+        for _ in 0..2 {
+            let reply = handle_dns_query(
+                resolver,
+                query,
+                client,
+                &upstreams,
+                &security,
+                Arc::clone(&cache),
+                &failover,
+                false,
+            )
+            .await
+            .unwrap();
+            replies.push(reply);
+        }
+        (replies.remove(0), replies.remove(0))
+    }
+
+    /// Regression: an answer fetched with CD (checking disabled) was cached
+    /// and served to every client, including ones that wanted only answers
+    /// that validate.
+    #[tokio::test]
+    async fn answers_fetched_with_checking_disabled_are_not_cached() {
+        let mut query = build_dns_query("cd.example.com", RecordType::A, 0x1001);
+        query[3] |= 0x10; // CD
+        let response = build_dns_response("cd.example.com", "192.0.2.9", 0x1001, 300);
+        let resolver = MockDnsResolver::always_succeed(response);
+        ask_twice(&query, &resolver).await;
+        assert_eq!(resolver.calls(), 2, "not answered from the cache");
+    }
+
+    /// Regression: the server cached no negative answers, so every lookup
+    /// of a missing name went upstream.
+    #[tokio::test]
+    async fn negative_answers_are_cached_on_the_server_path() {
+        let query = build_dns_query("missing.example.com", RecordType::A, 0x2002);
+        let mut nxdomain = create_dns_error_response(&query, ResponseCode::NxDomain).unwrap();
+        nxdomain[9] = 1; // NSCOUNT: an SOA with TTL 300, MINIMUM 300
+        nxdomain.extend_from_slice(&[0xc0, 0x0c, 0, 6, 0, 1, 0, 0, 1, 44, 0, 22, 0, 0]);
+        nxdomain.extend_from_slice(&[0; 16]);
+        nxdomain.extend_from_slice(&300u32.to_be_bytes());
+        let resolver = MockDnsResolver::always_succeed(nxdomain);
+        let (_, second) = ask_twice(&query, &resolver).await;
+        assert_eq!(resolver.calls(), 1, "second answer from the cache");
+        let parsed = DnsResponse::parse(&second).unwrap();
+        assert_eq!(parsed.response_code(), ResponseCode::NxDomain);
+        assert_eq!(&second[..2], &query[..2]);
+    }
+
     #[tokio::test]
     async fn test_handle_query_failover_success() {
         let query_id = 0xCAFE;
@@ -1476,7 +1823,11 @@ mod tests {
         let cache = Arc::new(Mutex::new(DnsCache::new(test_cache_config())));
         {
             let mut cache_guard = cache.lock().await;
-            cache_guard.put("cached-log.example.com.", RecordType::A, response, 300);
+            cache_guard.put(
+                CacheKey::for_host("cached-log.example.com.", RecordType::A).unwrap(),
+                response,
+                300,
+            );
         }
 
         let resolver = MockDnsResolver::always_fail();
@@ -1597,7 +1948,11 @@ mod tests {
         let cache = Arc::new(Mutex::new(DnsCache::new(cache_config)));
         {
             let mut cache_guard = cache.lock().await;
-            cache_guard.put("stale-log.example.com.", RecordType::A, stale_response, 0);
+            cache_guard.put(
+                CacheKey::for_host("stale-log.example.com.", RecordType::A).unwrap(),
+                stale_response,
+                0,
+            );
         }
 
         let resolver = MockDnsResolver::always_fail();
@@ -1646,26 +2001,87 @@ mod tests {
 
     // ==================== handle_dns_query_os tests ====================
 
-    #[tokio::test]
-    async fn os_handler_resolves_localhost_a() {
-        // `localhost` is always resolvable to 127.0.0.1 / ::1 on any reasonable
-        // host, so this exercises the success path end-to-end.
-        let query = build_dns_query("localhost", RecordType::A, 0x4001);
-        let cache = Arc::new(Mutex::new(DnsCache::new(test_cache_config())));
-        let security = test_security_config();
-        let client: SocketAddr = "127.0.0.1:1234".parse().unwrap();
+    /// `handle_dns_query_os` with a stand-in for getaddrinfo.
+    async fn os_query(
+        name: &str,
+        cache: &Arc<Mutex<DnsCache>>,
+        answer: Result<Vec<IpAddr>, os::LookupError>,
+    ) -> Vec<u8> {
+        let query = build_dns_query(name, RecordType::A, 0x4001);
+        let client: SocketAddr = "192.168.1.100:1234".parse().unwrap();
+        handle_dns_query_os_with(
+            &query,
+            client,
+            &test_security_config(),
+            Arc::clone(cache),
+            60,
+            false,
+            |_| async move { answer },
+        )
+        .await
+        .unwrap()
+    }
 
-        let result = handle_dns_query_os(&query, client, &security, cache, 60, false).await;
-        assert!(result.is_ok());
-        let resp_bytes = result.unwrap();
-        let resp = DnsResponse::parse(&resp_bytes).unwrap();
-        assert_eq!(resp.response_code(), ResponseCode::NoError);
-        assert!(
-            resp.answer_count() >= 1,
-            "localhost should have at least one A"
+    fn rcode_of(reply: &[u8]) -> ResponseCode {
+        DnsResponse::parse(reply).unwrap().response_code()
+    }
+
+    #[tokio::test]
+    async fn os_handler_answers_from_the_lookup() {
+        let cache = Arc::new(Mutex::new(DnsCache::new(test_cache_config())));
+        let ip: IpAddr = "192.0.2.10".parse().unwrap();
+        let reply = os_query("www.example.com", &cache, Ok(vec![ip])).await;
+        assert_eq!(rcode_of(&reply), ResponseCode::NoError);
+        assert_eq!(
+            crate::dns::wire::extract_ips(&reply, RecordType::A),
+            vec![ip]
         );
-        let ips = crate::dns::wire::extract_ips(&resp_bytes, RecordType::A);
-        assert!(ips.contains(&IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)));
+        // And from the cache next time.
+        let again = os_query("www.example.com", &cache, Err(os::LookupError::NotFound)).await;
+        assert_eq!(
+            crate::dns::wire::extract_ips(&again, RecordType::A),
+            vec![ip]
+        );
+    }
+
+    /// Regression: LAN clients got `localhost`, the machine's own name and
+    /// addresses, and names any host on the local network could answer.
+    #[tokio::test]
+    async fn os_handler_refuses_names_only_this_machine_can_resolve() {
+        let cache = Arc::new(Mutex::new(DnsCache::new(test_cache_config())));
+        let loopback = Ok(vec![IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)]);
+        for name in ["localhost", "desktop-1234", "10.1.2.3", "printer.local"] {
+            let reply = os_query(name, &cache, loopback.clone()).await;
+            assert_eq!(rcode_of(&reply), ResponseCode::Refused, "{name}");
+        }
+        // Answers that point back at this machine, fresh or cached (the
+        // proxy's own lookups fill the same cache).
+        let reply = os_query(
+            "me.example",
+            &cache,
+            Err(os::LookupError::Refused("resolves to this machine")),
+        )
+        .await;
+        assert_eq!(rcode_of(&reply), ResponseCode::Refused);
+        crate::dns::os_resolve_store_for_tests(&cache, "mine.example", "127.0.0.1").await;
+        let reply = os_query("mine.example", &cache, Ok(vec![])).await;
+        assert_eq!(rcode_of(&reply), ResponseCode::Refused);
+    }
+
+    /// Regression: every failed lookup was answered NXDOMAIN ("no such
+    /// name"), even when it failed for want of a network or of time.
+    #[tokio::test]
+    async fn os_handler_answers_servfail_when_a_lookup_fails() {
+        let cache = Arc::new(Mutex::new(DnsCache::new(test_cache_config())));
+        let reply = os_query(
+            "www.example.com",
+            &cache,
+            Err(os::LookupError::Failed("timed out".into())),
+        )
+        .await;
+        assert_eq!(rcode_of(&reply), ResponseCode::ServFail);
+        let reply = os_query("gone.example.com", &cache, Err(os::LookupError::NotFound)).await;
+        assert_eq!(rcode_of(&reply), ResponseCode::NxDomain);
     }
 
     #[tokio::test]
@@ -1685,7 +2101,7 @@ mod tests {
 
     #[tokio::test]
     async fn os_handler_notimp_for_mx() {
-        // MX queries aren't answerable via getaddrinfo â†’ NOTIMP rather than
+        // MX queries aren't answerable via getaddrinfo → NOTIMP rather than
         // a synthesized empty answer.
         let query = build_dns_query("example.com", RecordType::MX, 0x4003);
         let cache = Arc::new(Mutex::new(DnsCache::new(test_cache_config())));
@@ -1715,34 +2131,15 @@ mod tests {
 
     #[tokio::test]
     async fn os_handler_caches_response() {
-        let query = build_dns_query("localhost", RecordType::A, 0x4005);
         let cache = Arc::new(Mutex::new(DnsCache::new(test_cache_config())));
-        let security = test_security_config();
-        let client: SocketAddr = "127.0.0.1:1234".parse().unwrap();
-
-        // First call populates the cache.
-        let first = handle_dns_query_os(&query, client, &security, Arc::clone(&cache), 60, false)
-            .await
-            .unwrap();
-
-        // Cache entry should now exist for ("localhost.", A).
-        let guard = cache.lock().await;
-        let cached = guard.get("localhost.", RecordType::A, 0x4005);
+        let ip: IpAddr = "192.0.2.11".parse().unwrap();
+        os_query("cached.example.com", &cache, Ok(vec![ip])).await;
+        let mut guard = cache.lock().await;
+        let cached = guard.get(&CacheKey::for_host("cached.example.com.", RecordType::A).unwrap());
         assert!(
             cached.is_some(),
             "first os_handler call should populate the cache"
         );
-        drop(guard);
-
-        // Second call returns the same bytes (modulo possible re-resolution
-        // path; cache hit is the expected fast path).
-        let second = handle_dns_query_os(&query, client, &security, cache, 60, false)
-            .await
-            .unwrap();
-        // Both responses should parse to the same answer count.
-        let r1 = DnsResponse::parse(&first).unwrap();
-        let r2 = DnsResponse::parse(&second).unwrap();
-        assert_eq!(r1.answer_count(), r2.answer_count());
     }
 
     #[tokio::test]

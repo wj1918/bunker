@@ -6,8 +6,8 @@
 //! - **Upstream** — forwards A + AAAA queries to the configured upstreams via
 //!   `handle_dns_query_with_resolver`, sharing the same cache the DNS server
 //!   uses (Mode 1). Picks up the operator-configured failover, anti-spoofing,
-//!   serve-stale, and TTL bounds. Only successful replies are cached, for the
-//!   TTL the upstream gave.
+//!   serve-stale, and TTL bounds. Replies are cached under the same policy
+//!   as the DNS server's (`cache::cacheable_ttl`).
 //! - **Os** — wraps `crate::dns::os_resolve(host, cache)`, which calls
 //!   `getaddrinfo` on a tokio worker. Used in Mode 2 (shares cache with the
 //!   DNS server's `OsResolverHandler`) and Mode 3 (own cache, no DNS server).
@@ -23,9 +23,9 @@ use std::time::Duration;
 use tokio::sync::Mutex;
 
 use crate::config::{DnsFailoverConfig, DnsSecurityConfig};
-use crate::dns::cache::DnsCache;
+use crate::dns::cache::{cacheable_ttl, CacheKey, DnsCache};
 use crate::dns::resolver::{handle_dns_query_with_resolver, UdpDnsResolver};
-use crate::dns::wire::{builder, extract_ips, DnsResponse, RecordType, ResponseCode};
+use crate::dns::wire::{builder, extract_ips, RecordType};
 use crate::error::DnsError;
 
 /// Proxy-side DNS resolver. Two backends; same `resolve(host)` API.
@@ -38,7 +38,8 @@ pub enum DnsClient {
         failover: Arc<DnsFailoverConfig>,
         #[allow(dead_code)] // reserved for future per-resolve security checks
         security: Arc<DnsSecurityConfig>,
-        resolver: UdpDnsResolver,
+        /// Boxed: it is far larger than the other variant.
+        resolver: Box<UdpDnsResolver>,
         enable_logging: bool,
     },
     /// Uses the OS resolver via `os_resolve`. The cache is optional — Mode 2
@@ -61,7 +62,7 @@ impl DnsClient {
     ) -> Self {
         // The proxy needs the addresses themselves, so a truncated UDP
         // answer is followed up over TCP.
-        let resolver = UdpDnsResolver::new((*security).clone()).with_tcp_fallback();
+        let resolver = Box::new(UdpDnsResolver::new((*security).clone()).with_tcp_fallback());
         DnsClient::Upstream {
             cache,
             upstreams,
@@ -89,7 +90,7 @@ impl DnsClient {
                 upstreams,
                 failover,
                 security,
-                resolver: resolver.with_breaker(breaker),
+                resolver: Box::new(resolver.with_breaker(breaker)),
                 enable_logging,
             },
             os @ DnsClient::Os { .. } => os,
@@ -207,8 +208,12 @@ async fn resolve_via_upstream(
     // other half is the source port) — `validate_upstream_response` checks it,
     // and that check is worthless against a fixed, known value. The cache
     // rewrites IDs on lookup, so nothing downstream depends on the value.
-    let a_query = builder::build_query(host, RecordType::A, random_query_id());
-    let aaaa_query = builder::build_query(host, RecordType::AAAA, random_query_id());
+    // A host that is not a valid DNS name is not sent anywhere.
+    let invalid = || DnsError::ParseError("not a valid DNS name".into());
+    let a_query =
+        builder::try_build_query(host, RecordType::A, random_query_id()).ok_or_else(invalid)?;
+    let aaaa_query =
+        builder::try_build_query(host, RecordType::AAAA, random_query_id()).ok_or_else(invalid)?;
 
     // Run A and AAAA in parallel. Each task: cache check first, then if miss
     // forward to upstreams (with the existing failover/serve-stale machinery).
@@ -274,12 +279,13 @@ async fn fetch_via_upstream_with_cache(
     serve_stale: bool,
     enable_logging: bool,
 ) -> Result<Vec<u8>, DnsError> {
+    // The query was built from `host`, so `host` is a valid name.
+    let key = CacheKey::for_host(host, qtype)
+        .ok_or_else(|| DnsError::ParseError("not a valid DNS name".into()))?;
+
     // Cache hit fast path.
-    {
-        let cache_guard = cache.lock().await;
-        if let Some(bytes) = cache_guard.get(host, qtype, 0) {
-            return Ok(bytes);
-        }
+    if let Some(bytes) = cache.lock().await.get(&key) {
+        return Ok(bytes);
     }
 
     // Forward via upstreams (failover, retries and anti-spoofing are inside
@@ -298,7 +304,7 @@ async fn fetch_via_upstream_with_cache(
         Err(e) => {
             // Every upstream failed: an expired answer beats no answer.
             if serve_stale {
-                if let Some(stale) = cache.lock().await.get_stale(host, qtype, 0) {
+                if let Some(stale) = cache.lock().await.get_stale(&key) {
                     return Ok(stale);
                 }
             }
@@ -307,37 +313,17 @@ async fn fetch_via_upstream_with_cache(
     };
 
     if let Some(ttl) = cacheable_ttl(&response) {
-        cache.lock().await.put(host, qtype, response.clone(), ttl);
+        cache.lock().await.put(key, response.clone(), ttl);
     }
 
     Ok(response)
-}
-
-/// Whether an upstream reply may be cached, and for how long (before the
-/// cache applies its own min/max bounds).
-///
-/// Only `NOERROR` replies are kept. A failure such as `SERVFAIL` is usually
-/// transient, and caching it would turn one bad reply into errors for every
-/// request to that host until the entry expires. A `NOERROR` reply with no
-/// answers (the host has no record of this type, typically no AAAA) is kept
-/// for the cache's minimum TTL so that an IPv4-only host does not cost an
-/// extra upstream query on every request.
-fn cacheable_ttl(response: &[u8]) -> Option<u64> {
-    let parsed = DnsResponse::parse(response).ok()?;
-    // A truncated answer is by definition incomplete: never cache it.
-    if parsed.response_code() != ResponseCode::NoError || crate::dns::wire::is_truncated(response) {
-        return None;
-    }
-    if parsed.answer_count() == 0 {
-        return Some(0);
-    }
-    Some(u64::from(parsed.min_ttl()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::DnsCacheConfig;
+    use crate::dns::wire::ResponseCode;
     use std::net::{Ipv4Addr, Ipv6Addr};
 
     fn new_cache() -> Arc<Mutex<DnsCache>> {
@@ -415,10 +401,11 @@ mod tests {
                 RecordType::A,
                 60,
             );
-            cache
-                .lock()
-                .await
-                .put("example.test", RecordType::A, synth_response, 0);
+            cache.lock().await.put(
+                CacheKey::for_host("example.test", RecordType::A).unwrap(),
+                synth_response,
+                0,
+            );
         }
 
         // Upstreams point to an unreachable address — if cache works, this
@@ -579,13 +566,15 @@ mod tests {
 
         client.resolve("ttl.test").await.unwrap();
         {
-            let guard = cache.lock().await;
+            let mut guard = cache.lock().await;
             assert_eq!(guard.stored_ttl("ttl.test", RecordType::A), Some(600));
             // No AAAA record: remembered for the cache minimum.
             assert_eq!(guard.stored_ttl("ttl.test", RecordType::AAAA), Some(60));
             // The DNS server asks for the fully qualified name and must find
             // the entry the proxy stored.
-            assert!(guard.get("ttl.test.", RecordType::A, 7).is_some());
+            assert!(guard
+                .get(&CacheKey::for_host("ttl.test.", RecordType::A).unwrap())
+                .is_some());
         }
 
         // Both families now come from the cache.
@@ -614,6 +603,52 @@ mod tests {
         assert_eq!(cacheable_ttl(&[0u8; 3]), None);
     }
 
+    /// `reply` with an SOA record (TTL `ttl`, MINIMUM `minimum`) added to its
+    /// authority section, as upstreams send with negative answers.
+    fn with_soa(mut reply: Vec<u8>, ttl: u32, minimum: u32) -> Vec<u8> {
+        reply[9] += 1; // NSCOUNT
+        reply.extend_from_slice(&[0xc0, 0x0c, 0, 6, 0, 1]); // owner, SOA, IN
+        reply.extend_from_slice(&ttl.to_be_bytes());
+        reply.extend_from_slice(&22u16.to_be_bytes());
+        reply.extend_from_slice(&[0, 0]); // MNAME, RNAME: the root
+        reply.extend_from_slice(&[0; 16]); // serial, refresh, retry, expire
+        reply.extend_from_slice(&minimum.to_be_bytes());
+        reply
+    }
+
+    /// Regression: the DNS server cached no negative answers at all, while
+    /// the proxy cached NODATA for the cache minimum whatever the upstream
+    /// said. Both now follow RFC 2308.
+    #[test]
+    fn negative_answers_are_cached_for_their_soa_ttl() {
+        let query = builder::build_query("missing.test", RecordType::A, 1);
+        let nxdomain =
+            crate::dns::wire::create_error_response(&query, ResponseCode::NxDomain).unwrap();
+        let nodata = builder::build_response_with_ips(&query, &[], RecordType::A, 0);
+        // The lower of the SOA's TTL and its MINIMUM.
+        assert_eq!(
+            cacheable_ttl(&with_soa(nxdomain.clone(), 300, 120)),
+            Some(120)
+        );
+        assert_eq!(
+            cacheable_ttl(&with_soa(nodata.clone(), 100, 3600)),
+            Some(100)
+        );
+        // Bounded.
+        assert_eq!(
+            cacheable_ttl(&with_soa(nxdomain, 86400, 86400)),
+            Some(u64::from(crate::dns::cache::MAX_NEGATIVE_TTL))
+        );
+        // A truncated or extended-RCODE answer is never kept.
+        let mut truncated = with_soa(nodata.clone(), 100, 100);
+        truncated[2] |= 0x02;
+        assert_eq!(cacheable_ttl(&truncated), None);
+        let mut badvers = with_soa(nodata, 100, 100);
+        badvers[11] = 1;
+        badvers.extend_from_slice(&[0, 0, 41, 4, 208, 1, 0, 0, 0, 0, 0]);
+        assert_eq!(cacheable_ttl(&badvers), None);
+    }
+
     /// With `serve_stale` on, an expired entry is used when no upstream
     /// answers; with it off the lookup fails.
     #[tokio::test]
@@ -633,10 +668,11 @@ mod tests {
             let query = builder::build_query("stale.test", RecordType::A, 0);
             let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 9));
             let response = builder::build_response_with_ips(&query, &[ip], RecordType::A, 0);
-            cache
-                .lock()
-                .await
-                .put("stale.test", RecordType::A, response, 0);
+            cache.lock().await.put(
+                CacheKey::for_host("stale.test", RecordType::A).unwrap(),
+                response,
+                0,
+            );
 
             let client = upstream_client(cache, dead, serve_stale);
             let result = client.resolve("stale.test").await;

@@ -240,6 +240,13 @@ impl Config {
                     )
                 })?;
             }
+            // 0 used to be accepted and then let one query through now and
+            // then, which is neither "no queries" nor "no limit".
+            if dns.security.rate_limit_enabled && dns.security.max_qps == 0 {
+                return Err("dns.security.max_qps must be at least 1 \
+                     (set rate_limit_enabled: false to turn the limit off)"
+                    .to_string());
+            }
         }
         if let Some(file) = &self.logging.file {
             check_log_file_prefix(&file.file_prefix)?;
@@ -869,6 +876,17 @@ pub struct DnsSecurityConfig {
     /// Use /64 subnet for IPv6 DNS rate limiting
     #[serde(default = "default_dns_ipv6_subnet_rate_limit")]
     pub ipv6_subnet_rate_limit: bool,
+    /// Send names to the upstreams in random letter case (`wWw.ExaMple.cOm`)
+    /// and accept only answers that echo it exactly, which makes forged
+    /// answers much harder to get accepted. Default true; set false only for
+    /// an upstream that does not echo names as asked (lookups through it
+    /// would all fail).
+    #[serde(default = "default_dns_randomize_name_case")]
+    pub randomize_name_case: bool,
+}
+
+fn default_dns_randomize_name_case() -> bool {
+    true
 }
 
 fn default_dns_max_tracked_ips() -> usize {
@@ -909,6 +927,7 @@ impl Default for DnsSecurityConfig {
             verify_upstream_source: true,
             max_tracked_ips: default_dns_max_tracked_ips(),
             ipv6_subnet_rate_limit: default_dns_ipv6_subnet_rate_limit(),
+            randomize_name_case: default_dns_randomize_name_case(),
         }
     }
 }
@@ -1092,8 +1111,10 @@ pub fn default_dns_enabled() -> bool {
     true
 }
 
+/// Loopback only, like the proxy's default and the config template: a DNS
+/// block that leaves out `listen` must not open a resolver to the network.
 pub fn default_dns_listen() -> String {
-    "0.0.0.0:53".to_string()
+    "127.0.0.1:53".to_string()
 }
 
 #[allow(dead_code)] // kept for documentation / future templates; not used at runtime
@@ -1170,7 +1191,9 @@ mod tests {
 
     #[test]
     fn test_default_dns_listen() {
-        assert_eq!(default_dns_listen(), "0.0.0.0:53");
+        // Regression: the built-in default was 0.0.0.0:53 while the template
+        // said 127.0.0.1:53, so leaving `listen` out opened the resolver.
+        assert_eq!(default_dns_listen(), "127.0.0.1:53");
     }
 
     #[test]
@@ -2221,6 +2244,16 @@ app:
         .validate()
         .unwrap_err()
         .contains("dns upstream"));
+        // A DNS rate limit of zero queries per second.
+        assert!(config_from("dns:\n  security:\n    max_qps: 0\n")
+            .validate()
+            .unwrap_err()
+            .contains("max_qps"));
+        assert!(
+            config_from("dns:\n  security:\n    max_qps: 0\n    rate_limit_enabled: false\n")
+                .validate()
+                .is_ok()
+        );
         // A disabled DNS block is not checked.
         assert!(
             config_from("dns:\n  enabled: false\n  upstreams: [\"nonsense\"]\n")
@@ -2316,7 +2349,8 @@ app:
         // The built-in defaults: loopback proxy, no DNS block.
         assert!(Config::default_for_tests().warnings().is_empty());
 
-        let open = config_from("proxy:\n  listen: \"0.0.0.0:8080\"\ndns: {}\n");
+        let open =
+            config_from("proxy:\n  listen: \"0.0.0.0:8080\"\ndns:\n  listen: \"0.0.0.0:53\"\n");
         let warnings = open.warnings();
         assert_eq!(warnings.len(), 2, "{warnings:?}");
         assert!(warnings[0].contains("open proxy"));
@@ -2324,9 +2358,11 @@ app:
 
         // An allowlist, or loopback-only listeners, silence it.
         let restricted = config_from(
-            "proxy:\n  listen: \"0.0.0.0:8080\"\n  security:\n    allowed_source_ips: [\"192.168.1.0/24\"]\ndns: {}\n",
+            "proxy:\n  listen: \"0.0.0.0:8080\"\n  security:\n    allowed_source_ips: [\"192.168.1.0/24\"]\ndns:\n  listen: \"0.0.0.0:53\"\n",
         );
         assert!(restricted.warnings().is_empty());
+        // A DNS block without `listen` is loopback only.
+        assert!(config_from("dns: {}\n").warnings().is_empty());
         let local =
             config_from("proxy:\n  listen: \"127.0.0.1:8080\"\ndns:\n  listen: \"[::1]:53\"\n");
         assert!(local.warnings().is_empty());

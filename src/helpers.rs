@@ -9,14 +9,29 @@ use tokio::net::TcpStream;
 /// Displays a string from the network with its control characters escaped,
 /// for logging it. A DNS name may legally contain any byte, a newline
 /// included; written to a text log as it is, it can start a forged log line.
+/// The Unicode line and paragraph separators do the same in many viewers, and
+/// the bidirectional controls can make a line display in an order other than
+/// the one it was written in, so those are escaped too.
 /// Everything else is shown unchanged, so ordinary names read the same.
 pub struct Escaped<'a>(pub &'a str);
+
+/// Characters that are not control characters (`char::is_control`) but can
+/// still break or disguise a log line when displayed.
+fn is_layout_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{2028}' | '\u{2029}' // line and paragraph separators
+            | '\u{061C}' | '\u{200E}' | '\u{200F}' // directional marks
+            | '\u{202A}'..='\u{202E}' // embeddings and overrides
+            | '\u{2066}'..='\u{2069}' // isolates
+    )
+}
 
 impl std::fmt::Display for Escaped<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         use std::fmt::Write;
         for c in self.0.chars() {
-            if c.is_control() {
+            if c.is_control() || is_layout_char(c) {
                 write!(f, "{}", c.escape_default())?;
             } else {
                 f.write_char(c)?;
@@ -76,6 +91,40 @@ pub const ACCEPT_CAPACITY_RESP: &[u8] =
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn escaped_leaves_ordinary_names_alone() {
+        for name in [
+            "example.com.",
+            "bücher.example",
+            "xn--bcher-kva.example",
+            "a b",
+        ] {
+            assert_eq!(Escaped(name).to_string(), name);
+        }
+    }
+
+    /// Regression: only `char::is_control` was escaped, so a name could still
+    /// break a log line with U+2028/U+2029 or reorder it with bidi controls.
+    #[test]
+    fn escaped_escapes_line_breaks_and_bidi_controls() {
+        assert_eq!(Escaped("a\nb\r\u{0}").to_string(), "a\\nb\\r\\u{0}");
+        assert_eq!(Escaped("a\u{85}b").to_string(), "a\\u{85}b");
+        assert_eq!(
+            Escaped("a\u{2028}b\u{2029}c").to_string(),
+            "a\\u{2028}b\\u{2029}c"
+        );
+        for c in [
+            '\u{61C}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202E}', '\u{2066}', '\u{2069}',
+        ] {
+            let shown = Escaped(&format!("x{c}y")).to_string();
+            assert!(!shown.contains(c), "{c:?} shown as is: {shown}");
+            assert!(
+                shown.starts_with("x\\u{") && shown.ends_with("}y"),
+                "{shown}"
+            );
+        }
+    }
 
     #[test]
     fn test_apply_tcp_keepalive_disabled() {

@@ -9,7 +9,18 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 // DNS wire format constants
 const HEADER_SIZE: usize = 12;
 const FLAG_QR: u16 = 0x8000; // Query/Response flag
+const FLAG_RD: u16 = 0x0100; // Recursion desired
+const FLAG_CD: u16 = 0x0010; // Checking disabled
 const FLAG_RCODE_MASK: u16 = 0x000F; // Response code mask
+const OPCODE_SHIFT: u16 = 11;
+const TYPE_OPT: u16 = 41;
+/// UDP payload size Bunker advertises in an OPT record it writes itself: the
+/// size recommended to avoid IP fragmentation (DNS Flag Day 2020).
+pub const EDNS_UDP_SIZE: u16 = 1232;
+
+fn opcode(flags: u16) -> u8 {
+    ((flags >> OPCODE_SHIFT) & 0x0f) as u8
+}
 
 // RFC 1035: Maximum hostname length is 253 characters
 const MAX_HOSTNAME_LEN: usize = 253;
@@ -135,9 +146,10 @@ impl fmt::Display for RecordType {
 #[derive(Debug)]
 pub struct DnsQuery {
     id: u16,
+    flags: u16,
+    qdcount: u16,
     qname: String,
     qtype: RecordType,
-    #[allow(dead_code)] // May be useful for future extensions
     qname_end: usize, // Position after QNAME+QTYPE+QCLASS
 }
 
@@ -179,6 +191,8 @@ impl DnsQuery {
 
         Ok(DnsQuery {
             id,
+            flags,
+            qdcount,
             qname,
             qtype,
             qname_end,
@@ -188,6 +202,23 @@ impl DnsQuery {
     /// Get query ID
     pub fn id(&self) -> u16 {
         self.id
+    }
+
+    /// The OPCODE: 0 for a standard query. Others (NOTIFY, UPDATE, ...) are
+    /// not lookups at all.
+    pub fn opcode(&self) -> u8 {
+        opcode(self.flags)
+    }
+
+    /// QDCOUNT. In practice exactly one question is ever asked (RFC 9619).
+    pub fn question_count(&self) -> u16 {
+        self.qdcount
+    }
+
+    /// The CD (checking disabled) bit: the client wants answers whether or
+    /// not they validate.
+    pub fn checking_disabled(&self) -> bool {
+        self.flags & FLAG_CD != 0
     }
 
     /// Get query name (domain)
@@ -443,6 +474,87 @@ pub fn is_truncated(msg: &[u8]) -> bool {
     msg.len() >= HEADER_SIZE && msg[2] & 0x02 != 0
 }
 
+/// Where each resource record of `msg` lies: its section (0 answer,
+/// 1 authority, 2 additional), the offset of its TYPE field (just past its
+/// owner name), and its start and end. `None` if the message cannot be
+/// walked to the end of its records.
+struct Record {
+    section: u8,
+    start: usize,
+    fixed: usize,
+    end: usize,
+}
+
+fn records(msg: &[u8]) -> Option<Vec<Record>> {
+    if msg.len() < HEADER_SIZE {
+        return None;
+    }
+    let count = |i: usize| usize::from(u16::from_be_bytes([msg[i], msg[i + 1]]));
+    let mut pos = HEADER_SIZE;
+    for _ in 0..count(4) {
+        pos = skip_name(msg, pos)?.checked_add(4)?;
+    }
+    let sections = [count(6), count(8), count(10)];
+    let mut out = Vec::with_capacity(sections.iter().sum());
+    for (section, &n) in sections.iter().enumerate() {
+        for _ in 0..n {
+            let fixed = skip_name(msg, pos)?;
+            let rdlength = msg.get(fixed + 8..fixed + 10)?;
+            let end = fixed + 10 + usize::from(u16::from_be_bytes([rdlength[0], rdlength[1]]));
+            if end > msg.len() {
+                return None;
+            }
+            out.push(Record {
+                section: section as u8,
+                start: pos,
+                fixed,
+                end,
+            });
+            pos = end;
+        }
+    }
+    Some(out)
+}
+
+fn field_u16(msg: &[u8], at: usize) -> u16 {
+    u16::from_be_bytes([msg[at], msg[at + 1]])
+}
+
+fn field_u32(msg: &[u8], at: usize) -> u32 {
+    u32::from_be_bytes([msg[at], msg[at + 1], msg[at + 2], msg[at + 3]])
+}
+
+/// The EDNS OPT record of `msg`, if it has one in its additional section.
+fn opt_record(msg: &[u8]) -> Option<Record> {
+    records(msg)?
+        .into_iter()
+        .find(|r| r.section == 2 && field_u16(msg, r.fixed) == TYPE_OPT)
+}
+
+/// The extended RCODE bits an OPT record adds to the header's four (RFC 6891
+/// §6.1.3); 0 without OPT.
+pub fn extended_rcode(msg: &[u8]) -> u8 {
+    opt_record(msg).map_or(0, |opt| msg[opt.fixed + 4])
+}
+
+/// Whether the sender set the DO bit (it wants DNSSEC records) in an OPT.
+pub fn dnssec_ok(msg: &[u8]) -> bool {
+    opt_record(msg).is_some_and(|opt| msg[opt.fixed + 6] & 0x80 != 0)
+}
+
+/// The negative-caching TTL of an NXDOMAIN or NODATA answer (RFC 2308 §5):
+/// the lower of the TTL of the SOA record in its authority section and that
+/// SOA's MINIMUM field. `None` without such a record.
+pub fn negative_ttl(msg: &[u8]) -> Option<u32> {
+    records(msg)?
+        .into_iter()
+        .filter(|r| r.section == 1 && field_u16(msg, r.fixed) == TYPE_SOA)
+        // MINIMUM is the last of the SOA's fields.
+        .filter(|r| r.end - (r.fixed + 10) >= 22)
+        .map(|r| field_u32(msg, r.fixed + 4).min(field_u32(msg, r.end - 4)))
+        .next()
+}
+
 /// Classic DNS-over-UDP payload limit, for a client that does not say otherwise.
 const PLAIN_UDP_LIMIT: usize = 512;
 
@@ -486,8 +598,15 @@ pub fn udp_payload_limit(query: &[u8]) -> usize {
 /// or over TCP — is replaced by an empty answer with the TC bit set, which
 /// tells the client to ask again over TCP. Sending it as it is would either
 /// be cut off by the client's buffer or fail outright.
+#[cfg(test)]
 pub fn fit_for_udp(query: &[u8], response: Vec<u8>) -> Vec<u8> {
-    if response.len() <= udp_payload_limit(query) || response.len() < HEADER_SIZE {
+    fit_within(response, udp_payload_limit(query))
+}
+
+/// `response` if it is at most `limit` bytes, or else the empty, truncated
+/// answer described at `fit_for_udp`.
+pub fn fit_within(response: Vec<u8>, limit: usize) -> Vec<u8> {
+    if response.len() <= limit || response.len() < HEADER_SIZE {
         return response;
     }
     let question_count = u16::from_be_bytes([response[4], response[5]]) as usize;
@@ -516,6 +635,85 @@ pub fn fit_for_udp(query: &[u8], response: Vec<u8>) -> Vec<u8> {
 /// response rather than a query.
 pub fn is_response(buf: &[u8]) -> bool {
     buf.len() >= HEADER_SIZE && u16::from_be_bytes([buf[2], buf[3]]) & FLAG_QR != 0
+}
+
+/// The first question of `msg`, written out in full (no compression
+/// pointer, which is the only sensible form for the first name in a
+/// message): where its name ends, then its QTYPE and QCLASS. `None` if the
+/// message has no question or it is not in that form.
+pub fn first_question(msg: &[u8]) -> Option<(usize, u16, u16)> {
+    if msg.len() < HEADER_SIZE || u16::from_be_bytes([msg[4], msg[5]]) == 0 {
+        return None;
+    }
+    let mut pos = HEADER_SIZE;
+    loop {
+        let len = usize::from(*msg.get(pos)?);
+        if len == 0 {
+            break;
+        }
+        if len > MAX_LABEL_LEN {
+            return None; // a pointer, or a reserved label type
+        }
+        pos += 1 + len;
+        if pos - HEADER_SIZE > MAX_HOSTNAME_LEN {
+            return None;
+        }
+    }
+    let name_end = pos + 1;
+    let fixed = msg.get(name_end..name_end + 4)?;
+    Some((
+        name_end,
+        u16::from_be_bytes([fixed[0], fixed[1]]),
+        u16::from_be_bytes([fixed[2], fixed[3]]),
+    ))
+}
+
+/// A stored answer (from the cache, or fetched for another client asking
+/// the same question) made into the answer to `query`, so that nothing of
+/// the client it was first fetched for carries over:
+///
+/// - its transaction ID;
+/// - its question as the client spelled it. Names match without regard to
+///   letter case, so the stored one may be spelled differently, and a client
+///   that varies the case of its queries (as resolvers do, to make forged
+///   answers harder) rejects an answer that does not echo its own;
+/// - the RD and CD flags the client sent;
+/// - an EDNS OPT record of Bunker's own if the client sent one, none if it
+///   did not, instead of whatever OPT (options, DO bit, payload size) came
+///   with the stored answer.
+pub fn answer_for(query: &[u8], stored: &[u8]) -> Vec<u8> {
+    let mut out = stored.to_vec();
+    if out.len() < HEADER_SIZE || query.len() < HEADER_SIZE {
+        return out;
+    }
+    out[..2].copy_from_slice(&query[..2]);
+    let echoed = FLAG_RD | FLAG_CD;
+    let flags = (field_u16(&out, 2) & !echoed) | (field_u16(query, 2) & echoed);
+    out[2..4].copy_from_slice(&flags.to_be_bytes());
+
+    if let Some(opt) = opt_record(&out) {
+        out.drain(opt.start..opt.end);
+        let arcount = field_u16(&out, 10).saturating_sub(1);
+        out[10..12].copy_from_slice(&arcount.to_be_bytes());
+    }
+    if let Some(theirs) = opt_record(query) {
+        let do_bit = query[theirs.fixed + 6] & 0x80;
+        out.push(0); // owner: the root
+        out.extend_from_slice(&TYPE_OPT.to_be_bytes());
+        out.extend_from_slice(&EDNS_UDP_SIZE.to_be_bytes());
+        out.extend_from_slice(&[0, 0, do_bit, 0]); // ext. RCODE, version, flags
+        out.extend_from_slice(&[0, 0]); // no options
+        let arcount = field_u16(&out, 10).saturating_add(1);
+        out[10..12].copy_from_slice(&arcount.to_be_bytes());
+    }
+    if let (Some((q_end, ..)), Some((s_end, ..))) = (first_question(query), first_question(&out)) {
+        if q_end == s_end
+            && query[HEADER_SIZE..q_end].eq_ignore_ascii_case(&out[HEADER_SIZE..s_end])
+        {
+            out[HEADER_SIZE..s_end].copy_from_slice(&query[HEADER_SIZE..q_end]);
+        }
+    }
+    out
 }
 
 /// Create an error response from a query
@@ -657,16 +855,24 @@ fn skip_name(buf: &[u8], start: usize) -> Option<usize> {
 
 /// Builder helpers for constructing DNS wire-format packets.
 ///
-/// `build_query` is used by `DnsClient::Upstream` to construct outbound
+/// `try_build_query` is used by `DnsClient::Upstream` to construct outbound
 /// A and AAAA queries. `build_response_with_ips` is used by
 /// `OsResolverHandler` and `os_resolve`'s cache layer to synthesize
 /// responses from `getaddrinfo` output.
 pub mod builder {
     use super::*;
 
-    /// Build a DNS query packet
+    /// Build a DNS query packet for a name that is known to be valid (tests).
+    #[cfg(test)]
     pub fn build_query(domain: &str, qtype: RecordType, id: u16) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(64);
+        try_build_query(domain, qtype, id).expect("a valid test name")
+    }
+
+    /// Build a DNS query packet, or `None` when `domain` cannot be written as
+    /// a DNS name (see `encode_host`).
+    pub fn try_build_query(domain: &str, qtype: RecordType, id: u16) -> Option<Vec<u8>> {
+        let name = encode_host(domain)?;
+        let mut buf = Vec::with_capacity(HEADER_SIZE + name.len() + 4);
 
         // Header
         buf.extend_from_slice(&id.to_be_bytes()); // ID
@@ -677,14 +883,14 @@ pub mod builder {
         buf.extend_from_slice(&[0x00, 0x00]); // ARCOUNT = 0
 
         // Question section - QNAME
-        encode_name(&mut buf, domain);
+        buf.extend_from_slice(&name);
 
         // QTYPE
         buf.extend_from_slice(&qtype.to_u16().to_be_bytes());
         // QCLASS = IN (1)
         buf.extend_from_slice(&[0x00, 0x01]);
 
-        buf
+        Some(buf)
     }
 
     /// Build a DNS response packet from a query, populating the answer
@@ -823,18 +1029,39 @@ pub mod builder {
         buf
     }
 
-    /// Encode a domain name in DNS wire format
+    /// Encode a domain name in DNS wire format (tests; the name must be valid).
+    #[cfg(test)]
     fn encode_name(buf: &mut Vec<u8>, domain: &str) {
-        let domain = domain.trim_end_matches('.');
-        for label in domain.split('.') {
-            if label.is_empty() {
-                continue;
-            }
-            buf.push(label.len() as u8);
-            buf.extend_from_slice(label.as_bytes());
-        }
-        buf.push(0); // Terminating zero
+        buf.extend_from_slice(&encode_host(domain).expect("a valid test name"));
     }
+}
+
+/// `host` as a DNS name in wire format (length-prefixed labels, then a zero
+/// byte), or `None` if it cannot be one: an empty label (`a..b`, `.a`), a
+/// label over 63 bytes, or a name over 253. One trailing dot is allowed, and
+/// `.` alone is the root.
+///
+/// Writing a longer label anyway would put its length in the top bits of the
+/// length byte, where they mean "compression pointer": the query would ask
+/// for some other name, or be malformed.
+pub fn encode_host(host: &str) -> Option<Vec<u8>> {
+    let host = host.strip_suffix('.').unwrap_or(host);
+    let mut out = Vec::with_capacity(host.len() + 2);
+    if !host.is_empty() {
+        for label in host.split('.') {
+            if label.is_empty() || label.len() > MAX_LABEL_LEN {
+                return None;
+            }
+            out.push(label.len() as u8);
+            out.extend_from_slice(label.as_bytes());
+        }
+    }
+    // The same count `parse_name` limits: each label plus its dot.
+    if out.len() > MAX_HOSTNAME_LEN {
+        return None;
+    }
+    out.push(0);
+    Some(out)
 }
 
 #[cfg(test)]
@@ -1097,6 +1324,144 @@ mod tests {
 
         let result = DnsQuery::parse(&buf);
         assert!(result.is_ok(), "253-char hostname should be valid");
+    }
+
+    /// Regression: a label over 63 bytes was written with its length in the
+    /// pointer bits of the length byte, and over-long names went out as well.
+    #[test]
+    fn names_that_are_not_valid_dns_names_are_not_encoded() {
+        let label63 = "a".repeat(63);
+        let label64 = "a".repeat(64);
+        assert!(encode_host(&format!("{label63}.example")).is_some());
+        assert!(encode_host(&format!("{label64}.example")).is_none());
+        assert!(builder::try_build_query(&label64, RecordType::A, 1).is_none());
+
+        // 253 counted as `parse_name` counts it (each label and its dot).
+        let at_limit = format!("{l}.{l}.{l}.{}", "b".repeat(60), l = label63);
+        let over = format!("{at_limit}c");
+        let query = builder::try_build_query(&at_limit, RecordType::A, 1).unwrap();
+        assert!(DnsQuery::parse(&query).is_ok());
+        assert!(encode_host(&over).is_none());
+
+        for bad in ["a..b", ".a", "a.b..", ".."] {
+            assert!(encode_host(bad).is_none(), "{bad:?}");
+        }
+        assert_eq!(encode_host("."), Some(vec![0]));
+        assert_eq!(encode_host("a.b."), encode_host("a.b"));
+        assert_eq!(encode_host("a.b").unwrap(), b"\x01a\x01b\x00");
+    }
+
+    /// A stored answer is given the asking client's ID and its spelling of
+    /// the name: a client that varies letter case rejects any other echo.
+    #[test]
+    fn answer_for_echoes_the_clients_id_and_spelling() {
+        let stored = builder::build_response(
+            "www.example.com",
+            "192.0.2.1",
+            0x1111,
+            60,
+            ResponseCode::NoError,
+        );
+        let query = builder::build_query("wWw.ExAmple.COM", RecordType::A, 0x2222);
+        let answer = answer_for(&query, &stored);
+        assert_eq!(&answer[..2], &[0x22, 0x22]);
+        assert_eq!(DnsQuery::parse(&query).unwrap().qname_end(), {
+            let (end, ..) = first_question(&answer).unwrap();
+            end + 4
+        });
+        assert_eq!(&answer[12..query.len()], &query[12..]);
+        assert_eq!(&answer[query.len()..], &stored[query.len()..]);
+
+        // Another name entirely: only the ID is changed.
+        let other = builder::build_query("other.example", RecordType::A, 0x3333);
+        let answer = answer_for(&other, &stored);
+        assert_eq!(&answer[2..], &stored[2..]);
+    }
+
+    /// Regression: an answer cached for one client was served to the next
+    /// with the first client's CD flag and EDNS record (options, DO bit).
+    #[test]
+    fn answer_for_rebuilds_flags_and_edns_for_each_client() {
+        // Stored: fetched with CD and an OPT carrying DO and an option.
+        let mut stored =
+            builder::build_response("a.example", "192.0.2.1", 1, 60, ResponseCode::NoError);
+        stored[3] |= 0x10; // CD
+        stored[11] = 1;
+        stored.extend_from_slice(&[0, 0, 41, 0x10, 0, 0, 0, 0x80, 0, 0, 4, 0, 10, 0, 0]);
+        let records_end = stored.len() - 15;
+
+        // A plain client: no CD, no OPT.
+        let plain = builder::build_query("a.example", RecordType::A, 2);
+        let mut no_rd = plain.clone();
+        no_rd[2] &= !0x01;
+        let answer = answer_for(&no_rd, &stored);
+        assert_eq!(answer[3] & 0x10, 0, "CD as the client sent it");
+        assert_eq!(answer[2] & 0x01, 0, "RD as the client sent it");
+        assert_eq!(field_u16(&answer, 10), 0, "no OPT for a client without one");
+        assert_eq!(answer.len(), records_end);
+        assert_eq!(extract_ips(&answer, RecordType::A).len(), 1);
+
+        // A client with its own OPT (no DO): gets Bunker's OPT, not the stored one.
+        let mut edns = plain.clone();
+        edns[11] = 1;
+        edns.extend_from_slice(&[0, 0, 41, 0x02, 0x00, 0, 0, 0, 0, 0, 0]);
+        let answer = answer_for(&edns, &stored);
+        assert_eq!(field_u16(&answer, 10), 1);
+        assert_eq!(
+            &answer[records_end..],
+            &[0, 0, 41, 0x04, 0xd0, 0, 0, 0, 0, 0, 0],
+            "size 1232, no DO bit, no options"
+        );
+        assert_eq!(udp_payload_limit(&answer), usize::from(EDNS_UDP_SIZE));
+        // With DO set by the client, DO is echoed.
+        let do_at = edns.len() - 4;
+        edns[do_at] = 0x80;
+        let answer = answer_for(&edns, &stored);
+        assert_eq!(answer[answer.len() - 4], 0x80);
+    }
+
+    #[test]
+    fn negative_ttl_and_extended_rcode() {
+        let query = builder::build_query("missing.example", RecordType::A, 1);
+        let mut reply = create_error_response(&query, ResponseCode::NxDomain).unwrap();
+        assert_eq!(negative_ttl(&reply), None);
+        reply[9] = 1;
+        reply.extend_from_slice(&[0xc0, 0x0c, 0, 6, 0, 1, 0, 0, 1, 44, 0, 22, 0, 0]);
+        reply.extend_from_slice(&[0; 16]);
+        reply.extend_from_slice(&60u32.to_be_bytes());
+        assert_eq!(negative_ttl(&reply), Some(60));
+        assert_eq!(extended_rcode(&reply), 0);
+        reply[11] = 1;
+        reply.extend_from_slice(&[0, 0, 41, 4, 208, 1, 0, 0, 0, 0, 0]);
+        assert_eq!(extended_rcode(&reply), 1);
+        assert_eq!(negative_ttl(&reply), Some(60));
+    }
+
+    #[test]
+    fn first_question_needs_a_name_written_out() {
+        let query = builder::build_query("a.example", RecordType::AAAA, 1);
+        assert_eq!(first_question(&query), Some((query.len() - 4, 28, 1)));
+        let mut pointer = query[..12].to_vec();
+        pointer.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1]);
+        assert_eq!(first_question(&pointer), None);
+        let mut no_question = query.clone();
+        no_question[5] = 0;
+        assert_eq!(first_question(&no_question), None);
+        assert_eq!(first_question(&query[..query.len() - 1]), None);
+    }
+
+    #[test]
+    fn query_header_fields() {
+        let mut query = builder::build_query("example.com", RecordType::A, 1);
+        let parsed = DnsQuery::parse(&query).unwrap();
+        assert_eq!(
+            (parsed.opcode(), parsed.question_count()),
+            (0, 1),
+            "standard query, one question"
+        );
+        query[2] |= 5 << 3; // UPDATE
+        let parsed = DnsQuery::parse(&query).unwrap();
+        assert_eq!(parsed.opcode(), 5);
     }
 
     // ==================== extract_ips ====================

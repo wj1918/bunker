@@ -3,11 +3,27 @@
 use crate::config::DnsSecurityConfig;
 use crate::dns::wire::{create_error_response, DnsQuery, RecordType, ResponseCode};
 
-/// Validate a DNS query and return error message if invalid
+/// Validate a DNS query and return the response code to answer with, and why,
+/// if it is not to be looked up.
+///
+/// Only standard queries with one question are looked up. Anything else —
+/// NOTIFY, UPDATE, or a message with several questions — used to be relayed
+/// to the upstreams as it was, which is not what a forwarding resolver is for.
 pub fn validate_dns_query(
     query: &DnsQuery,
     security: &DnsSecurityConfig,
-) -> Result<(), &'static str> {
+) -> Result<(), (ResponseCode, &'static str)> {
+    if query.opcode() != 0 {
+        return Err((ResponseCode::NotImp, "not a standard query (OPCODE)"));
+    }
+    if query.question_count() != 1 {
+        return Err((ResponseCode::FormErr, "not exactly one question"));
+    }
+    blocked_type(query, security).map_err(|reason| (ResponseCode::Refused, reason))
+}
+
+/// Query types refused by policy.
+fn blocked_type(query: &DnsQuery, security: &DnsSecurityConfig) -> Result<(), &'static str> {
     let query_type = query.query_type();
 
     // Block ANY queries (amplification risk)
@@ -99,6 +115,37 @@ mod tests {
             ..default_security()
         };
         assert!(validate_dns_query(&query, &security).is_ok());
+    }
+
+    /// Regression: NOTIFY, UPDATE and multi-question messages were relayed
+    /// to the upstreams like lookups.
+    #[test]
+    fn only_single_question_standard_queries_are_looked_up() {
+        let security = default_security();
+        let query = builder::build_query("example.com", RecordType::A, 1);
+        for (opcode, name) in [(4u8, "NOTIFY"), (5, "UPDATE"), (2, "STATUS")] {
+            let mut other = query.clone();
+            other[2] |= opcode << 3;
+            let parsed = DnsQuery::parse(&other).unwrap();
+            assert_eq!(
+                validate_dns_query(&parsed, &security).unwrap_err().0,
+                ResponseCode::NotImp,
+                "{name}"
+            );
+        }
+        let mut two = query.clone();
+        two[5] = 2;
+        let parsed = DnsQuery::parse(&two).unwrap();
+        assert_eq!(
+            validate_dns_query(&parsed, &security).unwrap_err().0,
+            ResponseCode::FormErr
+        );
+        let blocked = builder::build_query("example.com", RecordType::ANY, 1);
+        let parsed = DnsQuery::parse(&blocked).unwrap();
+        assert_eq!(
+            validate_dns_query(&parsed, &security).unwrap_err().0,
+            ResponseCode::Refused
+        );
     }
 
     #[test]
