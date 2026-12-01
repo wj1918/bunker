@@ -168,6 +168,7 @@ pub fn rewrite_forward_with_metadata(
             request_target,
             &headers,
             m.head_end,
+            m.version,
             forwarded_for,
         );
     }
@@ -190,6 +191,7 @@ pub fn rewrite_forward_with_metadata(
         request_target,
         &headers,
         head_len,
+        parsed.version.unwrap_or(1),
         forwarded_for,
     )
 }
@@ -202,6 +204,7 @@ fn rewrite(
     request_target: &str,
     headers: &[(&[u8], &[u8])],
     head_len: usize,
+    version: u8,
     forwarded_for: Option<IpAddr>,
 ) -> Result<(Target, Bytes, Bytes), ForwardError> {
     if method.eq_ignore_ascii_case("CONNECT") {
@@ -258,7 +261,13 @@ fn rewrite(
     out.extend_from_slice(method.as_bytes());
     out.push(b' ');
     out.extend_from_slice(origin_path.as_bytes());
-    out.extend_from_slice(b" HTTP/1.1\r\n");
+    // The client's own version: an origin answering an HTTP/1.1 request may
+    // use chunked encoding, which an HTTP/1.0 client can't read.
+    out.extend_from_slice(if version == 0 {
+        b" HTTP/1.0\r\n"
+    } else {
+        b" HTTP/1.1\r\n"
+    });
     push_host_header(&mut out, host, port);
     for (name, value) in headers {
         // httparse only yields token (ASCII) names; anything else is skipped.

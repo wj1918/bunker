@@ -627,6 +627,14 @@ pub fn parse_request_head(buf: &[u8], max_body: u64) -> RequestHead {
         Ok(f) => f,
         Err(e) => return RequestHead::Error(MessageError::Framing(e)),
     };
+    // Transfer-Encoding is HTTP/1.1; in an HTTP/1.0 message the framing must
+    // be treated as faulty (RFC 7230 §3.3.3). The request is forwarded as
+    // HTTP/1.0, so an origin could well read the chunks as something else.
+    if framing == BodyFraming::Chunked && req.version == Some(0) {
+        return RequestHead::Error(MessageError::Framing(
+            FramingError::UnframeableTransferEncoding,
+        ));
+    }
     if let BodyFraming::ContentLength(n) = framing {
         if max_body > 0 && n > max_body {
             return RequestHead::Error(MessageError::BodyTooLarge);
@@ -1999,9 +2007,19 @@ mod tests {
         let requests: [&[u8]; 4] = [
             b"GET http://example.com/a HTTP/1.1\r\nHost: example.com\r\n\r\n",
             b"POST http://h/ HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\nhello",
-            b"POST http://h/ HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+            b"POST http://h/ HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
             b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n",
         ];
+        // Except that HTTP/1.0 has no Transfer-Encoding: refused here.
+        assert_eq!(
+            parse_request_head(
+                b"POST http://h/ HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n",
+                0
+            ),
+            RequestHead::Error(MessageError::Framing(
+                FramingError::UnframeableTransferEncoding
+            ))
+        );
         for raw in requests {
             let (scan, whole_meta) = scan_message_with_metadata(raw, true, 0);
             let MessageScan::Complete { head, framing, .. } = scan else {

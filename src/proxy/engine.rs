@@ -947,7 +947,12 @@ pub async fn proxy_forward<K: Connect>(
         // the next request with an error instead would fail a request from a
         // client that did nothing wrong but reuse its connection.)
         served += 1;
-        let last_request = cfg.max_requests_per_conn > 0 && served >= cfg.max_requests_per_conn;
+        // The client's own wish counts too: `Connection: close`, or HTTP/1.0
+        // (whose connections close after each response unless it asks for
+        // keep-alive; keeping them open is not worth the corner cases).
+        let last_request = (cfg.max_requests_per_conn > 0 && served >= cfg.max_requests_per_conn)
+            || meta.version == 0
+            || asks_to_close(&req, &meta);
         let forwarded_for = cfg.forwarded_for.then_some(client_ip);
         let (target, head, body) =
             match rewrite_forward_with_metadata(&req, forwarded_for, Some(&meta)) {
@@ -1233,7 +1238,9 @@ pub async fn proxy_forward<K: Connect>(
         // next one sent on this connection.
         let ignorable_body = matches!(method, b"GET" | b"HEAD" | b"OPTIONS" | b"TRACE")
             && (streaming || !body.is_empty());
-        if relayed.upstream_reusable && !ignorable_body {
+        // An HTTP/1.0 request went upstream as HTTP/1.0; the origin may well
+        // close after answering it, whatever its response says.
+        if relayed.upstream_reusable && !ignorable_body && meta.version != 0 {
             current = Some(Held {
                 target,
                 conn,
@@ -1250,6 +1257,15 @@ pub async fn proxy_forward<K: Connect>(
     if let Some(held) = current {
         park(&pool, held);
     }
+}
+
+/// True if the request has `Connection: close`.
+fn asks_to_close(req: &[u8], meta: &MessageMetadata) -> bool {
+    meta.headers
+        .iter()
+        .filter(|h| req[h.name.clone()].eq_ignore_ascii_case(b"connection"))
+        .flat_map(|h| req[h.value.clone()].split(|&c| c == b','))
+        .any(|token| token.trim_ascii().eq_ignore_ascii_case(b"close"))
 }
 
 /// An upstream connection kept by a client connection for its next request.
@@ -3371,8 +3387,12 @@ mod tests {
             vec![b"GET http://93.184.216.34/a HTTP/1.0\r\nHost: 93.184.216.34\r\n\r\n"],
             &[upstream],
         );
-        assert_eq!(client.as_bytes(), OK_2);
+        assert_eq!(client, OK_2_CLOSING);
     }
+
+    /// `OK_2` as sent to a client whose connection closes after it.
+    const OK_2_CLOSING: &str =
+        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK";
 
     /// Regression: a response with no Content-Length / chunked encoding reached
     /// the client as headers only. The body runs to upstream close; afterwards
@@ -3788,6 +3808,43 @@ mod tests {
         assert_eq!(pooled_after(ntlm, OK_2, true), (0, 1));
     }
 
+    /// Regression: an HTTP/1.0 request went upstream as HTTP/1.1, so the
+    /// origin could answer with chunked encoding the client can't read, and
+    /// the client's connection was kept open although HTTP/1.0 closes it.
+    #[test]
+    fn http10_client_gets_an_http10_request_upstream_and_a_closed_connection() {
+        let get10: &[u8] = b"GET http://93.184.216.34/a HTTP/1.0\r\nHost: 93.184.216.34\r\n\r\n";
+        let upstream = SharedConn::new(vec![OK_2, OK_2]);
+        let (client, connector) =
+            run_forward_test(vec![get10, GET], std::slice::from_ref(&upstream));
+        assert!(upstream.written().starts_with("GET /a HTTP/1.0\r\n"));
+        assert_eq!(client, OK_2_CLOSING);
+        // The second request was never read: the connection was closed.
+        assert_eq!(connector.connects(), 1);
+        assert_eq!(upstream.unread(), 1);
+
+        // HTTP/1.0 has no chunked encoding: such a request is refused.
+        let chunked10: &[u8] = b"POST http://93.184.216.34/a HTTP/1.0\r\nHost: 93.184.216.34\r\n\
+            Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
+        let (client, connector) = run_forward_test(vec![chunked10], &[]);
+        assert_eq!(client.as_bytes(), RESP_400);
+        assert_eq!(connector.connects(), 0);
+    }
+
+    /// Regression: a client's `Connection: close` was ignored, and its
+    /// connection kept open for another request.
+    #[test]
+    fn client_connection_close_is_honoured() {
+        let closing: &[u8] = b"GET http://93.184.216.34/a HTTP/1.1\r\nHost: 93.184.216.34\r\n\
+            Connection: keep-alive, Close\r\n\r\n";
+        let upstream = SharedConn::new(vec![OK_2, OK_2]);
+        let (client, connector) =
+            run_forward_test(vec![closing, GET], std::slice::from_ref(&upstream));
+        assert_eq!(client, OK_2_CLOSING);
+        assert_eq!(connector.connects(), 1);
+        assert_eq!(upstream.unread(), 1);
+    }
+
     /// Regression: error responses were written with no time limit, so a
     /// client that stopped reading held its connection forever.
     #[test]
@@ -4193,7 +4250,8 @@ mod tests {
             let expected: Vec<u8> = if go_ahead {
                 [CONTINUE_100, OK_2].concat()
             } else {
-                OK_2.to_vec()
+                // The HTTP/1.0 client's connection closes after it.
+                OK_2_CLOSING.as_bytes().to_vec()
             };
             assert_eq!(received.as_bytes(), expected);
             assert!(upstream.conn.borrow().written.ends_with(body));
