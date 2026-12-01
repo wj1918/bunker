@@ -18,6 +18,59 @@ pub fn normalize_ip(ip: &IpAddr) -> IpAddr {
     }
 }
 
+/// Parse one `allowed_source_ips` entry into a network and prefix length.
+/// A bare address is a /32 (IPv4) or /128 (IPv6).
+///
+/// The same function decides what config validation accepts and what the
+/// matcher compares, so an entry that loads is an entry that can match.
+/// Refused, with the reason:
+/// - a prefix length that is not plain decimal (`/+24`, `/00`, `/024`), which
+///   Rust's integer parser would otherwise accept;
+/// - an IPv4-mapped IPv6 address (`::ffff:a.b.c.d`). Clients that arrive in
+///   that form are compared as plain IPv4, so such an entry never matched
+///   anything.
+pub fn parse_allowlist_entry(entry: &str) -> Result<(IpAddr, u8), String> {
+    let (network, prefix) = match entry.split_once('/') {
+        None => (entry, None),
+        Some((network, prefix)) => (network, Some(prefix)),
+    };
+    let Ok(network) = network.parse::<IpAddr>() else {
+        return Err(if prefix.is_none() {
+            "is not an IP address".to_string()
+        } else {
+            "does not start with an IP address".to_string()
+        });
+    };
+    let max: u8 = if network.is_ipv4() { 32 } else { 128 };
+    let len = match prefix {
+        None => max,
+        Some(p) => {
+            let plain = !p.is_empty()
+                && p.len() <= 3
+                && p.bytes().all(|b| b.is_ascii_digit())
+                && (p == "0" || !p.starts_with('0'));
+            match p.parse::<u8>() {
+                Ok(len) if plain && len <= max => len,
+                _ => return Err(format!("has a prefix length that is not 0-{max}")),
+            }
+        }
+    };
+    if let IpAddr::V6(v6) = network {
+        if let Some(v4) = v6.to_ipv4_mapped() {
+            let instead = if len >= 96 {
+                format!("write it as {v4}/{}", len - 96)
+            } else {
+                "write it in IPv4 form".to_string()
+            };
+            return Err(format!(
+                "is an IPv4-mapped IPv6 address, which never matches (such clients \
+                 are compared as IPv4): {instead}"
+            ));
+        }
+    }
+    Ok((network, len))
+}
+
 /// Check if a source IP is allowed to connect
 /// Returns true if allowed_source_ips is empty (allow all) or if IP matches any entry
 pub fn is_source_ip_allowed(client_ip: &IpAddr, allowed_ips: &[String]) -> bool {
@@ -28,28 +81,12 @@ pub fn is_source_ip_allowed(client_ip: &IpAddr, allowed_ips: &[String]) -> bool 
         return true;
     }
 
-    for entry in allowed_ips {
-        // Check for CIDR notation (e.g., "192.168.1.0/24")
-        if entry.contains('/') {
-            if let Some((network, prefix_str)) = entry.split_once('/') {
-                if let (Ok(network_ip), Ok(prefix_len)) =
-                    (network.parse::<IpAddr>(), prefix_str.parse::<u8>())
-                {
-                    if ip_in_cidr(&client_ip, &network_ip, prefix_len) {
-                        return true;
-                    }
-                }
-            }
-        } else {
-            // Direct IP match
-            if let Ok(allowed_ip) = entry.parse::<IpAddr>() {
-                if client_ip == allowed_ip {
-                    return true;
-                }
-            }
-        }
-    }
-    false
+    // Entries that do not parse were refused at startup; here they match
+    // nothing.
+    allowed_ips.iter().any(|entry| {
+        parse_allowlist_entry(entry)
+            .is_ok_and(|(network, len)| ip_in_cidr(&client_ip, &network, len))
+    })
 }
 
 /// Check if an IP is within a CIDR range
@@ -781,6 +818,49 @@ mod tests {
         // Invalid CIDR should not match
         let allowed = vec!["not-an-ip/24".to_string()];
         assert!(!is_source_ip_allowed(&ip, &allowed));
+    }
+
+    /// Regression: `/+24` and `/00` were accepted as prefix lengths, and
+    /// `::ffff:a.b.c.d` entries were accepted but could never match.
+    #[test]
+    fn allowlist_entries_parse_the_same_for_validation_and_matching() {
+        let parsed = |e: &str| parse_allowlist_entry(e);
+        assert_eq!(
+            parsed("192.168.1.0/24"),
+            Ok(("192.168.1.0".parse().unwrap(), 24))
+        );
+        assert_eq!(parsed("10.0.0.1"), Ok(("10.0.0.1".parse().unwrap(), 32)));
+        assert_eq!(parsed("::1"), Ok(("::1".parse().unwrap(), 128)));
+        assert_eq!(parsed("0.0.0.0/0"), Ok(("0.0.0.0".parse().unwrap(), 0)));
+        assert_eq!(parsed("::/0"), Ok(("::".parse().unwrap(), 0)));
+        for bad in [
+            "10.0.0.0/+8",
+            "10.0.0.0/08",
+            "10.0.0.0/00",
+            "10.0.0.0/ 8",
+            "10.0.0.0/33",
+            "::/0129",
+            "::ffff:10.0.0.1",
+            "::ffff:10.0.0.0/104",
+        ] {
+            assert!(parsed(bad).is_err(), "{bad}");
+        }
+        assert!(parsed("::ffff:10.0.0.0/104")
+            .unwrap_err()
+            .contains("10.0.0.0/8"));
+
+        // A refused entry matches nothing at run time either.
+        let client: IpAddr = "10.0.0.1".parse().unwrap();
+        assert!(!is_source_ip_allowed(&client, &["10.0.0.0/+8".to_string()]));
+        assert!(is_source_ip_allowed(&client, &["10.0.0.0/8".to_string()]));
+
+        // 0.0.0.0/0 is every IPv4 client, including one that arrives
+        // IPv4-mapped on a dual-stack socket, but no IPv6 client.
+        let all_v4 = ["0.0.0.0/0".to_string()];
+        let mapped: IpAddr = "::ffff:203.0.113.9".parse().unwrap();
+        let v6: IpAddr = "2001:db8::1".parse().unwrap();
+        assert!(is_source_ip_allowed(&mapped, &all_v4));
+        assert!(!is_source_ip_allowed(&v6, &all_v4));
     }
 
     #[test]

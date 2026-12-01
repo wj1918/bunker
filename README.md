@@ -221,7 +221,7 @@ Each such test also makes Bunker reopen its connections to the upstreams (at mos
 
 **Log format.** `logging.format` (`text` or `json`) applies to the console and to the log file. To use a different format for the file only, set `format` inside the `file:` block. Up to 0.1.5 the log file was always JSON, whatever `logging.format` said; if something reads your log file as JSON and your config has `format: text`, add `format: json` under `file:`.
 
-**Config is checked at startup.** Bunker refuses to start, with a message naming the problem, if `allowed_source_ips` contains an entry that is not an IP address or CIDR block, or if `listen` or a DNS upstream is not `ip:port` (hostnames are not accepted there). It prints a warning, but still starts, if a listener is reachable from other machines while `allowed_source_ips` is empty — that combination is an open proxy and an open DNS resolver.
+**Config is checked at startup.** Bunker refuses to start, with a message naming the problem, if `allowed_source_ips` contains an entry that is not an IP address or CIDR block, or if `listen` or a DNS upstream is not `ip:port` (hostnames are not accepted there). Write allowlist entries for IPv4 clients in IPv4 form: an IPv4-mapped entry such as `::ffff:192.168.1.5` is refused, because clients that arrive that way are compared as plain IPv4. Bunker prints a warning, to the console and the log, but still starts, if a listener is reachable from other machines while `allowed_source_ips` is empty — that combination is an open proxy and an open DNS resolver. The same goes for a `0.0.0.0/0` entry (every IPv4 client) or `::/0` (every IPv6 client); note that each covers only its own address family.
 
 ### Step 3: Windows Firewall
 

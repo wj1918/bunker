@@ -188,25 +188,12 @@ pub struct Config {
 }
 
 /// Check one `allowed_source_ips` entry: an IP address, or a CIDR block whose
-/// prefix length fits the address family.
+/// prefix length fits the address family. The matcher parses entries the
+/// same way, so whatever passes here can match a client.
 fn check_allowlist_entry(entry: &str) -> Result<(), String> {
-    let bad = |why: &str| Err(format!("allowed_source_ips entry {entry:?} {why}"));
-    match entry.split_once('/') {
-        None => match entry.parse::<std::net::IpAddr>() {
-            Ok(_) => Ok(()),
-            Err(_) => bad("is not an IP address"),
-        },
-        Some((network, prefix)) => {
-            let Ok(network) = network.parse::<std::net::IpAddr>() else {
-                return bad("does not start with an IP address");
-            };
-            let max = if network.is_ipv4() { 32 } else { 128 };
-            match prefix.parse::<u8>() {
-                Ok(len) if len <= max => Ok(()),
-                _ => bad(&format!("has a prefix length that is not 0-{max}")),
-            }
-        }
-    }
+    crate::security::parse_allowlist_entry(entry)
+        .map(|_| ())
+        .map_err(|why| format!("allowed_source_ips entry {entry:?} {why}"))
 }
 
 impl Config {
@@ -259,14 +246,39 @@ impl Config {
                     .to_string(),
             );
         }
-        if !self.proxy.security.allowed_source_ips.is_empty() {
-            return out;
-        }
         let reachable = |listen: &str| {
             listen
                 .parse::<std::net::SocketAddr>()
                 .is_ok_and(|addr| !addr.ip().is_loopback())
         };
+        let allowed = &self.proxy.security.allowed_source_ips;
+        if !allowed.is_empty() {
+            // A /0 entry admits a whole address family: as open as an empty
+            // list for those clients, but easy to miss in a list of entries.
+            let any_reachable = (self.proxy.enabled && reachable(&self.proxy.listen))
+                || self
+                    .dns
+                    .as_ref()
+                    .is_some_and(|d| d.enabled && reachable(&d.listen));
+            if any_reachable {
+                for entry in allowed {
+                    match crate::security::parse_allowlist_entry(entry) {
+                        Ok((std::net::IpAddr::V4(_), 0)) => out.push(format!(
+                            "proxy.security.allowed_source_ips entry {entry:?} admits every \
+                             IPv4 address: any IPv4 host that can reach Bunker can use it \
+                             (IPv6 clients are not covered by it; ::/0 would admit those)"
+                        )),
+                        Ok((std::net::IpAddr::V6(_), 0)) => out.push(format!(
+                            "proxy.security.allowed_source_ips entry {entry:?} admits every \
+                             IPv6 address: any IPv6 host that can reach Bunker can use it \
+                             (IPv4 clients are not covered by it; 0.0.0.0/0 would admit those)"
+                        )),
+                        _ => {}
+                    }
+                }
+            }
+            return out;
+        }
         if self.proxy.enabled && reachable(&self.proxy.listen) {
             out.push(format!(
                 "proxy listens on {} with an empty proxy.security.allowed_source_ips: \
@@ -2083,6 +2095,13 @@ app:
             r#""192.168.1.0/""#,
             r#""lan""#,
             r#""192.168.1.0/24 ""#,
+            // Accepted by Rust's integer parser, but not prefix lengths.
+            r#""10.0.0.0/+8""#,
+            r#""10.0.0.0/08""#,
+            r#""0.0.0.0/00""#,
+            // IPv4-mapped entries never matched: clients are compared as IPv4.
+            r#""::ffff:192.168.1.5""#,
+            r#""::ffff:192.168.1.0/120""#,
         ] {
             let err = allow(bad).unwrap_err();
             assert!(err.contains("allowed_source_ips"), "{bad}: {err}");
@@ -2150,6 +2169,27 @@ app:
         let local =
             config_from("proxy:\n  listen: \"127.0.0.1:8080\"\ndns:\n  listen: \"[::1]:53\"\n");
         assert!(local.warnings().is_empty());
+    }
+
+    /// A /0 entry admits a whole address family, which used to pass without
+    /// a word.
+    #[test]
+    fn warnings_flag_allowlist_entries_that_admit_everyone() {
+        let with = |listen: &str, entries: &str| {
+            config_from(&format!(
+                "proxy:\n  listen: \"{listen}\"\n  security:\n    allowed_source_ips: [{entries}]\n"
+            ))
+            .warnings()
+        };
+        let warnings = with("0.0.0.0:8080", r#""0.0.0.0/0", "::/0", "192.168.1.0/24""#);
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings[0].contains("every IPv4 address"));
+        assert!(warnings[0].contains("::/0"), "names the IPv6 counterpart");
+        assert!(warnings[1].contains("every IPv6 address"));
+
+        // Only a listener other machines can reach makes it matter.
+        assert!(with("127.0.0.1:8080", r#""0.0.0.0/0""#).is_empty());
+        assert!(with("0.0.0.0:8080", r#""10.0.0.0/8""#).is_empty());
     }
 
     /// Settings that belonged to the removed hyper-based implementation must

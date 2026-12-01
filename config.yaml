@@ -26,7 +26,9 @@ proxy:
     block_private_ips: true
 
     # Only allow connections from these source IPs (empty = allow all).
-    # Supports individual IPs and CIDR notation (IPv4 and IPv6).
+    # Supports individual IPs and CIDR notation (IPv4 and IPv6). Write IPv4
+    # clients in IPv4 form, even on a dual-stack listener. "0.0.0.0/0" is
+    # every IPv4 client and "::/0" every IPv6 one (both draw a warning).
     allowed_source_ips:
       - "127.0.0.1"
       - "::1"
