@@ -57,6 +57,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut windows_command: Option<WindowsCommand> = None;
     #[cfg(windows)]
     let mut elevated_child = false;
+    #[cfg(windows)]
+    let mut expected_rules: Option<String> = None;
     let mut config_path: Option<&str> = None;
     let mut cli_listen_addr: Option<String> = None;
     let mut cli_dns_addr: Option<String> = None;
@@ -157,6 +159,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             "--elevated" => {
                 elevated_child = true;
             }
+            // Internal: the firewall rules the process that asked for
+            // elevation planned, checked again behind the UAC prompt.
+            #[cfg(windows)]
+            "--expect-rules" => {
+                i += 1;
+                expected_rules = args.get(i).cloned();
+            }
             _ => {
                 eprintln!("Unknown argument: {}", args[i]);
                 eprintln!("Try `bunker --help` for usage.");
@@ -172,7 +181,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             eprintln!("Error: --init cannot be combined with --startup or --firewall.");
             std::process::exit(1);
         }
-        return run_windows_command(command, config_path, elevated_child);
+        return run_windows_command(
+            command,
+            config_path,
+            elevated_child,
+            expected_rules.as_deref(),
+        );
     }
 
     if do_init {
@@ -982,6 +996,7 @@ fn run_windows_command(
     command: WindowsCommand,
     config_path: Option<&str>,
     elevated_child: bool,
+    expected_rules: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use platform::windows_startup;
     let action = match command {
@@ -1032,6 +1047,7 @@ fn run_windows_command(
         config.as_ref(),
         config_abs.as_deref(),
         elevated_child,
+        expected_rules,
     ) {
         eprintln!("Error: {problem}");
         std::process::exit(1);

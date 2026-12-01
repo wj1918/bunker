@@ -264,6 +264,26 @@ fn netsh_add_command(rule: &RuleSpec) -> String {
     netsh_add_command_named(rule, rule.name)
 }
 
+/// The ids of `rules`, as one argument for the elevated relaunch. The child
+/// reads the config again after the UAC prompt, and refuses to act when it
+/// no longer gives the rules the user asked for.
+fn plan_id(rules: &[RuleSpec]) -> String {
+    rules.iter().map(fingerprint).collect::<Vec<_>>().join(",")
+}
+
+/// In the elevated child: refuse unless the config, read again after the UAC
+/// prompt, gives the rules the parent planned. The config file can change
+/// while the prompt is open, and the user approved what the parent showed.
+fn check_plan(rules: &[RuleSpec], expected: Option<&str>) -> Result<(), String> {
+    match expected {
+        Some(expected) if expected == plan_id(rules) => Ok(()),
+        Some(_) => Err("the config file changed while the UAC prompt was open; \
+             no rules changed. Run the command again."
+            .to_string()),
+        None => Err("--expect-rules is missing; no rules changed".to_string()),
+    }
+}
+
 /// The `netsh` command line that creates `rule` under the name `name`.
 fn netsh_add_command_named(rule: &RuleSpec, name: &str) -> String {
     format!(
@@ -858,11 +878,14 @@ fn print_status(rules: &[RuleSpec], program: &str) -> bool {
 /// path it was loaded from, passed on to the elevated relaunch: that process
 /// may run as a different user, with a different home directory.
 /// `elevated_child` marks the relaunched process, which must not prompt again.
+/// `expected_plan` is what the process that asked for elevation passed in
+/// `--expect-rules`: the rules it planned from the config.
 pub fn run(
     action: Action,
     config: Option<&Config>,
     config_path: Option<&str>,
     elevated_child: bool,
+    expected_plan: Option<&str>,
 ) -> Result<(), String> {
     let program = resolved_exe_path().map_err(|e| format!("cannot find own path: {e}"))?;
     let rules = config.map(|c| plan_rules(c, &program));
@@ -891,7 +914,13 @@ pub fn run(
 
     if is_elevated() {
         match action {
-            Action::Add => apply_add(rules.as_deref().ok_or("no config loaded")?)?,
+            Action::Add => {
+                let rules = rules.as_deref().ok_or("no config loaded")?;
+                if elevated_child {
+                    check_plan(rules, expected_plan)?;
+                }
+                apply_add(rules)?
+            }
             Action::Remove => remove_all(),
             Action::RemoveOthers => delete_others(&program),
             Action::Status => unreachable!(),
@@ -902,6 +931,9 @@ pub fn run(
         let mut params = format!("--firewall {} --elevated", action.as_str());
         if let Some(path) = config_path {
             params.push_str(&format!(" -c \"{path}\""));
+        }
+        if let Some(rules) = rules.as_deref().filter(|_| action == Action::Add) {
+            params.push_str(&format!(" --expect-rules {}", plan_id(rules)));
         }
         eprintln!("Administrator rights are needed; approve the UAC prompt.");
         match run_elevated(&params)? {
@@ -1176,6 +1208,27 @@ dns:
         assert_eq!(normalize_entry("10.0.0.0/33"), None);
         assert_eq!(normalize_entry("10.0.0.0/-1"), None);
         assert_eq!(normalize_entry("nonsense"), None);
+    }
+
+    #[test]
+    fn elevated_child_refuses_a_changed_config() {
+        let rules = plan_rules(&lan_config(), EXE);
+        let id = plan_id(&rules);
+        assert_eq!(id.split(',').count(), rules.len());
+        assert!(check_plan(&rules, Some(&id)).is_ok());
+
+        // The config gained an allowlist entry while the prompt was open.
+        let mut changed = lan_config();
+        changed
+            .proxy
+            .security
+            .allowed_source_ips
+            .push("0.0.0.0/0".to_string());
+        let changed = plan_rules(&changed, EXE);
+        assert!(check_plan(&changed, Some(&id)).is_err());
+        // Fewer rules (DNS turned off) is a change too.
+        assert!(check_plan(&rules[..1], Some(&id)).is_err());
+        assert!(check_plan(&rules, None).is_err());
     }
 
     #[test]
