@@ -58,7 +58,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
 /// How the breaker is timed. Fixed in production; tests shorten it.
 #[derive(Debug, Clone, Copy)]
@@ -342,7 +342,6 @@ impl Breaker {
         }
         self.socket_generation.fetch_add(1, Ordering::Relaxed);
         self.checker.drop_sockets();
-        debug!("DNS upstream sockets will be replaced");
     }
 
     /// The lock is held only to read or update a few fields, never across a
