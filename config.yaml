@@ -91,7 +91,10 @@ dns:
   listen: "127.0.0.1:53"
 
   # Upstreams (tried in order). The `upstream` field below (singular) is
-  # prepended to this list for backward compatibility.
+  # prepended to this list for backward compatibility. With no upstreams at
+  # all, A/AAAA queries are answered by this machine's own resolver, and
+  # names only this machine can resolve (localhost, its own name,
+  # single-label and .local names) are refused.
   upstreams:
     - "8.8.8.8:53"
     - "1.1.1.1:53"

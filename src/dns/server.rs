@@ -3,10 +3,11 @@
 use crate::config::{DnsCacheConfig, DnsFailoverConfig, DnsSecurityConfig, LoggingConfig};
 use crate::dns::breaker::Breaker;
 use crate::dns::cache::{cacheable_ttl, CacheKey, DnsCache};
+use crate::dns::os;
 use crate::dns::resolver::{DnsResolver, UdpDnsResolver};
 use crate::dns::validation::{create_dns_error_response, validate_dns_query};
 use crate::dns::wire::{
-    answer_for, builder, fit_for_udp, DnsQuery, DnsResponse, RecordType, ResponseCode,
+    answer_for, builder, extract_ips, fit_for_udp, DnsQuery, DnsResponse, RecordType, ResponseCode,
 };
 use crate::error::DnsError;
 use crate::security::{is_source_ip_allowed, DnsRateLimiter};
@@ -779,6 +780,11 @@ pub async fn try_upstreams_with_resolver<R: DnsResolver>(
 /// thin getaddrinfo wrapper, not a full forwarder, so types the OS resolver
 /// can't satisfy (MX, TXT, PTR, …) get an honest "not implemented" rather
 /// than a fabricated empty answer.
+///
+/// Names only this machine can resolve (`localhost`, its own name, names
+/// asked of the local network) are refused; see `os::lookup_for_clients`. A
+/// lookup that fails for want of a network or time gets SERVFAIL, and only
+/// a definite "no such name" NXDOMAIN.
 pub async fn handle_dns_query_os(
     query_buf: &[u8],
     client: SocketAddr,
@@ -787,6 +793,32 @@ pub async fn handle_dns_query_os(
     min_ttl_seconds: u32,
     enable_logging: bool,
 ) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
+    handle_dns_query_os_with(
+        query_buf,
+        client,
+        security,
+        cache,
+        min_ttl_seconds,
+        enable_logging,
+        |name| async move { os::lookup_for_clients(&name).await },
+    )
+    .await
+}
+
+/// `handle_dns_query_os` with the lookup given (tests use a stand-in).
+async fn handle_dns_query_os_with<F, Fut>(
+    query_buf: &[u8],
+    client: SocketAddr,
+    security: &DnsSecurityConfig,
+    cache: Arc<Mutex<DnsCache>>,
+    min_ttl_seconds: u32,
+    enable_logging: bool,
+    lookup: F,
+) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<IpAddr>, os::LookupError>>,
+{
     let query = match DnsQuery::parse(query_buf) {
         Ok(q) => q,
         Err(e) => {
@@ -827,6 +859,20 @@ pub async fn handle_dns_query_os(
             .ok_or_else(|| "Failed to create NOTIMP response".into());
     }
 
+    // Names that only mean something on this machine. Checked before the
+    // cache, which the proxy's own lookups (not limited this way) fill too.
+    let refuse = |why: &str| -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
+        if enable_logging {
+            debug!(name = %crate::helpers::Escaped(&query_name), client = %client, reason = why,
+                   "DNS query refused (os-resolver mode)");
+        }
+        create_dns_error_response(query_buf, ResponseCode::Refused)
+            .ok_or_else(|| "Failed to create REFUSED response".into())
+    };
+    if let Some(why) = os::refused_name(&query_name) {
+        return refuse(why);
+    }
+
     // Cache check — uses the same shared Arc<Mutex<DnsCache>> the proxy's
     // DnsClient::Os also writes to, so a proxy lookup warms the LAN-side
     // response and vice versa.
@@ -834,6 +880,9 @@ pub async fn handle_dns_query_os(
     if let Some(key) = &key {
         let cached = cache.lock().await.get(key);
         if let Some(cached) = cached {
+            if os::points_at_this_machine(&extract_ips(&cached, query_type)) {
+                return refuse("resolves to this machine");
+            }
             if enable_logging {
                 debug!(name = %crate::helpers::Escaped(&query_name), qtype = %query_type, client = %client,
                        "DNS cache hit (os-resolver mode)");
@@ -842,22 +891,19 @@ pub async fn handle_dns_query_os(
         }
     }
 
-    // getaddrinfo. Strip the trailing dot DnsQuery::parse adds — `lookup_host`
-    // is happy without it and the OS expects bare hostnames.
-    let bare_name = query_name.trim_end_matches('.');
-    let resolve_result = tokio::net::lookup_host((bare_name, 0)).await;
-    let ips: Vec<IpAddr> = match resolve_result {
-        Ok(iter) => iter.map(|sa| sa.ip()).collect(),
+    let ips: Vec<IpAddr> = match lookup(query_name.clone()).await {
+        Ok(ips) => ips,
+        Err(os::LookupError::Refused(why)) => return refuse(why),
         Err(e) => {
-            // Resolution failure → NXDOMAIN. Serve-stale takes priority if
-            // the operator has a stale entry from before the failure.
             if enable_logging {
-                warn!(name = %crate::helpers::Escaped(&query_name), client = %client, error = %e,
-                      "DNS os-resolver lookup failed");
+                debug!(name = %crate::helpers::Escaped(&query_name), client = %client, error = %e,
+                       "DNS os-resolver lookup failed");
             }
-            let stale = match &key {
-                Some(key) => cache.lock().await.get_stale(key),
-                None => None,
+            // Serve-stale takes priority if there is an entry from before
+            // the failure — but not over a definite "no such name".
+            let stale = match (&key, &e) {
+                (Some(key), os::LookupError::Failed(_)) => cache.lock().await.get_stale(key),
+                _ => None,
             };
             if let Some(stale) = stale {
                 if enable_logging {
@@ -866,8 +912,15 @@ pub async fn handle_dns_query_os(
                 }
                 return Ok(answer_for(query_buf, &stale));
             }
-            return create_dns_error_response(query_buf, ResponseCode::NxDomain)
-                .ok_or_else(|| "Failed to create NXDOMAIN response".into());
+            // Only "no such name" is NXDOMAIN. A lookup that failed (no
+            // network, timed out, too many at once) may work next time,
+            // and NXDOMAIN would tell the client the name does not exist.
+            let rcode = match e {
+                os::LookupError::NotFound => ResponseCode::NxDomain,
+                _ => ResponseCode::ServFail,
+            };
+            return create_dns_error_response(query_buf, rcode)
+                .ok_or_else(|| "Failed to create error response".into());
         }
     };
 
@@ -1711,26 +1764,87 @@ mod tests {
 
     // ==================== handle_dns_query_os tests ====================
 
-    #[tokio::test]
-    async fn os_handler_resolves_localhost_a() {
-        // `localhost` is always resolvable to 127.0.0.1 / ::1 on any reasonable
-        // host, so this exercises the success path end-to-end.
-        let query = build_dns_query("localhost", RecordType::A, 0x4001);
-        let cache = Arc::new(Mutex::new(DnsCache::new(test_cache_config())));
-        let security = test_security_config();
-        let client: SocketAddr = "127.0.0.1:1234".parse().unwrap();
+    /// `handle_dns_query_os` with a stand-in for getaddrinfo.
+    async fn os_query(
+        name: &str,
+        cache: &Arc<Mutex<DnsCache>>,
+        answer: Result<Vec<IpAddr>, os::LookupError>,
+    ) -> Vec<u8> {
+        let query = build_dns_query(name, RecordType::A, 0x4001);
+        let client: SocketAddr = "192.168.1.100:1234".parse().unwrap();
+        handle_dns_query_os_with(
+            &query,
+            client,
+            &test_security_config(),
+            Arc::clone(cache),
+            60,
+            false,
+            |_| async move { answer },
+        )
+        .await
+        .unwrap()
+    }
 
-        let result = handle_dns_query_os(&query, client, &security, cache, 60, false).await;
-        assert!(result.is_ok());
-        let resp_bytes = result.unwrap();
-        let resp = DnsResponse::parse(&resp_bytes).unwrap();
-        assert_eq!(resp.response_code(), ResponseCode::NoError);
-        assert!(
-            resp.answer_count() >= 1,
-            "localhost should have at least one A"
+    fn rcode_of(reply: &[u8]) -> ResponseCode {
+        DnsResponse::parse(reply).unwrap().response_code()
+    }
+
+    #[tokio::test]
+    async fn os_handler_answers_from_the_lookup() {
+        let cache = Arc::new(Mutex::new(DnsCache::new(test_cache_config())));
+        let ip: IpAddr = "192.0.2.10".parse().unwrap();
+        let reply = os_query("www.example.com", &cache, Ok(vec![ip])).await;
+        assert_eq!(rcode_of(&reply), ResponseCode::NoError);
+        assert_eq!(
+            crate::dns::wire::extract_ips(&reply, RecordType::A),
+            vec![ip]
         );
-        let ips = crate::dns::wire::extract_ips(&resp_bytes, RecordType::A);
-        assert!(ips.contains(&IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)));
+        // And from the cache next time.
+        let again = os_query("www.example.com", &cache, Err(os::LookupError::NotFound)).await;
+        assert_eq!(
+            crate::dns::wire::extract_ips(&again, RecordType::A),
+            vec![ip]
+        );
+    }
+
+    /// Regression: LAN clients got `localhost`, the machine's own name and
+    /// addresses, and names any host on the local network could answer.
+    #[tokio::test]
+    async fn os_handler_refuses_names_only_this_machine_can_resolve() {
+        let cache = Arc::new(Mutex::new(DnsCache::new(test_cache_config())));
+        let loopback = Ok(vec![IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)]);
+        for name in ["localhost", "desktop-1234", "10.1.2.3", "printer.local"] {
+            let reply = os_query(name, &cache, loopback.clone()).await;
+            assert_eq!(rcode_of(&reply), ResponseCode::Refused, "{name}");
+        }
+        // Answers that point back at this machine, fresh or cached (the
+        // proxy's own lookups fill the same cache).
+        let reply = os_query(
+            "me.example",
+            &cache,
+            Err(os::LookupError::Refused("resolves to this machine")),
+        )
+        .await;
+        assert_eq!(rcode_of(&reply), ResponseCode::Refused);
+        crate::dns::os_resolve_store_for_tests(&cache, "mine.example", "127.0.0.1").await;
+        let reply = os_query("mine.example", &cache, Ok(vec![])).await;
+        assert_eq!(rcode_of(&reply), ResponseCode::Refused);
+    }
+
+    /// Regression: every failed lookup was answered NXDOMAIN ("no such
+    /// name"), even when it failed for want of a network or of time.
+    #[tokio::test]
+    async fn os_handler_answers_servfail_when_a_lookup_fails() {
+        let cache = Arc::new(Mutex::new(DnsCache::new(test_cache_config())));
+        let reply = os_query(
+            "www.example.com",
+            &cache,
+            Err(os::LookupError::Failed("timed out".into())),
+        )
+        .await;
+        assert_eq!(rcode_of(&reply), ResponseCode::ServFail);
+        let reply = os_query("gone.example.com", &cache, Err(os::LookupError::NotFound)).await;
+        assert_eq!(rcode_of(&reply), ResponseCode::NxDomain);
     }
 
     #[tokio::test]
@@ -1780,34 +1894,15 @@ mod tests {
 
     #[tokio::test]
     async fn os_handler_caches_response() {
-        let query = build_dns_query("localhost", RecordType::A, 0x4005);
         let cache = Arc::new(Mutex::new(DnsCache::new(test_cache_config())));
-        let security = test_security_config();
-        let client: SocketAddr = "127.0.0.1:1234".parse().unwrap();
-
-        // First call populates the cache.
-        let first = handle_dns_query_os(&query, client, &security, Arc::clone(&cache), 60, false)
-            .await
-            .unwrap();
-
-        // Cache entry should now exist for ("localhost.", A).
+        let ip: IpAddr = "192.0.2.11".parse().unwrap();
+        os_query("cached.example.com", &cache, Ok(vec![ip])).await;
         let mut guard = cache.lock().await;
-        let cached = guard.get(&CacheKey::for_host("localhost.", RecordType::A).unwrap());
+        let cached = guard.get(&CacheKey::for_host("cached.example.com.", RecordType::A).unwrap());
         assert!(
             cached.is_some(),
             "first os_handler call should populate the cache"
         );
-        drop(guard);
-
-        // Second call returns the same bytes (modulo possible re-resolution
-        // path; cache hit is the expected fast path).
-        let second = handle_dns_query_os(&query, client, &security, cache, 60, false)
-            .await
-            .unwrap();
-        // Both responses should parse to the same answer count.
-        let r1 = DnsResponse::parse(&first).unwrap();
-        let r2 = DnsResponse::parse(&second).unwrap();
-        assert_eq!(r1.answer_count(), r2.answer_count());
     }
 
     #[tokio::test]

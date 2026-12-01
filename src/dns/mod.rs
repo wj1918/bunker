@@ -3,6 +3,7 @@
 mod breaker;
 mod cache;
 mod client;
+mod os;
 mod resolver;
 mod server;
 mod validation;
@@ -21,7 +22,8 @@ use tokio::sync::Mutex;
 use wire::{builder, extract_ips, RecordType};
 
 /// Resolve a hostname to a list of IPs via the OS resolver (getaddrinfo on a
-/// tokio blocking worker). When `cache` is `Some`, results are cached under
+/// tokio blocking worker, bounded in time and number: see `os`). When
+/// `cache` is `Some`, results are cached under
 /// `(host, A)` and `(host, AAAA)` using the same wire format the DNS server
 /// uses — entries written here are interchangeable with entries written by
 /// the upstream-forwarding path, so a Mode 1 ↔ Mode 2 mode switch (if it
@@ -50,11 +52,11 @@ pub async fn os_resolve(
         }
     }
 
-    // 2. Fresh OS lookup (returns mixed v4 + v6).
-    let mut ips: Vec<IpAddr> = tokio::net::lookup_host((host, 0))
-        .await?
-        .map(|sa| sa.ip())
-        .collect();
+    // 2. Fresh OS lookup (returns mixed v4 + v6), with a time limit and a
+    //    limit on lookups at once (see `os`).
+    let mut ips: Vec<IpAddr> = os::lookup(host)
+        .await
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
 
     // 3. Sort v4-first so the result is deterministic across the
     //    OS-lookup path and the cache-hit path (cache walks A then AAAA).
@@ -119,6 +121,12 @@ async fn cache_store_ips(host: &str, ips: &[IpAddr], cache_arc: &Arc<Mutex<DnsCa
     let mut cache = cache_arc.lock().await;
     cache.put(a_key, a_response, 0);
     cache.put(aaaa_key, aaaa_response, 0);
+}
+
+/// Store `ip` for `host` as `os_resolve` would (test only).
+#[cfg(test)]
+pub(crate) async fn os_resolve_store_for_tests(cache: &Arc<Mutex<DnsCache>>, host: &str, ip: &str) {
+    cache_store_ips(host, &[ip.parse().unwrap()], cache).await;
 }
 
 #[cfg(test)]
