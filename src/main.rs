@@ -366,6 +366,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         dns_breaker = Some(dns::Breaker::new(
             upstream_addrs.clone(),
             dns_config.security.clone(),
+            std::time::Duration::from_millis(dns_config.failover.timeout_ms),
+            // The same runtime lookups are handed to from non-tokio threads:
+            // it lives as long as the process, unlike a connection's.
+            tokio::runtime::Handle::current(),
         ));
         DnsClient::new_upstream(
             Arc::clone(&bunker_cache),

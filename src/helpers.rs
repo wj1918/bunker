@@ -6,6 +6,26 @@ use socket2::{SockRef, TcpKeepalive};
 use std::time::Duration;
 use tokio::net::TcpStream;
 
+/// Displays a string from the network with its control characters escaped,
+/// for logging it. A DNS name may legally contain any byte, a newline
+/// included; written to a text log as it is, it can start a forged log line.
+/// Everything else is shown unchanged, so ordinary names read the same.
+pub struct Escaped<'a>(pub &'a str);
+
+impl std::fmt::Display for Escaped<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use std::fmt::Write;
+        for c in self.0.chars() {
+            if c.is_control() {
+                write!(f, "{}", c.escape_default())?;
+            } else {
+                f.write_char(c)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Apply TCP keep-alive settings to a socket
 pub fn apply_tcp_keepalive(stream: &TcpStream, config: &TcpKeepaliveConfig) -> std::io::Result<()> {
     apply_tcp_keepalive_to(SockRef::from(stream), config)

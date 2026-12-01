@@ -525,7 +525,7 @@ pub async fn handle_dns_query<R: DnsResolver>(
         debug!(
             id = id,
             client = %client,
-            name = %query_name,
+            name = %crate::helpers::Escaped(&query_name),
             qtype = %query_type,
             "DNS query"
         );
@@ -551,7 +551,7 @@ pub async fn handle_dns_query<R: DnsResolver>(
         if let Some(cached_response) = cache_guard.get(&query_name, query_type, id) {
             if enable_logging {
                 debug!(
-                    name = %query_name,
+                    name = %crate::helpers::Escaped(&query_name),
                     qtype = %query_type,
                     client = %client,
                     "DNS cache hit"
@@ -567,7 +567,7 @@ pub async fn handle_dns_query<R: DnsResolver>(
     if enable_logging {
         // What happens next is logged by whoever does it: "DNS trying
         // upstream" per upstream asked, or "failed fast" when none is.
-        debug!(name = %query_name, qtype = %query_type, "DNS cache miss");
+        debug!(name = %crate::helpers::Escaped(&query_name), qtype = %query_type, "DNS cache miss");
     }
 
     // Use the generic resolver for failover
@@ -611,7 +611,7 @@ pub async fn handle_dns_query<R: DnsResolver>(
                     );
                     if enable_logging {
                         debug!(
-                            name = %query_name,
+                            name = %crate::helpers::Escaped(&query_name),
                             qtype = %query_type,
                             ttl = min_ttl,
                             "DNS cached"
@@ -633,13 +633,13 @@ pub async fn handle_dns_query<R: DnsResolver>(
                 if let Some(stale_response) = cache_guard.get_stale(&query_name, query_type, id) {
                     if enable_logging && not_asked {
                         debug!(
-                            name = %query_name,
+                            name = %crate::helpers::Escaped(&query_name),
                             qtype = %query_type,
                             "DNS serving stale cache (upstreams not answering)"
                         );
                     } else if enable_logging {
                         warn!(
-                            name = %query_name,
+                            name = %crate::helpers::Escaped(&query_name),
                             qtype = %query_type,
                             "DNS serving stale cache (upstreams failed)"
                         );
@@ -724,7 +724,7 @@ pub async fn handle_dns_query_os(
     let query_type = query.query_type();
 
     if enable_logging {
-        debug!(id = id, client = %client, name = %query_name, qtype = %query_type,
+        debug!(id = id, client = %client, name = %crate::helpers::Escaped(&query_name), qtype = %query_type,
                "DNS query (os-resolver mode)");
     }
 
@@ -755,7 +755,7 @@ pub async fn handle_dns_query_os(
         let cache_guard = cache.lock().await;
         if let Some(cached) = cache_guard.get(&query_name, query_type, id) {
             if enable_logging {
-                debug!(name = %query_name, qtype = %query_type, client = %client,
+                debug!(name = %crate::helpers::Escaped(&query_name), qtype = %query_type, client = %client,
                        "DNS cache hit (os-resolver mode)");
             }
             return Ok(cached);
@@ -772,13 +772,13 @@ pub async fn handle_dns_query_os(
             // Resolution failure → NXDOMAIN. Serve-stale takes priority if
             // the operator has a stale entry from before the failure.
             if enable_logging {
-                warn!(name = %query_name, client = %client, error = %e,
+                warn!(name = %crate::helpers::Escaped(&query_name), client = %client, error = %e,
                       "DNS os-resolver lookup failed");
             }
             let cache_guard = cache.lock().await;
             if let Some(stale) = cache_guard.get_stale(&query_name, query_type, id) {
                 if enable_logging {
-                    warn!(name = %query_name, qtype = %query_type,
+                    warn!(name = %crate::helpers::Escaped(&query_name), qtype = %query_type,
                           "DNS serving stale cache (os-resolver lookup failed)");
                 }
                 return Ok(stale);
@@ -796,7 +796,7 @@ pub async fn handle_dns_query_os(
 
     if enable_logging {
         let count = response.len();
-        debug!(name = %query_name, qtype = %query_type, bytes = count,
+        debug!(name = %crate::helpers::Escaped(&query_name), qtype = %query_type, bytes = count,
                "DNS os-resolver response built");
     }
 

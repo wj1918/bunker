@@ -507,7 +507,16 @@ pub async fn handle_dns_query_with_resolver<R: DnsResolver>(
     let permit = breaker.before_lookup();
     if permit == Permit::FailFast {
         if enable_logging {
-            debug!("DNS lookup failed fast: upstreams not answering");
+            // A lookup for a host is usually an A and an AAAA query at once;
+            // without these the two lines look like one logged twice.
+            match DnsQuery::parse(query_buf) {
+                Ok(query) => debug!(
+                    name = %crate::helpers::Escaped(query.name()),
+                    qtype = %query.query_type(),
+                    "DNS lookup failed fast: upstreams not answering"
+                ),
+                Err(_) => debug!("DNS lookup failed fast: upstreams not answering"),
+            }
         }
         crate::platform::outbound_block::upstream_failed();
         return Err(DnsError::UpstreamsNotAnswering);

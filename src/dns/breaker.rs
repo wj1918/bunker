@@ -306,17 +306,52 @@ pub struct Breaker {
     /// Raised when the upstream sockets are to be replaced. A resolver that
     /// finds it has moved since it opened its sockets opens new ones.
     socket_generation: AtomicU64,
+    /// Where the check task runs. `None`: on whichever runtime the lookup
+    /// that raised suspicion was on.
+    runtime: Option<tokio::runtime::Handle>,
 }
 
 impl Breaker {
-    pub fn new(upstreams: Vec<SocketAddr>, security: DnsSecurityConfig) -> Arc<Self> {
-        Self::with_timing(upstreams, security, Timing::default())
+    /// The breaker for `upstreams`.
+    ///
+    /// `lookup_timeout` is how long a lookup waits on one upstream
+    /// (`dns.failover.timeout_ms`). The check waits at least as long: on a
+    /// slow link where answers take longer than the check's own 2s, a
+    /// shorter check would fail while lookups succeed, and the breaker would
+    /// stay open well past the outage.
+    ///
+    /// `runtime` is where the check task runs: the long-lived DNS runtime,
+    /// rather than whatever runtime the lookup that raised suspicion was on
+    /// (a proxy worker's, typically).
+    pub fn new(
+        upstreams: Vec<SocketAddr>,
+        security: DnsSecurityConfig,
+        lookup_timeout: Duration,
+        runtime: tokio::runtime::Handle,
+    ) -> Arc<Self> {
+        let defaults = Timing::default();
+        let timing = Timing {
+            check_timeout: defaults.check_timeout.max(lookup_timeout),
+            ..defaults
+        };
+        Self::build(upstreams, security, timing, Some(runtime))
     }
 
+    /// With timings of the caller's choosing, for tests.
+    #[cfg(test)]
     pub fn with_timing(
         upstreams: Vec<SocketAddr>,
         security: DnsSecurityConfig,
         timing: Timing,
+    ) -> Arc<Self> {
+        Self::build(upstreams, security, timing, None)
+    }
+
+    fn build(
+        upstreams: Vec<SocketAddr>,
+        security: DnsSecurityConfig,
+        timing: Timing,
+        runtime: Option<tokio::runtime::Handle>,
     ) -> Arc<Self> {
         Arc::new(Breaker {
             state: Mutex::new(State::new(timing)),
@@ -324,7 +359,14 @@ impl Breaker {
             checker: UdpDnsResolver::new(security),
             check_timeout: timing.check_timeout,
             socket_generation: AtomicU64::new(0),
+            runtime,
         })
+    }
+
+    /// How long a check query may wait for an answer.
+    #[cfg(test)]
+    fn check_timeout(&self) -> Duration {
+        self.check_timeout
     }
 
     /// Which generation of upstream sockets is current. A resolver compares
@@ -368,13 +410,19 @@ impl Breaker {
         match outcome {
             Outcome::Nothing => {}
             Outcome::Recovered => announce_recovery(),
-            Outcome::StartCheck(epoch) => match tokio::runtime::Handle::try_current() {
-                Ok(runtime) => {
-                    runtime.spawn(Arc::clone(self).run_checks(epoch));
+            Outcome::StartCheck(epoch) => {
+                let runtime = self
+                    .runtime
+                    .clone()
+                    .or_else(|| tokio::runtime::Handle::try_current().ok());
+                match runtime {
+                    Some(runtime) => {
+                        runtime.spawn(Arc::clone(self).run_checks(epoch));
+                    }
+                    // Nowhere to run the check: behave as if there were no breaker.
+                    None => self.state().abandon_check(epoch),
                 }
-                // Nowhere to run the check: behave as if there were no breaker.
-                Err(_) => self.state().abandon_check(epoch),
-            },
+            }
         }
     }
 
@@ -1233,6 +1281,68 @@ mod tests {
         settle(700).await; // past the time the task wakes
         assert_eq!(lookups.breaker.socket_generation(), generation);
         assert_eq!(silent.received.load(Ordering::SeqCst), checks);
+    }
+
+    #[tokio::test]
+    async fn the_check_waits_at_least_as_long_as_a_lookup() {
+        let up = vec!["127.0.0.1:1".parse().unwrap()];
+        let runtime = tokio::runtime::Handle::current();
+        let quick = Breaker::new(
+            up.clone(),
+            Default::default(),
+            Duration::from_millis(500),
+            runtime.clone(),
+        );
+        assert_eq!(quick.check_timeout(), Duration::from_secs(2));
+        let slow = Breaker::new(up, Default::default(), Duration::from_secs(5), runtime);
+        assert_eq!(slow.check_timeout(), Duration::from_secs(5));
+    }
+
+    #[test]
+    fn the_check_runs_on_the_runtime_it_was_given() {
+        // The lookup that raises suspicion runs on a runtime of its own (as a
+        // proxy worker's would); the check must run on the breaker's, and
+        // keep running after the lookup's runtime has finished.
+        let home = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let silent = home.block_on(upstream(false));
+        let breaker = Breaker::build(
+            vec![silent.addr],
+            Default::default(),
+            fast(5_000),
+            Some(home.handle().clone()),
+        );
+
+        let worker = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        worker.block_on(async {
+            for _ in 0..3 {
+                breaker.after_lookup(Permit::Proceed, false);
+            }
+        });
+        drop(worker);
+
+        home.block_on(settle(400));
+        assert!(breaker.is_open(), "the check ran and failed");
+        assert_eq!(silent.received.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn escaped_names_cannot_start_a_log_line() {
+        use crate::helpers::Escaped;
+        let forged = "x\n1999-01-01T00:00:00Z  INFO FAKE.com.";
+        let shown = Escaped(forged).to_string();
+        assert!(!shown.contains('\n'));
+        assert_eq!(shown, "x\\n1999-01-01T00:00:00Z  INFO FAKE.com.");
+        assert_eq!(Escaped("\u{1b}[31mred\r").to_string(), "\\u{1b}[31mred\\r");
+        // Ordinary names, international ones included, are unchanged.
+        assert_eq!(Escaped("example.com.").to_string(), "example.com.");
+        assert_eq!(Escaped("bücher.example.").to_string(), "bücher.example.");
     }
 
     #[test]
