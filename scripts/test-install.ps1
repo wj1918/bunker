@@ -1,5 +1,15 @@
 # Verify Bunker install paths: Scoop, winget, GitHub Releases zip, Scoop-Extras submission dry-run
-# Run: powershell -ExecutionPolicy Bypass -File scripts\test-install.ps1
+# Run: powershell -ExecutionPolicy Bypass -File scripts\test-install.ps1 [-SyncFork]
+#
+# It uninstalls and reinstalls Bunker through Scoop and winget. Everything
+# else it touches is put back: the HKCU Run value "Bunker", the user config,
+# and bucket\bunker.json. The release zip goes to a temporary folder.
+#
+# -SyncFork  also force-syncs the wj1918/Extras fork with upstream
+#            (`gh repo sync --force`), which discards anything on the fork's
+#            default branch that upstream does not have. Off by default.
+
+param([switch]$SyncFork)
 
 $ErrorActionPreference = "Continue"
 $failed = 0
@@ -41,6 +51,23 @@ function Backup-UserConfig {
     } finally {
         if (Test-Path $cfg) { Remove-Item $cfg -Force }
         if ($hadBackup -and (Test-Path $backup)) { Move-Item $backup $cfg -Force }
+    }
+}
+
+# Keep the real startup entry: the --install / --uninstall tests below
+# overwrite it and then delete it.
+$runKey = "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run"
+function Backup-RunValue {
+    param([scriptblock]$Block)
+    $saved = (Get-ItemProperty $runKey -Name "Bunker" -ErrorAction SilentlyContinue).Bunker
+    try {
+        & $Block
+    } finally {
+        if ($null -ne $saved) {
+            Set-ItemProperty $runKey -Name "Bunker" -Value $saved
+        } else {
+            Remove-ItemProperty $runKey -Name "Bunker" -ErrorAction SilentlyContinue
+        }
     }
 }
 
@@ -134,33 +161,35 @@ Test-Step "Config auto-detection from user dir" {
     }
 }
 
-Test-Step "bunker --install from temp dir" {
-    $testDir = Join-Path $env:TEMP "bunker-test-$(Get-Random)"
-    New-Item -ItemType Directory -Path $testDir | Out-Null
-    Push-Location $testDir
-    try {
-        $output = Invoke-Cmd "bunker --install"
-        if ($output -notmatch "added to Windows startup") { throw "Install failed: $output" }
-        $reg = Get-ItemProperty "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run" -Name "Bunker" -ErrorAction Stop
-        $val = $reg.Bunker
-        $prefix = (scoop prefix bunker).Trim()
-        if ($val -notmatch [regex]::Escape($prefix)) {
-            throw "Registry should use app dir ($prefix), got: $val"
+Backup-RunValue {
+    Test-Step "bunker --install from temp dir" {
+        $testDir = Join-Path $env:TEMP "bunker-test-$(Get-Random)"
+        New-Item -ItemType Directory -Path $testDir | Out-Null
+        Push-Location $testDir
+        try {
+            $output = Invoke-Cmd "bunker --install"
+            if ($output -notmatch "added to Windows startup") { throw "Install failed: $output" }
+            $reg = Get-ItemProperty $runKey -Name "Bunker" -ErrorAction Stop
+            $val = $reg.Bunker
+            $prefix = (scoop prefix bunker).Trim()
+            if ($val -notmatch [regex]::Escape($prefix)) {
+                throw "Registry should use app dir ($prefix), got: $val"
+            }
+        } finally {
+            Pop-Location
+            Remove-Item -Recurse -Force $testDir 2>$null
         }
-    } finally {
-        Pop-Location
-        Remove-Item -Recurse -Force $testDir 2>$null
     }
-}
 
-Test-Step "bunker --uninstall" {
-    $output = Invoke-Cmd "bunker --uninstall"
-    if ($output -notmatch "removed from Windows startup") { throw "Uninstall failed: $output" }
-    try {
-        Get-ItemProperty "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run" -Name "Bunker" -ErrorAction Stop
-        throw "Registry entry still exists after uninstall"
-    } catch [System.Management.Automation.PSArgumentException] {
-        # Expected - key doesn't exist
+    Test-Step "bunker --uninstall" {
+        $output = Invoke-Cmd "bunker --uninstall"
+        if ($output -notmatch "removed from Windows startup") { throw "Uninstall failed: $output" }
+        try {
+            Get-ItemProperty $runKey -Name "Bunker" -ErrorAction Stop
+            throw "Registry entry still exists after uninstall"
+        } catch [System.Management.Automation.PSArgumentException] {
+            # Expected - key doesn't exist
+        }
     }
 }
 
@@ -226,11 +255,19 @@ Test-Step "Checkver detects version" {
 
 Test-Step "Autoupdate computes hash" {
     $scoopDir = (scoop prefix scoop).Trim()
-    $output = Invoke-Cmd "powershell -ExecutionPolicy Bypass -File `"$scoopDir\bin\checkver.ps1`" bunker -Dir `"$PSScriptRoot\..\bucket`" -ForceUpdate"
+    # -ForceUpdate rewrites the manifest it checks, so give it a copy.
+    $bucketCopy = Join-Path $env:TEMP "bunker-bucket-$(Get-Random)"
+    New-Item -ItemType Directory -Path $bucketCopy | Out-Null
+    Copy-Item "$PSScriptRoot\..\bucket\bunker.json" "$bucketCopy\bunker.json"
+    try {
+        $output = Invoke-Cmd "powershell -ExecutionPolicy Bypass -File `"$scoopDir\bin\checkver.ps1`" bunker -Dir `"$bucketCopy`" -ForceUpdate"
+        $manifest = Get-Content "$bucketCopy\bunker.json" | ConvertFrom-Json
+    } finally {
+        Remove-Item -Recurse -Force $bucketCopy 2>$null
+    }
     if ($output -notmatch "Autoupdating bunker") { throw "Autoupdate did not trigger. Output: $output" }
     if ($output -notmatch "Found:.*using") { throw "Hash not computed. Output: $output" }
     # Verify the hash in updated manifest matches release
-    $manifest = Get-Content "$PSScriptRoot\..\bucket\bunker.json" | ConvertFrom-Json
     $manifestHash = $manifest.architecture.'64bit'.hash
     $release = (gh release view --json tagName --jq '.tagName' 2>$null).Trim()
     $sums = (gh release download $release --pattern "SHA256SUMS.txt" --output - 2>$null) | Out-String
@@ -310,8 +347,8 @@ Test-Step "Winget uninstall" {
 
 # --- Option C: GitHub Releases download ---
 Write-Host "`n=== Option C: GitHub Releases ===" -ForegroundColor Yellow
-$bunkerDir = "C:\Bunker"
-if (Test-Path $bunkerDir) { Remove-Item -Recurse -Force $bunkerDir }
+# A fresh temporary folder: never a real install, its config or its logs.
+$bunkerDir = Join-Path $env:TEMP "bunker-release-test-$(Get-Random)"
 
 Test-Step "Download release zip" {
     New-Item -ItemType Directory -Path $bunkerDir | Out-Null
@@ -370,9 +407,15 @@ if (Test-Path $bunkerDir) { Remove-Item -Recurse -Force $bunkerDir }
 # --- Option D: Scoop Extras workflow dry run ---
 Write-Host "`n=== Option D: Scoop Extras dry run ===" -ForegroundColor Yellow
 
-Test-Step "Sync fork with upstream" {
-    $output = Invoke-Cmd "gh repo sync wj1918/Extras --source ScoopInstaller/Extras --force"
-    if ($LASTEXITCODE -ne 0) { throw "Fork sync failed: $output" }
+# A force-sync changes the real fork, so it is not part of the dry run
+# unless asked for.
+if ($SyncFork) {
+    Test-Step "Sync fork with upstream" {
+        $output = Invoke-Cmd "gh repo sync wj1918/Extras --source ScoopInstaller/Extras --force"
+        if ($LASTEXITCODE -ne 0) { throw "Fork sync failed: $output" }
+    }
+} else {
+    Write-Host "Skipping fork sync (pass -SyncFork to run it)" -ForegroundColor Yellow
 }
 
 Test-Step "Clone fork" {
