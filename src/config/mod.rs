@@ -211,6 +211,24 @@ impl Config {
         for entry in &self.proxy.security.allowed_source_ips {
             check_allowlist_entry(entry)?;
         }
+        // Zero here does not mean "unlimited": max_requests 0 refused every
+        // connection, and window_seconds 0 or max_tracked_ips 0 left a limit
+        // that did nothing useful.
+        let rate = &self.proxy.security.rate_limit;
+        if rate.enabled {
+            for (name, value) in [
+                ("max_requests", u64::from(rate.max_requests)),
+                ("window_seconds", rate.window_seconds),
+                ("max_tracked_ips", rate.max_tracked_ips as u64),
+            ] {
+                if value == 0 {
+                    return Err(format!(
+                        "proxy.security.rate_limit.{name} must be at least 1 \
+                         (to turn rate limiting off, set rate_limit.enabled: false)"
+                    ));
+                }
+            }
+        }
         if let Some(dns) = self.dns.as_ref().filter(|d| d.enabled) {
             dns.listen
                 .parse::<std::net::SocketAddr>()
@@ -729,11 +747,18 @@ impl Default for SecurityConfig {
 pub struct RateLimitConfig {
     #[serde(default = "default_rate_limit_enabled")]
     pub enabled: bool,
+    /// New connections one client may open per `window_seconds`. Despite the
+    /// name it counts connections, not requests: the limit is checked when a
+    /// connection is accepted. The allowance refills steadily over the
+    /// window, so a client that used it all gets one connection back every
+    /// `window_seconds / max_requests` seconds.
     #[serde(default = "default_max_requests")]
     pub max_requests: u32,
     #[serde(default = "default_window_seconds")]
     pub window_seconds: u64,
-    /// Maximum number of IPs to track (prevents memory exhaustion attacks)
+    /// Maximum number of clients tracked at once (each takes a few dozen
+    /// bytes, so about 10 MB at the default 100,000). When full, clients
+    /// that used the least of their allowance are forgotten first.
     #[serde(default = "default_max_tracked_ips")]
     pub max_tracked_ips: usize,
     /// Use /64 subnet for IPv6 rate limiting (prevents bypass via address rotation)
@@ -2123,6 +2148,25 @@ app:
                 .is_ok()
         );
         assert!(Config::default_for_tests().validate().is_ok());
+    }
+
+    /// Regression: zeros were accepted. `max_requests: 0` refused every
+    /// connection; the others left a limit that did nothing useful.
+    #[test]
+    fn validate_rejects_zero_rate_limit_settings() {
+        let rate = |setting: &str| {
+            config_from(&format!(
+                "proxy:\n  security:\n    rate_limit:\n      {setting}\n"
+            ))
+            .validate()
+        };
+        for name in ["max_requests", "window_seconds", "max_tracked_ips"] {
+            let err = rate(&format!("{name}: 0")).unwrap_err();
+            assert!(err.contains(&format!("rate_limit.{name}")), "{err}");
+            assert!(rate(&format!("{name}: 1")).is_ok());
+            // Irrelevant while rate limiting is off.
+            assert!(rate(&format!("enabled: false\n      {name}: 0")).is_ok());
+        }
     }
 
     /// Regression: an empty prefix made log cleanup compress, and later

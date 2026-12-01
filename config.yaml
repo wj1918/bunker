@@ -60,11 +60,13 @@ proxy:
     client_idle_timeout_seconds: 120  # Max wait for the client mid-request/response (0 = disabled)
 
     # ---- rate limiting per source IP ----
+    # Counts new connections (not requests: one keep-alive connection carries
+    # up to max_requests_per_connection). The allowance refills steadily.
     rate_limit:
       enabled: true
-      max_requests: 1000              # Requests per window
-      window_seconds: 60              # Window length
-      max_tracked_ips: 100000         # Memory cap
+      max_requests: 1000              # New connections per window (at least 1)
+      window_seconds: 60              # Window length (at least 1)
+      max_tracked_ips: 100000         # Clients tracked at once (~10 MB at 100000)
       ipv6_subnet_rate_limit: true    # Aggregate IPv6 at /64 (prevents rotation bypass)
 
   # ---- upstream connection pool (HTTP/1.1 keep-alive) ----

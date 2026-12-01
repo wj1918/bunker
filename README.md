@@ -436,7 +436,7 @@ dig @192.168.1.1 google.com
 |---------|-------------|
 | SSRF Protection | Blocks requests to private IPs (127.x, 10.x, 172.16-31.x, 192.168.x, 169.254.x) |
 | DNS Rebinding Protection | Validates all resolved IPs before connecting |
-| Rate Limiting | Per-IP request limits with IPv6 /64 subnet support |
+| Rate Limiting | Per-IP limit on new connections (`rate_limit.max_requests` per `window_seconds`, refilling steadily), with IPv6 /64 subnet support |
 | Connection Limits | Configurable max concurrent connections |
 | IP Allowlist | Restrict proxy access to specific IPs/CIDRs |
 | Slowloris Protection | Header read timeout |
