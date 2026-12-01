@@ -1531,17 +1531,20 @@ async fn pump_request_body<C: ProxyIo>(
                 *left -= take;
                 (take as usize, *left == 0)
             }
-            BodyRest::Chunked { tracker, seen } => match tracker.advance(acc) {
-                ChunkProgress::Malformed => return Err(PumpErr::Malformed),
-                ChunkProgress::Done(n) => (n, true),
-                ChunkProgress::More(n) => {
-                    *seen += n as u64;
-                    if max_body > 0 && *seen > max_body {
-                        return Err(PumpErr::TooLarge);
-                    }
-                    (n, false)
+            BodyRest::Chunked { tracker, seen } => {
+                let (n, done) = match tracker.advance(acc) {
+                    ChunkProgress::Malformed => return Err(PumpErr::Malformed),
+                    ChunkProgress::Done(n) => (n, true),
+                    ChunkProgress::More(n) => (n, false),
+                };
+                // The last piece counts too: it can carry up to a read's
+                // worth of chunk data before the terminator.
+                *seen += n as u64;
+                if max_body > 0 && *seen > max_body {
+                    return Err(PumpErr::TooLarge);
                 }
-            },
+                (n, done)
+            }
         };
         if ready > 0 {
             let written = match upstream_timeout {
@@ -4302,6 +4305,35 @@ mod tests {
         assert_eq!(received.as_bytes(), RESP_413);
         assert!(client.unread() > 30, "stopped reading once over the limit");
         assert!(upstream.conn.borrow().written.len() < 260_000);
+    }
+
+    /// Regression: the last piece of a streamed chunked upload (the one with
+    /// the terminator) was not counted, so it could carry a read's worth of
+    /// data past the limit.
+    #[test]
+    fn last_piece_of_a_streamed_chunked_upload_counts_toward_the_limit() {
+        let chunk = {
+            let mut c = b"7530\r\n".to_vec();
+            c.extend(std::iter::repeat_n(b'y', 30_000));
+            c.extend_from_slice(b"\r\n");
+            c
+        };
+        let last = [&chunk[..], b"0\r\n\r\n"].concat();
+        let client = SharedConn::new(vec![
+            b"POST http://93.184.216.34/up HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n",
+            &chunk,
+            &chunk,
+            &chunk,
+            &last,
+        ]);
+        let upstream = SharedConn::new(vec![OK_2]);
+        let cfg = Arc::new(EngineConfig {
+            max_request_body_bytes: 100_000, // the first three chunks fit
+            ..forward_test_engine_config()
+        });
+        let (received, _) = run_forward_cfg(client, std::slice::from_ref(&upstream), cfg);
+        assert_eq!(received.as_bytes(), RESP_413);
+        assert!(!upstream.written().ends_with("0\r\n\r\n"));
     }
 
     /// Bad chunk framing in the streamed part of an upload is still refused.
