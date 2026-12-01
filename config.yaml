@@ -76,7 +76,7 @@ proxy:
     max_total_connections: 1000       # Global cap across all hosts
     idle_timeout_seconds: 60          # Close idle pooled connections after this
     max_lifetime_seconds: 300         # Close regardless of activity after this
-    connect_timeout_seconds: 10       # Establishing new connections
+    connect_timeout_seconds: 10       # Opening a connection, all of a host's addresses together
 
   # ---- OS-level TCP keep-alive (long-lived connections) ----
   tcp_keepalive:

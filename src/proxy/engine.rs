@@ -378,6 +378,11 @@ pub trait Connect {
     /// Connect to an already-resolved, already-validated address (no second
     /// resolution — avoids a rebinding TOCTOU between validation and connect).
     async fn connect(&self, addr: SocketAddr) -> std::io::Result<Self::Conn>;
+    /// The time allowed for opening one upstream connection, all addresses
+    /// tried included; `None` = no limit.
+    fn connect_timeout(&self) -> Option<Duration> {
+        None
+    }
     /// Pump bytes both ways between an established client and upstream until
     /// both sides have closed (the CONNECT tunnel), or until nothing has
     /// moved either way for `idle`. Consumes both connections.
@@ -465,13 +470,38 @@ async fn connect_fresh<K: Connect>(
 }
 
 /// Connect to the first of `addrs` that accepts, trying at most
-/// `MAX_CONNECT_ATTEMPTS` of them.
+/// `MAX_CONNECT_ATTEMPTS` of them, all within the connector's
+/// `connect_timeout` in total.
+///
+/// Each address used to get the whole timeout, so a host with three dead
+/// addresses held the request for three times the configured limit. Now
+/// every attempt but the last gets half of what is left (as curl does): a
+/// dead first address can't use up the budget, and the last one tried gets
+/// all that remains.
 async fn connect_first_reachable<K: Connect>(
     connector: &K,
     addrs: Vec<SocketAddr>,
 ) -> Result<(K::Conn, std::time::Instant), AcquireErr> {
-    for addr in addrs.into_iter().take(MAX_CONNECT_ATTEMPTS) {
-        if let Ok(conn) = connector.connect(addr).await {
+    let deadline = connector
+        .connect_timeout()
+        .map(|budget| std::time::Instant::now() + budget);
+    let tries = addrs.len().min(MAX_CONNECT_ATTEMPTS);
+    for (i, addr) in addrs.into_iter().take(tries).enumerate() {
+        let attempt = connector.connect(addr);
+        let connected = match deadline {
+            None => attempt.await.ok(),
+            Some(at) => {
+                let left = at.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                let slice = if i + 1 < tries { left / 2 } else { left };
+                <K::Conn as ProxyIo>::timeout(slice, attempt)
+                    .await
+                    .and_then(Result::ok)
+            }
+        };
+        if let Some(conn) = connected {
             crate::platform::outbound_block::upstream_succeeded();
             return Ok((conn, std::time::Instant::now()));
         }
@@ -2040,6 +2070,9 @@ mod tokio_backend {
             let _ = crate::helpers::apply_tcp_keepalive(&stream, &self.tcp_keepalive);
             Ok(TokioConn(stream))
         }
+        fn connect_timeout(&self) -> Option<std::time::Duration> {
+            (!self.connect_timeout.is_zero()).then_some(self.connect_timeout)
+        }
         async fn tunnel(
             mut client: TokioConn,
             mut upstream: TokioConn,
@@ -2353,6 +2386,34 @@ mod tokio_backend {
             (accepted.unwrap().0, peer.unwrap())
         }
 
+        /// Regression: each resolved address got the whole connect timeout,
+        /// so three dead addresses held a request for three times the limit.
+        #[tokio::test]
+        async fn connect_timeout_bounds_all_attempts_together() {
+            use std::time::{Duration, Instant};
+            struct Hanging;
+            impl Connect for Hanging {
+                type Conn = TokioConn;
+                async fn connect(&self, _: SocketAddr) -> std::io::Result<TokioConn> {
+                    std::future::pending().await
+                }
+                fn connect_timeout(&self) -> Option<Duration> {
+                    Some(Duration::from_millis(300))
+                }
+                async fn tunnel(_: TokioConn, _: TokioConn, _: Option<Duration>) {}
+            }
+            let addrs: Vec<SocketAddr> = (1..=3)
+                .map(|i| SocketAddr::from(([93, 184, 216, i], 80)))
+                .collect();
+            let started = Instant::now();
+            assert!(super::super::connect_first_reachable(&Hanging, addrs)
+                .await
+                .is_err());
+            let took = started.elapsed();
+            assert!(took >= Duration::from_millis(250), "{took:?}");
+            assert!(took < Duration::from_millis(700), "{took:?}");
+        }
+
         /// `stale` sees data sent unasked, and a peer that has closed, without
         /// consuming anything or waiting.
         #[tokio::test]
@@ -2648,6 +2709,9 @@ mod monoio_backend {
             let _ = stream.set_nodelay(true);
             apply_keepalive(&stream, &self.tcp_keepalive);
             Ok(MonoConn::new(stream))
+        }
+        fn connect_timeout(&self) -> Option<std::time::Duration> {
+            (!self.connect_timeout.is_zero()).then_some(self.connect_timeout)
         }
         async fn tunnel(client: MonoConn, upstream: MonoConn, idle: Option<std::time::Duration>) {
             // monoio has no copy_bidirectional: split each stream and run both
