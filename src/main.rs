@@ -541,6 +541,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         max_request_body_bytes: sec.max_request_body_bytes,
         max_requests_per_conn: sec.max_requests_per_connection,
         max_connections: sec.max_connections,
+        max_connections_per_client: sec.max_connections_per_client,
         log_requests: config.logging.log_requests,
     });
     println!(

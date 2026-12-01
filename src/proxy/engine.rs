@@ -67,6 +67,8 @@ pub struct EngineConfig {
     pub max_requests_per_conn: u32,
     /// Max concurrent client connections across all workers; 0 = unlimited.
     pub max_connections: usize,
+    /// Max concurrent connections from one client address; 0 = unlimited.
+    pub max_connections_per_client: usize,
     /// Emit per-request INFO logs for HTTP forwards and CONNECT tunnels.
     /// (`logging.log_requests`.)
     pub log_requests: bool,
@@ -597,15 +599,49 @@ fn new_pool<C>(
     )))
 }
 
+/// Longest the runners spend writing a refusal (429/503) to a client.
+const REJECT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Sent when a client already holds `max_connections_per_client` connections.
+const RESP_429_CLIENT_CONNS: &[u8] = b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\
+Connection: close\r\nRetry-After: 1\r\n\r\n";
+
+/// Admission state shared by every worker: the per-IP rate limiter, the
+/// connection counts (in total and per client), and the throttle for the
+/// "not in the allowlist" log line.
+pub struct Admission {
+    limiter: Mutex<RateLimiter>,
+    conns: AtomicUsize,
+    per_client: Mutex<HashMap<IpAddr, usize>>,
+    dropped: DropLog,
+}
+
+impl Admission {
+    pub fn new(rate_limit: RateLimitConfig) -> Arc<Self> {
+        Arc::new(Admission {
+            limiter: Mutex::new(RateLimiter::new(rate_limit)),
+            conns: AtomicUsize::new(0),
+            per_client: Mutex::new(HashMap::new()),
+            dropped: DropLog::default(),
+        })
+    }
+
+    /// Connections currently admitted (and not yet finished).
+    #[cfg(test)]
+    fn open(&self) -> usize {
+        self.conns.load(Ordering::Acquire)
+    }
+}
+
 /// Outcome of admission control. `Reject(_)` carries the response bytes the
 /// caller should write to the socket before closing it — distinguishing
 /// rate-limit (429 + Retry-After) and capacity (503 + Retry-After) so the
 /// client knows what to do. Allowlist rejections are silent on purpose:
 /// unauthorized sources get no protocol-level signal back.
 pub enum AdmitDecision {
-    /// Accept the connection. `conns` has already been incremented; the caller
-    /// must hold a `ConnGuard` to release it on task end.
-    Allowed,
+    /// Accept the connection. The guard holds its slots (in total and for
+    /// its client); keep it until the connection is finished.
+    Allowed(ConnGuard),
     /// Reject without sending anything (allowlist).
     SilentDrop,
     /// Reject and send these bytes to the socket before closing.
@@ -613,17 +649,22 @@ pub enum AdmitDecision {
 }
 
 /// Admission control for a new client connection, shared by both runners:
-/// source-IP allowlist, global connection cap, per-IP rate limit (checked once
-/// per connection, not per request).
-fn admit(
-    cfg: &EngineConfig,
-    limiter: &Mutex<RateLimiter>,
-    conns: &AtomicUsize,
-    peer: IpAddr,
-) -> AdmitDecision {
+/// source-IP allowlist, global connection cap, per-client connection cap,
+/// per-IP rate limit (checked once per connection, not per request).
+fn admit(cfg: &EngineConfig, adm: &Arc<Admission>, peer: IpAddr) -> AdmitDecision {
     let allow = &cfg.security.allowed_source_ips;
     if !allow.is_empty() && !is_source_ip_allowed(&peer, allow) {
-        info!(client = %peer, "Connection dropped: source address not in allowed_source_ips");
+        // Anyone who can reach the port can trigger this, as fast as they
+        // can connect, so it is logged once a minute per address at most.
+        if let Some(suppressed) = adm.dropped.should_log(peer, std::time::Instant::now()) {
+            if suppressed > 0 {
+                // `suppressed`: drops from this address not logged since
+                // the previous line.
+                info!(client = %peer, suppressed, "Connection dropped: source address not in allowed_source_ips");
+            } else {
+                info!(client = %peer, "Connection dropped: source address not in allowed_source_ips");
+            }
+        }
         return AdmitDecision::SilentDrop;
     }
     // Reserve a connection slot atomically. Previously a Relaxed load + later
@@ -632,6 +673,7 @@ fn admit(
     // live count briefly reach `max + worker_count - 1`. The CAS loop below
     // makes the cap a strict ceiling and uses AcqRel ordering so the count
     // is observed consistently on weakly-ordered architectures.
+    let conns = &adm.conns;
     if cfg.max_connections > 0 {
         let mut cur = conns.load(Ordering::Acquire);
         loop {
@@ -649,21 +691,98 @@ fn admit(
         // task end, and we may use it for observability), but no cap check.
         conns.fetch_add(1, Ordering::AcqRel);
     }
-    // Rate-limit check AFTER the slot is reserved. If the limiter rejects we
-    // must give the slot back so the cap stays accurate. (Order: cap before
-    // limiter keeps capacity rejection cheaper than per-IP lookup.)
-    // A panic elsewhere while holding the lock must not take every worker's
-    // accept loop down with it: the limiter's table is still usable.
-    let allowed = limiter
+    // From here on, returning without the guard gives the slot back.
+    let mut guard = ConnGuard {
+        adm: Arc::clone(adm),
+        client: None,
+    };
+
+    // The global cap alone let one client hold every slot (idle CONNECT
+    // tunnels cost it nothing), locking everyone else out with 503s.
+    let client = crate::security::normalize_ip(&peer);
+    {
+        let mut per_client = adm
+            .per_client
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let held = per_client.entry(client).or_insert(0);
+        if cfg.max_connections_per_client > 0 && *held >= cfg.max_connections_per_client {
+            if *held == 0 {
+                per_client.remove(&client);
+            }
+            drop(per_client);
+            warn!(client = %peer, limit = cfg.max_connections_per_client, "Connection refused: max_connections_per_client reached");
+            return AdmitDecision::Reject(RESP_429_CLIENT_CONNS);
+        }
+        *held += 1;
+    }
+    guard.client = Some(client);
+
+    // Rate-limit check AFTER the slots are reserved; the guard gives them back
+    // if it rejects. (Order: cap before limiter keeps capacity rejection
+    // cheaper than per-IP lookup.) A panic elsewhere while holding the lock
+    // must not take every worker's accept loop down with it: the limiter's
+    // table is still usable.
+    let allowed = adm
+        .limiter
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .is_allowed(peer);
     if !allowed {
-        conns.fetch_sub(1, Ordering::AcqRel);
         warn!(client = %peer, "Connection refused: rate limit exceeded");
         return AdmitDecision::Reject(crate::helpers::ACCEPT_RATELIMIT_RESP);
     }
-    AdmitDecision::Allowed
+    AdmitDecision::Allowed(guard)
+}
+
+/// How often the "not in the allowlist" line is logged per address at most.
+const DROP_LOG_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Addresses whose dropped connections are being counted. A flood from more
+/// addresses than this within one interval is not reported per address.
+const DROP_LOG_MAX_ADDRESSES: usize = 4096;
+
+/// Throttles the log line for connections from outside the allowlist: the
+/// first one from an address is logged, later ones within the interval are
+/// only counted, and the count is reported with the next line logged for
+/// that address. Without it a connect loop from any reachable host wrote a
+/// line per connection, enough to fill a disk.
+#[derive(Default)]
+struct DropLog {
+    seen: Mutex<HashMap<IpAddr, (std::time::Instant, u64)>>,
+}
+
+impl DropLog {
+    /// Whether to log a dropped connection from `peer` now; if so, how many
+    /// were dropped without a log line since the last one.
+    fn should_log(&self, peer: IpAddr, now: std::time::Instant) -> Option<u64> {
+        let mut seen = self.seen.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((last, suppressed)) = seen.get_mut(&peer) {
+            if now.duration_since(*last) < DROP_LOG_INTERVAL {
+                *suppressed += 1;
+                return None;
+            }
+            let reported = *suppressed;
+            *last = now;
+            *suppressed = 0;
+            return Some(reported);
+        }
+        if seen.len() >= DROP_LOG_MAX_ADDRESSES {
+            seen.retain(|_, (last, _)| now.duration_since(*last) < DROP_LOG_INTERVAL);
+            if seen.len() >= DROP_LOG_MAX_ADDRESSES {
+                return None;
+            }
+        }
+        seen.insert(peer, (now, 0));
+        Some(0)
+    }
+
+    /// Forget addresses that have been quiet for a whole interval. Their
+    /// uncounted drops, if any, are lost; the next one is logged afresh.
+    fn cleanup(&self, now: std::time::Instant) {
+        let mut seen = self.seen.lock().unwrap_or_else(|p| p.into_inner());
+        seen.retain(|_, (last, _)| now.duration_since(*last) < DROP_LOG_INTERVAL);
+    }
 }
 
 /// Pause before the next accept after `consecutive` failed ones. Accept can
@@ -682,31 +801,46 @@ fn log_accept_error(error: &std::io::Error, consecutive: u32) {
     }
 }
 
-/// Periodically drop rate-limiter records that have aged out of the window.
-/// Without this an address stays in the table until it is evicted for space,
-/// so the table only ever grows to its cap.
-fn spawn_rate_limiter_cleanup(limiter: Arc<Mutex<RateLimiter>>) {
+/// Periodically drop rate-limiter records that have aged out of the window,
+/// and forget quiet addresses in the drop-log throttle. Without this an
+/// address stays in the table until it is evicted for space, so the table
+/// only ever grows to its cap.
+fn spawn_admission_cleanup(adm: Arc<Admission>) {
     let _ = std::thread::Builder::new()
         .name("rate-limit-cleanup".into())
         .spawn(move || loop {
             std::thread::sleep(Duration::from_secs(60));
-            limiter
+            adm.limiter
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .cleanup();
+            adm.dropped.cleanup(std::time::Instant::now());
         });
 }
 
-/// Releases a reserved connection slot when the connection task ends.
-struct ConnGuard(Arc<AtomicUsize>);
-impl ConnGuard {
-    fn new(conns: Arc<AtomicUsize>) -> Self {
-        ConnGuard(conns)
-    }
+/// Holds an admitted connection's slots, in total and for its client, and
+/// gives them back when the connection task ends.
+pub struct ConnGuard {
+    adm: Arc<Admission>,
+    /// The client whose count this connection is in, once it has been added.
+    client: Option<IpAddr>,
 }
 impl Drop for ConnGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        if let Some(client) = self.client {
+            let mut per_client = self
+                .adm
+                .per_client
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(held) = per_client.get_mut(&client) {
+                *held -= 1;
+                if *held == 0 {
+                    per_client.remove(&client);
+                }
+            }
+        }
+        self.adm.conns.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -1555,12 +1689,10 @@ async fn relay_response<C: ProxyIo>(
 // ===================== tokio backend (portable) =====================
 
 mod tokio_backend {
-    use super::{proxy_forward, ConnGuard, Connect, EngineConfig, ProxyIo};
-    use crate::security::RateLimiter;
+    use super::{proxy_forward, Admission, Connect, EngineConfig, ProxyIo};
     use bytes::BytesMut;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-    use std::sync::atomic::AtomicUsize;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     /// `ProxyIo` over a tokio TcpStream.
@@ -1665,18 +1797,16 @@ mod tokio_backend {
         threads: usize,
     ) -> std::io::Result<()> {
         let listener = exclusive_listener(listen)?;
-        // Shared across workers: per-IP rate limiter + global connection count.
-        let limiter = Arc::new(Mutex::new(RateLimiter::new(cfg.rate_limit.clone())));
-        super::spawn_rate_limiter_cleanup(Arc::clone(&limiter));
-        let conns = Arc::new(AtomicUsize::new(0));
+        // Shared across workers: rate limiter and connection counts.
+        let admission = Admission::new(cfg.rate_limit.clone());
+        super::spawn_admission_cleanup(Arc::clone(&admission));
         let mut senders = Vec::with_capacity(threads);
         let mut workers = Vec::with_capacity(threads);
         for _ in 0..threads {
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<std::net::TcpStream>();
             senders.push(tx);
             let cfg = Arc::clone(&cfg);
-            let limiter = Arc::clone(&limiter);
-            let conns = Arc::clone(&conns);
+            let admission = Arc::clone(&admission);
             workers.push(std::thread::spawn(move || {
                 let rt = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
@@ -1713,15 +1843,22 @@ mod tokio_backend {
                             Ok(s) => s,
                             Err(_) => continue,
                         };
-                        match super::admit(&cfg, &limiter, &conns, peer) {
-                            super::AdmitDecision::Allowed => {}
+                        let guard = match super::admit(&cfg, &admission, peer) {
+                            super::AdmitDecision::Allowed(guard) => guard,
                             super::AdmitDecision::SilentDrop => continue,
                             super::AdmitDecision::Reject(bytes) => {
-                                let _ = client.write_all(bytes).await;
+                                // Off the accept path, and bounded: a client
+                                // that doesn't read must not hold this loop.
+                                tokio::task::spawn_local(async move {
+                                    let _ = tokio::time::timeout(
+                                        super::REJECT_WRITE_TIMEOUT,
+                                        client.write_all(bytes),
+                                    )
+                                    .await;
+                                });
                                 continue;
                             }
-                        }
-                        let guard = ConnGuard::new(Arc::clone(&conns)); // dec on task end
+                        };
                         let _ = client.set_nodelay(true);
                         let _ = crate::helpers::apply_tcp_keepalive(&client, &cfg.tcp_keepalive);
                         let cfg = Arc::clone(&cfg);
@@ -1951,14 +2088,12 @@ pub use tokio_backend::{run_forward as run_tokio_forward, TokioConn, TokioConnec
 
 #[cfg(all(feature = "engine-uring", target_os = "linux"))]
 mod monoio_backend {
-    use super::{proxy_forward, ConnGuard, Connect, EngineConfig, ProxyIo};
-    use crate::security::RateLimiter;
+    use super::{proxy_forward, Admission, Connect, EngineConfig, ProxyIo};
     use monoio::io::{AsyncReadRent, AsyncWriteRentExt};
     use monoio::net::{TcpListener, TcpStream};
     use socket2::{Domain, Protocol, Socket, Type};
     use std::net::SocketAddr;
-    use std::sync::atomic::AtomicUsize;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     /// `ProxyIo` over a monoio io_uring TcpStream. Bridges monoio's owned-buffer
     /// completion model to the accumulator interface, reusing read/write buffers
@@ -2118,16 +2253,14 @@ mod monoio_backend {
         cfg: Arc<EngineConfig>,
         threads: usize,
     ) -> std::io::Result<()> {
-        let limiter = Arc::new(Mutex::new(RateLimiter::new(cfg.rate_limit.clone())));
-        super::spawn_rate_limiter_cleanup(Arc::clone(&limiter));
-        let conns = Arc::new(AtomicUsize::new(0));
+        let admission = Admission::new(cfg.rate_limit.clone());
+        super::spawn_admission_cleanup(Arc::clone(&admission));
         let mut handles = Vec::with_capacity(threads);
         for _ in 0..threads {
             let cfg = Arc::clone(&cfg);
-            let limiter = Arc::clone(&limiter);
-            let conns = Arc::clone(&conns);
+            let admission = Arc::clone(&admission);
             handles.push(std::thread::spawn(move || {
-                worker_forward(listen, cfg, limiter, conns, threads)
+                worker_forward(listen, cfg, admission, threads)
             }));
         }
         for h in handles {
@@ -2139,8 +2272,7 @@ mod monoio_backend {
     fn worker_forward(
         listen: SocketAddr,
         cfg: Arc<EngineConfig>,
-        limiter: Arc<Mutex<RateLimiter>>,
-        conns: Arc<AtomicUsize>,
+        admission: Arc<Admission>,
         threads: usize,
     ) {
         let std_listener = reuseport_listener(listen);
@@ -2173,17 +2305,24 @@ mod monoio_backend {
                     Ok((mut client, peer)) => {
                         failures = 0;
                         let peer_ip = peer.ip();
-                        match super::admit(&cfg, &limiter, &conns, peer_ip) {
-                            super::AdmitDecision::Allowed => {}
+                        let guard = match super::admit(&cfg, &admission, peer_ip) {
+                            super::AdmitDecision::Allowed(guard) => guard,
                             super::AdmitDecision::SilentDrop => continue,
                             super::AdmitDecision::Reject(bytes) => {
+                                // Off the accept path, and bounded: a client
+                                // that doesn't read must not hold this loop.
                                 // monoio's write_all takes ownership; the
                                 // to_vec() copy is only paid on reject paths.
-                                let (_res, _buf) = client.write_all(bytes.to_vec()).await;
+                                monoio::spawn(async move {
+                                    let _ = monoio::time::timeout(
+                                        super::REJECT_WRITE_TIMEOUT,
+                                        client.write_all(bytes.to_vec()),
+                                    )
+                                    .await;
+                                });
                                 continue;
                             }
-                        }
-                        let guard = ConnGuard::new(Arc::clone(&conns));
+                        };
                         let _ = client.set_nodelay(true);
                         apply_keepalive(&client, &cfg.tcp_keepalive);
                         let cfg = Arc::clone(&cfg);
@@ -2635,6 +2774,7 @@ mod tests {
             max_request_body_bytes: 0,
             max_requests_per_conn: 0,
             max_connections: 0,
+            max_connections_per_client: 0,
             log_requests: false,
         }
     }
@@ -2674,19 +2814,81 @@ mod tests {
     #[test]
     fn admit_survives_a_poisoned_rate_limiter_lock() {
         let cfg = forward_test_engine_config();
-        let limiter = Arc::new(Mutex::new(RateLimiter::new(cfg.rate_limit.clone())));
-        let held = Arc::clone(&limiter);
+        let adm = Admission::new(cfg.rate_limit.clone());
+        let held = Arc::clone(&adm);
         let _ = std::thread::spawn(move || {
-            let _guard = held.lock().unwrap();
+            let _guard = held.limiter.lock().unwrap();
             panic!("poison the lock");
         })
         .join();
-        assert!(limiter.is_poisoned());
-        let conns = AtomicUsize::new(0);
+        assert!(adm.limiter.is_poisoned());
         assert!(matches!(
-            admit(&cfg, &limiter, &conns, "10.0.0.7".parse().unwrap()),
-            AdmitDecision::Allowed
+            admit(&cfg, &adm, "10.0.0.7".parse().unwrap()),
+            AdmitDecision::Allowed(_)
         ));
+    }
+
+    /// Regression: only the global cap limited connections, so one client
+    /// could hold every slot (e.g. with idle CONNECT tunnels) and lock all
+    /// others out.
+    #[test]
+    fn one_client_cannot_take_every_connection_slot() {
+        let cfg = EngineConfig {
+            max_connections: 10,
+            max_connections_per_client: 3,
+            ..forward_test_engine_config()
+        };
+        let adm = Admission::new(cfg.rate_limit.clone());
+        let greedy: IpAddr = "10.0.0.7".parse().unwrap();
+        // The same client spelled as an IPv4-mapped IPv6 address counts too.
+        let greedy_mapped: IpAddr = "::ffff:10.0.0.7".parse().unwrap();
+        let mut held = Vec::new();
+        for peer in [greedy, greedy_mapped, greedy] {
+            match admit(&cfg, &adm, peer) {
+                AdmitDecision::Allowed(guard) => held.push(guard),
+                _ => panic!("the first three are within the cap"),
+            }
+        }
+        assert!(matches!(
+            admit(&cfg, &adm, greedy_mapped),
+            AdmitDecision::Reject(RESP_429_CLIENT_CONNS)
+        ));
+        // The refusal gave its global slot back, and others still get in.
+        assert_eq!(adm.open(), 3);
+        let other = admit(&cfg, &adm, "10.0.0.8".parse().unwrap());
+        assert!(matches!(other, AdmitDecision::Allowed(_)));
+        drop(other);
+        // A finished connection frees the client's slot.
+        held.pop();
+        assert_eq!(adm.open(), 2);
+        assert!(matches!(
+            admit(&cfg, &adm, greedy),
+            AdmitDecision::Allowed(_)
+        ));
+        drop(held);
+        assert_eq!(adm.open(), 0);
+        assert!(adm.per_client.lock().unwrap().is_empty());
+    }
+
+    /// Regression: every connection from outside the allowlist was logged,
+    /// so a connect loop from any reachable host could fill the disk.
+    #[test]
+    fn drops_from_outside_the_allowlist_are_logged_once_per_interval() {
+        let log = DropLog::default();
+        let a: IpAddr = "203.0.113.5".parse().unwrap();
+        let b: IpAddr = "203.0.113.6".parse().unwrap();
+        let t0 = std::time::Instant::now();
+        assert_eq!(log.should_log(a, t0), Some(0));
+        for _ in 0..5 {
+            assert_eq!(log.should_log(a, t0 + Duration::from_secs(1)), None);
+        }
+        // Another address is reported on its own.
+        assert_eq!(log.should_log(b, t0 + Duration::from_secs(2)), Some(0));
+        // After the interval, the next line carries the count it held back.
+        assert_eq!(log.should_log(a, t0 + DROP_LOG_INTERVAL), Some(5));
+        assert_eq!(log.should_log(a, t0 + DROP_LOG_INTERVAL), None);
+        log.cleanup(t0 + DROP_LOG_INTERVAL * 3);
+        assert!(log.seen.lock().unwrap().is_empty());
     }
 
     const GET: &[u8] = b"GET http://93.184.216.34/a HTTP/1.1\r\nHost: 93.184.216.34\r\n\r\n";

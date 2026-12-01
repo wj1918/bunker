@@ -610,6 +610,14 @@ pub struct SecurityConfig {
     pub rate_limit: RateLimitConfig,
     #[serde(default = "default_max_connections")]
     pub max_connections: usize,
+    /// Most connections one client address may hold open at once (0 =
+    /// unlimited, default 128). Without it a single client could take every
+    /// one of `max_connections` (idle CONNECT tunnels cost it nothing) and
+    /// lock all others out. Browsers open at most about 32 at a time to a
+    /// proxy; raise this for an address that stands for many machines (a
+    /// NAT router, a host running VMs).
+    #[serde(default = "default_max_connections_per_client")]
+    pub max_connections_per_client: usize,
     /// Maximum request body size in bytes (0 = unlimited, default 10MB)
     #[serde(default = "default_max_request_body_bytes")]
     pub max_request_body_bytes: u64,
@@ -670,6 +678,10 @@ fn default_max_connections() -> usize {
     1000 // 0 = unlimited
 }
 
+fn default_max_connections_per_client() -> usize {
+    128 // 0 = unlimited
+}
+
 fn default_block_private_ips() -> bool {
     true
 }
@@ -683,6 +695,7 @@ impl Default for SecurityConfig {
             allowed_source_ips: vec![],
             rate_limit: RateLimitConfig::default(),
             max_connections: default_max_connections(),
+            max_connections_per_client: default_max_connections_per_client(),
             max_request_body_bytes: default_max_request_body_bytes(),
             header_read_timeout_seconds: default_header_read_timeout_seconds(),
             upstream_read_timeout_seconds: default_upstream_read_timeout_seconds(),

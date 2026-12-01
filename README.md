@@ -162,6 +162,9 @@ proxy:
       max_requests: 1000
       window_seconds: 60
     max_connections: 1000
+    # Connections one client address may hold at once, so no single client
+    # can take them all. Raise it for an address shared by many machines.
+    max_connections_per_client: 128
     # Raise above 30 if you tunnel over high-latency links
     # and see slowloris-style timeouts on legitimate POSTs.
     header_read_timeout_seconds: 30
@@ -437,7 +440,7 @@ dig @192.168.1.1 google.com
 | SSRF Protection | Blocks requests to private IPs (127.x, 10.x, 172.16-31.x, 192.168.x, 169.254.x) |
 | DNS Rebinding Protection | Validates all resolved IPs before connecting |
 | Rate Limiting | Per-IP request limits with IPv6 /64 subnet support |
-| Connection Limits | Configurable max concurrent connections |
+| Connection Limits | Configurable max concurrent connections, in total and per client address |
 | IP Allowlist | Restrict proxy access to specific IPs/CIDRs |
 | Slowloris Protection | Header read timeout |
 | HTTPS Only via CONNECT | An `https://` URL sent as a plain proxy request is refused (400) instead of being forwarded unencrypted |
@@ -498,10 +501,11 @@ Check the log. Each refusal is recorded with the client address and the reason:
 
 | Log message | Meaning |
 |---|---|
-| `Connection dropped: source address not in allowed_source_ips` | The client's address is not in the allowlist (the connection is closed without a response) |
+| `Connection dropped: source address not in allowed_source_ips` | The client's address is not in the allowlist (the connection is closed without a response). Logged at most once a minute per address; `suppressed` counts the drops in between |
 | `Request blocked` | The target is a private or special-purpose address, a blocked host, or a port outside `allowed_ports` (403) |
 | `Connection refused: rate limit exceeded` | The client opened too many connections in the window (429) |
 | `Connection refused: max_connections reached` | The proxy is at its connection limit (503) |
+| `Connection refused: max_connections_per_client reached` | This client already holds `max_connections_per_client` connections (429) |
 | `Request rejected` / `Malformed request rejected` | The request was not a valid proxy request (400) |
 | `Upstream request failed` | DNS lookup, connect or the origin's response failed (502), or the origin was silent past `upstream_read_timeout_seconds` (504) |
 

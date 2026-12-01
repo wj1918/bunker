@@ -231,6 +231,7 @@ impl Proxy {
             max_request_body_bytes: 64 * 1024 * 1024,
             max_requests_per_conn: self.max_requests_per_conn,
             max_connections: 0,
+            max_connections_per_client: 0,
             log_requests: false,
         });
         // The engine serves until the process exits; the thread is left running.
