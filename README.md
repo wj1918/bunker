@@ -215,7 +215,7 @@ app:
   tray_enabled: true
 ```
 
-**When the DNS upstreams stop answering.** If no upstream answers several lookups in a row, and does not answer Bunker's own test query either, Bunker stops waiting on them: lookups are answered at once, from the cache when it has the name (an expired entry included, with `serve_stale: true`) and with an error otherwise. It then tests the upstreams by itself every 10 to 60 seconds and resumes normal lookups as soon as one answers. The log says `DNS upstreams are not answering` when this starts and `DNS upstreams are answering again` when it ends.
+**When the DNS upstreams stop answering.** If no upstream answers several lookups in a row, and does not answer Bunker's own test query either, Bunker stops waiting on them: lookups are answered at once, from the cache when it has the name and with an error otherwise. With `serve_stale: true`, that includes entries that expired up to a day ago, answered with a 30-second TTL. It then tests the upstreams by itself every 10 to 60 seconds and resumes normal lookups as soon as one answers. The log says `DNS upstreams are not answering` when this starts and `DNS upstreams are answering again` when it ends.
 
 Each such test also makes Bunker reopen its connections to the upstreams (at most once every 10 seconds). A network change, such as Wi-Fi dropping and reconnecting, can leave the old ones unusable even though the network is back; this way Bunker recovers after a few failed lookups instead of needing a restart.
 

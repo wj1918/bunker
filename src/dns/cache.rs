@@ -19,6 +19,8 @@ pub struct DnsCache {
     config: DnsCacheConfig,
     /// When `put` last scanned for expired entries to make room.
     last_full_scan: Option<Instant>,
+    /// `STALE_WINDOW`, shorter in tests.
+    stale_window: Duration,
 }
 
 /// Minimum gap between the expired-entry scans `put` runs on a full cache.
@@ -27,13 +29,33 @@ pub struct DnsCache {
 /// is O(max_entries) under the cache lock, so it must not run per insert.
 const FULL_SCAN_INTERVAL: Duration = Duration::from_secs(1);
 
+/// How long an expired entry is kept for serving stale (RFC 8767 suggests one
+/// to three days). Expired entries are the first to go when the cache is full.
+const STALE_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// TTL given to records in a stale answer (RFC 8767: 30 seconds), so clients
+/// ask again soon instead of keeping an outdated answer for its old TTL.
+const STALE_TTL: u32 = 30;
+
 impl DnsCache {
     pub fn new(config: DnsCacheConfig) -> Self {
         DnsCache {
             entries: HashMap::new(),
             config,
             last_full_scan: None,
+            stale_window: STALE_WINDOW,
         }
+    }
+
+    /// Move an entry's expiry `by` into the past, as if that much time had
+    /// gone by (test only).
+    #[cfg(test)]
+    fn age(&mut self, name: &str, query_type: RecordType, by: Duration) {
+        let entry = self
+            .entries
+            .get_mut(&Self::make_key(name, query_type))
+            .unwrap();
+        entry.expires_at = Instant::now().checked_sub(by).unwrap();
     }
 
     /// Create cache key from query name and type.
@@ -75,19 +97,25 @@ impl DnsCache {
         None
     }
 
-    /// Get cached response even if expired (for serve_stale when all upstreams fail)
+    /// Get cached response even if expired (for serve_stale when all upstreams
+    /// fail), within `STALE_WINDOW` of its expiry. An expired answer's TTLs
+    /// are lowered to `STALE_TTL`.
     pub fn get_stale(&self, name: &str, query_type: RecordType, query_id: u16) -> Option<Vec<u8>> {
         let key = Self::make_key(name, query_type);
-        if let Some(entry) = self.entries.get(&key) {
-            // Return response regardless of expiry (serve stale)
-            let mut response = entry.response.clone();
-            if response.len() >= 2 {
-                response[0] = (query_id >> 8) as u8;
-                response[1] = query_id as u8;
-            }
-            return Some(response);
+        let entry = self.entries.get(&key)?;
+        let now = Instant::now();
+        if now >= entry.expires_at + self.stale_window {
+            return None;
         }
-        None
+        let mut response = entry.response.clone();
+        if response.len() >= 2 {
+            response[0] = (query_id >> 8) as u8;
+            response[1] = query_id as u8;
+        }
+        if now >= entry.expires_at {
+            crate::dns::wire::cap_ttls(&mut response, STALE_TTL);
+        }
+        Some(response)
     }
 
     /// Store response in cache with TTL
@@ -100,7 +128,8 @@ impl DnsCache {
 
         // Enforce max entries limit. Replacing an existing entry needs no room.
         if self.entries.len() >= self.config.max_entries && !self.entries.contains_key(&key) {
-            // Drop expired entries first, but scan at most once per interval:
+            // Drop expired entries first — kept for serving stale, they are
+            // worth less than live ones — but scan at most once per interval:
             // on a cache full of live entries the scan frees nothing.
             let now = Instant::now();
             let scan_due = self
@@ -108,7 +137,7 @@ impl DnsCache {
                 .is_none_or(|t| now.duration_since(t) >= FULL_SCAN_INTERVAL);
             if scan_due {
                 self.last_full_scan = Some(now);
-                self.cleanup();
+                self.entries.retain(|_, entry| entry.expires_at > now);
             }
             // If still at limit, remove one arbitrary entry
             if self.entries.len() >= self.config.max_entries {
@@ -133,10 +162,13 @@ impl DnsCache {
         );
     }
 
-    /// Remove expired entries
+    /// Remove entries expired for longer than `STALE_WINDOW`. Recently
+    /// expired ones stay, for serving stale while the upstreams are down.
     pub fn cleanup(&mut self) {
         let now = Instant::now();
-        self.entries.retain(|_, entry| entry.expires_at > now);
+        let window = self.stale_window;
+        self.entries
+            .retain(|_, entry| entry.expires_at + window > now);
     }
 
     /// Get cache statistics (test only)
@@ -283,6 +315,88 @@ mod tests {
         // First two bytes should be updated to query ID
         assert_eq!(stale[0], 0xAB);
         assert_eq!(stale[1], 0xCD);
+    }
+
+    /// A response for example.com with one A record (TTL 600) and an OPT
+    /// record, whose TTL field holds EDNS flags.
+    fn response_with_ttl() -> Vec<u8> {
+        let mut r = crate::dns::wire::builder::build_response(
+            "example.com",
+            "192.0.2.1",
+            0x1111,
+            600,
+            crate::dns::wire::ResponseCode::NoError,
+        );
+        r[11] = 1; // ARCOUNT
+        r.extend_from_slice(&[0, 0, 41, 0x10, 0x00, 0x00, 0x00, 0x80, 0x00, 0, 0]);
+        r
+    }
+
+    fn ttls(response: &[u8]) -> (u32, [u8; 4]) {
+        let parsed = crate::dns::wire::DnsResponse::parse(response).unwrap();
+        let opt_ttl = response[response.len() - 6..response.len() - 2]
+            .try_into()
+            .unwrap();
+        (parsed.min_ttl(), opt_ttl)
+    }
+
+    /// Regression: the periodic cleanup deleted entries as soon as they
+    /// expired, so in an outage longer than a minute there was nothing left
+    /// to serve stale.
+    #[test]
+    fn expired_entries_are_kept_and_served_stale_with_a_short_ttl() {
+        let mut cache = DnsCache::new(default_config());
+        let response = response_with_ttl();
+        cache.put("example.com", RecordType::A, response.clone(), 600);
+
+        // Still fresh: served as stored.
+        let fresh = cache
+            .get_stale("example.com", RecordType::A, 0x2222)
+            .unwrap();
+        assert_eq!(ttls(&fresh), (600, [0x00, 0x00, 0x80, 0x00]));
+
+        // An hour past expiry, after a cleanup run: still there for stale.
+        cache.age("example.com", RecordType::A, Duration::from_secs(3600));
+        cache.cleanup();
+        assert!(cache.get("example.com", RecordType::A, 0).is_none());
+        let stale = cache
+            .get_stale("example.com", RecordType::A, 0x2222)
+            .unwrap();
+        assert_eq!(&stale[..2], &[0x22, 0x22]);
+        assert_eq!(
+            ttls(&stale),
+            (STALE_TTL, [0x00, 0x00, 0x80, 0x00]),
+            "records get the stale TTL; the OPT flags are left alone"
+        );
+    }
+
+    #[test]
+    fn entries_go_after_the_stale_window() {
+        let mut cache = DnsCache::new(default_config());
+        cache.stale_window = Duration::from_secs(60);
+        cache.put("example.com", RecordType::A, response_with_ttl(), 600);
+        cache.age("example.com", RecordType::A, Duration::from_secs(61));
+        assert!(cache.get_stale("example.com", RecordType::A, 0).is_none());
+        cache.cleanup();
+        assert_eq!(cache.stats().0, 0);
+    }
+
+    #[test]
+    fn a_full_cache_drops_expired_entries_before_live_ones() {
+        let config = DnsCacheConfig {
+            enabled: true,
+            max_entries: 2,
+            min_ttl_seconds: 30,
+            max_ttl_seconds: 300,
+        };
+        let mut cache = DnsCache::new(config);
+        cache.put("old.com", RecordType::A, vec![1, 1], 300);
+        cache.put("live.com", RecordType::A, vec![2, 2], 300);
+        cache.age("old.com", RecordType::A, Duration::from_secs(10));
+        cache.put("new.com", RecordType::A, vec![3, 3], 300);
+        assert!(cache.get_stale("old.com", RecordType::A, 0).is_none());
+        assert!(cache.get("live.com", RecordType::A, 0).is_some());
+        assert!(cache.get("new.com", RecordType::A, 0).is_some());
     }
 
     #[test]

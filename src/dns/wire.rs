@@ -331,6 +331,44 @@ impl<'a> DnsResponse<'a> {
     }
 }
 
+/// Lower every record TTL in a response to at most `max` seconds: the answer,
+/// authority and additional sections, except OPT pseudo-records, whose TTL
+/// field holds EDNS flags rather than a time. Stops quietly at anything it
+/// cannot walk, leaving the rest unchanged.
+pub fn cap_ttls(buf: &mut [u8], max: u32) {
+    const TYPE_OPT: u16 = 41;
+    if buf.len() < HEADER_SIZE {
+        return;
+    }
+    let count = |i: usize| usize::from(u16::from_be_bytes([buf[i], buf[i + 1]]));
+    let qdcount = count(4);
+    let records = count(6) + count(8) + count(10);
+    let mut pos = HEADER_SIZE;
+    for _ in 0..qdcount {
+        match skip_name(buf, pos) {
+            Some(end) => pos = end + 4,
+            None => return,
+        }
+    }
+    for _ in 0..records {
+        let Some(end) = skip_name(buf, pos) else {
+            return;
+        };
+        pos = end;
+        if pos + 10 > buf.len() {
+            return;
+        }
+        let rtype = u16::from_be_bytes([buf[pos], buf[pos + 1]]);
+        if rtype != TYPE_OPT {
+            let ttl_at = pos + 4..pos + 8;
+            let ttl = u32::from_be_bytes(buf[ttl_at.clone()].try_into().unwrap());
+            buf[ttl_at].copy_from_slice(&ttl.min(max).to_be_bytes());
+        }
+        let rdlength = usize::from(u16::from_be_bytes([buf[pos + 8], buf[pos + 9]]));
+        pos += 10 + rdlength;
+    }
+}
+
 /// Extract IP addresses of `qtype` (A or AAAA) from a DNS response's answer
 /// section. Returns an empty Vec for malformed responses, mismatched record
 /// types, or wrong RDLENGTH. CNAMEs and other RRs in the answer section are
