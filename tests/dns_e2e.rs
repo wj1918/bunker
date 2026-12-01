@@ -330,9 +330,9 @@ async fn test_dns_any_query_blocked() {
 async fn test_dns_server_survives_receive_errors() {
     let (dns_addr, _handle) = start_test_dns_server().await;
 
-    // 1. Datagram larger than the server's receive buffer.
+    // 1. A datagram larger than the server's old receive buffer.
     let oversized = UdpSocket::bind("127.0.0.1:0").unwrap();
-    oversized.send_to(&[0u8; 600], dns_addr).unwrap();
+    oversized.send_to(&[0u8; 5000], dns_addr).unwrap();
 
     // 2. Query whose reply lands on a closed port: the ANY query is answered
     //    locally (REFUSED), and the client socket is gone before it arrives.
@@ -348,6 +348,65 @@ async fn test_dns_server_survives_receive_errors() {
     //    no upstream.
     let reply = dns_reply(dns_addr, &build_any_dns_query("example.com", 0x4242)).await;
     assert_eq!(rcode(&reply), REFUSED);
+}
+
+/// Regression: datagrams larger than the old 4096-byte receive buffer failed
+/// every read on Windows (WSAEMSGSIZE), and the read errors made the serve
+/// loop back off — up to a second per datagram — so anyone, allowed or not,
+/// could stall DNS for everyone. Big datagrams must now cost nothing.
+#[tokio::test]
+async fn test_dns_big_datagrams_do_not_stall_the_server() {
+    let (dns_addr, _handle) = start_test_dns_server().await;
+
+    let flooder = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    for _ in 0..300 {
+        flooder.send_to(&[0u8; 5000], dns_addr).await.unwrap();
+        // Let the server read it: this runtime has one thread, and a flood
+        // the server never gets to read would only fill the kernel's queue.
+        tokio::task::yield_now().await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let started = std::time::Instant::now();
+    let reply = dns_reply(dns_addr, &build_any_dns_query("example.com", 0x4243)).await;
+    assert_eq!(rcode(&reply), REFUSED);
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "answered only after {:?}",
+        started.elapsed()
+    );
+}
+
+/// Regression: a response (QR=1) was answered with SERVFAIL, or REFUSED once
+/// rate limited. With its source forged as the server's own address, one such
+/// datagram made the server answer itself forever. Responses get no answer.
+#[tokio::test]
+async fn test_dns_responses_are_not_answered() {
+    let upstream = FakeUpstream::start().await;
+    let (dns_addr, _handle) = start_test_dns_server_with(upstream.addr).await;
+
+    let mut response = build_dns_query("example.com", 0x5150);
+    response[2] |= 0x80; // QR: a response
+    let reply = dns_exchange(dns_addr, &response, Duration::from_millis(300)).await;
+    assert_eq!(reply, None, "a response must not be answered");
+
+    // Nor over TCP: the connection is closed without a reply.
+    let mut stream = tokio::net::TcpStream::connect(dns_addr).await.unwrap();
+    stream
+        .write_all(&(response.len() as u16).to_be_bytes())
+        .await
+        .unwrap();
+    stream.write_all(&response).await.unwrap();
+    let mut buf = [0u8; 2];
+    let read = tokio::time::timeout(Duration::from_secs(3), stream.read(&mut buf))
+        .await
+        .expect("the connection must be closed, not left waiting");
+    assert!(matches!(read, Ok(0) | Err(_)), "no reply over TCP");
+    assert_eq!(upstream.queries(), 0);
+
+    // Queries are still answered.
+    let reply = dns_reply(dns_addr, &build_dns_query("example.com", 0x5151)).await;
+    assert_eq!(rcode(&reply), NOERROR);
 }
 
 #[tokio::test]

@@ -474,11 +474,21 @@ pub fn fit_for_udp(query: &[u8], response: Vec<u8>) -> Vec<u8> {
     out
 }
 
+/// Whether `buf` holds at least a DNS header with the QR bit set, i.e. is a
+/// response rather than a query.
+pub fn is_response(buf: &[u8]) -> bool {
+    buf.len() >= HEADER_SIZE && u16::from_be_bytes([buf[2], buf[3]]) & FLAG_QR != 0
+}
+
 /// Create an error response from a query
 ///
 /// Takes the original query bytes and returns a response with the specified error code.
+///
+/// Returns `None` for a message that is already a response (QR=1): answering
+/// a response is how two DNS speakers — or one, given a forged source address
+/// that is its own — end up replying to each other forever.
 pub fn create_error_response(query_buf: &[u8], rcode: ResponseCode) -> Option<Vec<u8>> {
-    if query_buf.len() < HEADER_SIZE {
+    if query_buf.len() < HEADER_SIZE || is_response(query_buf) {
         return None;
     }
 
@@ -881,6 +891,17 @@ mod tests {
 
         let parsed = DnsResponse::parse(&response).unwrap();
         assert_eq!(parsed.response_code(), ResponseCode::ServFail);
+    }
+
+    #[test]
+    fn a_response_is_never_answered_with_an_error() {
+        let query = builder::build_query("example.com", RecordType::A, 0xBEEF);
+        let reply = create_error_response(&query, ResponseCode::ServFail).unwrap();
+        assert!(!is_response(&query));
+        assert!(is_response(&reply));
+        // Answering the reply would start a reply loop.
+        assert!(create_error_response(&reply, ResponseCode::ServFail).is_none());
+        assert!(create_error_response(&reply, ResponseCode::Refused).is_none());
     }
 
     #[test]

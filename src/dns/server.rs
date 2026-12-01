@@ -21,14 +21,17 @@ use tracing::{debug, error, info, warn};
 /// Bind the DNS UDP socket. Call this synchronously on the main thread before
 /// spawning the loop, so bind failures (notably EACCES on port 53 when running
 /// non-root on Linux) are reported deterministically rather than fire-and-forget
-/// inside a spawned task — the latter caused a UX bug where main printed
-/// "DNS server listening on …" even when the server had failed to start.
+/// inside a spawned task â€” the latter caused a UX bug where main printed
+/// "DNS server listening on â€¦" even when the server had failed to start.
 pub async fn bind_dns_socket(listen_addr: SocketAddr) -> std::io::Result<Arc<UdpSocket>> {
-    UdpSocket::bind(listen_addr).await.map(Arc::new)
+    let socket = UdpSocket::bind(listen_addr).await?;
+    #[cfg(windows)]
+    disable_udp_connreset(&socket);
+    Ok(Arc::new(socket))
 }
 
 /// Run the DNS server with caching and failover support. Thin wrapper that
-/// binds then runs — for callers that want the legacy combined behavior. New
+/// binds then runs â€” for callers that want the legacy combined behavior. New
 /// code should call `bind_dns_socket` + `run_dns_server_on` separately so the
 /// bind error is observable on the main thread.
 #[allow(dead_code)] // kept for external/test callers; the bin uses bind+run_on
@@ -60,7 +63,7 @@ pub async fn run_dns_server(
 
 /// Run the DNS server loop on an already-bound socket.
 ///
-/// `cache` is the shared `Arc<Mutex<DnsCache>>` instance — same Arc handed to
+/// `cache` is the shared `Arc<Mutex<DnsCache>>` instance â€” same Arc handed to
 /// the proxy's `DnsClient` so cache entries warm both sides. The cache config
 /// (`max_entries`, `min/max_ttl_seconds`, `enabled`) was already applied when
 /// the cache was built; `cache_config` is passed in here only for the startup
@@ -103,7 +106,7 @@ pub async fn run_dns_server_on(
     let resolver = Arc::new(UdpDnsResolver::new((*security).clone()).with_breaker(breaker.clone()));
 
     if enable_logging {
-        // Clean human-readable startup banner via println — keeps startup
+        // Clean human-readable startup banner via println â€” keeps startup
         // output consistent with main.rs's other "X started/listening on Y"
         // lines (no timestamp / module-path noise from the tracing format).
         // Drops down to bunker's structured logger at debug! for anyone
@@ -187,22 +190,26 @@ pub async fn run_dns_server_on(
         }
     }
 
-    // Queries are small, but EDNS0 options (cookies, padding) can take one past
-    // the classic 512-byte limit; a larger datagram would be cut short on Linux
-    // and fail the read on Windows.
-    let mut recv_buf = vec![0u8; 4096];
+    // Room for the largest possible datagram. Real queries are small, but a
+    // smaller buffer lets anyone â€” before the allowlist is even consulted â€”
+    // make every read fail (Windows: WSAEMSGSIZE) by sending big datagrams.
+    let mut recv_buf = vec![0u8; MAX_DATAGRAM];
     let mut consecutive_recv_errors: u32 = 0;
     loop {
-        // A receive error must never end the serve loop: on Windows a UDP
-        // socket reports WSAECONNRESET on recv when an earlier reply hit a
-        // closed client port, and WSAEMSGSIZE for an oversized datagram.
-        // Neither says anything about the socket's health, so log and keep
-        // serving. Back off only if errors keep repeating, so a persistently
-        // broken socket cannot spin the loop.
+        // A receive error must never end the serve loop. Errors that concern
+        // one datagram (see `is_per_datagram_error`) say nothing about the
+        // socket's health and are skipped at once: backing off on them would
+        // let a stranger's datagrams delay everyone's queries. Other errors
+        // back off if they keep repeating, so a broken socket cannot spin the
+        // loop.
         let (len, src) = match socket.recv_from(&mut recv_buf).await {
             Ok(received) => {
                 consecutive_recv_errors = 0;
                 received
+            }
+            Err(e) if is_per_datagram_error(&e) => {
+                debug!(error = %e, "DNS receive error for one datagram; skipped");
+                continue;
             }
             Err(e) => {
                 consecutive_recv_errors = consecutive_recv_errors.saturating_add(1);
@@ -218,13 +225,20 @@ pub async fn run_dns_server_on(
                 continue;
             }
         };
-        let buf = recv_buf[..len].to_vec();
-
         // Check source IP allowlist
         if has_ip_allowlist && !is_source_ip_allowed(&src.ip(), &allowed_source_ips) {
             // Silently drop - don't even send REFUSED to unauthorized IPs
             continue;
         }
+
+        // Only queries get an answer. Responses (QR=1) are dropped before
+        // anything â€” even the rate limiter's REFUSED â€” can reply to them: a
+        // response forged to come from this server's own address would
+        // otherwise be answered by the server to itself, forever.
+        if !is_answerable(&recv_buf[..len], src) {
+            continue;
+        }
+        let buf = recv_buf[..len].to_vec();
 
         if enable_logging {
             debug!(bytes = len, client = %src, "DNS query received");
@@ -254,7 +268,7 @@ pub async fn run_dns_server_on(
         let cache_clone = Arc::clone(&cache);
 
         if os_resolver_mode {
-            // Mode 2: no upstreams — answer each query by calling getaddrinfo
+            // Mode 2: no upstreams â€” answer each query by calling getaddrinfo
             // and synthesizing a wire response. The server-level cache check +
             // serve-stale logic lives inside handle_dns_query_os so it works
             // exactly like the Upstream path from the operator's perspective.
@@ -364,7 +378,7 @@ async fn serve_tcp(listener: TcpListener, ctx: TcpContext) {
     }
 }
 
-/// Answer the queries on one DNS-over-TCP connection (RFC 1035 §4.2.2: every
+/// Answer the queries on one DNS-over-TCP connection (RFC 1035 Â§4.2.2: every
 /// message is preceded by its length as two bytes).
 async fn serve_tcp_connection(mut stream: TcpStream, peer: SocketAddr, ctx: &TcpContext) {
     for _ in 0..MAX_TCP_QUERIES_PER_CONNECTION {
@@ -429,6 +443,75 @@ async fn serve_tcp_connection(mut stream: TcpStream, peer: SocketAddr, ctx: &Tcp
         ) {
             return;
         }
+    }
+}
+
+/// The largest UDP payload there can be; the receive buffer is this big so no
+/// datagram can fail a read for being too large.
+const MAX_DATAGRAM: usize = 65_535;
+
+/// Whether a datagram that arrived from `src` deserves an answer at all: it
+/// must hold a whole DNS header, be a query rather than a response, and come
+/// from a port a reply can be sent to.
+fn is_answerable(datagram: &[u8], src: SocketAddr) -> bool {
+    datagram.len() >= 12 && !crate::dns::wire::is_response(datagram) && src.port() != 0
+}
+
+/// Whether a receive error concerns only one datagram rather than the socket:
+/// a datagram larger than the buffer (WSAEMSGSIZE on Windows; the buffer is the
+/// maximum size, so this is a safety net), or the report that an earlier reply
+/// hit a closed port (ICMP port unreachable, WSAECONNRESET on Windows; also
+/// switched off at bind time, see `disable_udp_connreset`).
+fn is_per_datagram_error(e: &std::io::Error) -> bool {
+    const WSAEMSGSIZE: i32 = 10040;
+    e.kind() == std::io::ErrorKind::ConnectionReset
+        || (cfg!(windows) && e.raw_os_error() == Some(WSAEMSGSIZE))
+}
+
+/// Stop Windows from failing the next `recv_from` with WSAECONNRESET whenever
+/// a reply this socket sent was met by ICMP port unreachable. Anyone could
+/// trigger that with queries forged from an allowed host's closed port.
+#[cfg(windows)]
+fn disable_udp_connreset(socket: &UdpSocket) {
+    use std::os::windows::io::AsRawSocket;
+
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn WSAIoctl(
+            socket: usize,
+            control_code: u32,
+            in_buffer: *const std::ffi::c_void,
+            in_size: u32,
+            out_buffer: *mut std::ffi::c_void,
+            out_size: u32,
+            bytes_returned: *mut u32,
+            overlapped: *mut std::ffi::c_void,
+            completion: *const std::ffi::c_void,
+        ) -> i32;
+    }
+    // _WSAIOW(IOC_VENDOR, 12)
+    const SIO_UDP_CONNRESET: u32 = 0x9800_000C;
+
+    let off: u32 = 0; // FALSE
+    let mut returned: u32 = 0;
+    // SAFETY: a valid socket handle, an input buffer of the stated size, no
+    // output buffer, and a synchronous call (no OVERLAPPED).
+    let rc = unsafe {
+        WSAIoctl(
+            socket.as_raw_socket() as usize,
+            SIO_UDP_CONNRESET,
+            (&off as *const u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        )
+    };
+    if rc != 0 {
+        // Not fatal: such errors are skipped by the serve loop anyway.
+        debug!(error = %std::io::Error::last_os_error(), "could not disable UDP connection-reset reports");
     }
 }
 
@@ -519,7 +602,7 @@ pub async fn handle_dns_query<R: DnsResolver>(
     let query_type = query.query_type();
 
     if enable_logging {
-        // Per-query at DEBUG (was INFO) — keeps default `logging.level: info`
+        // Per-query at DEBUG (was INFO) â€” keeps default `logging.level: info`
         // production output quiet. Set `logging.level: debug` (or
         // RUST_LOG=debug) to see every received query.
         debug!(
@@ -696,9 +779,9 @@ pub async fn try_upstreams_with_resolver<R: DnsResolver>(
 /// so an operator switching between Mode 1 and Mode 2 sees the same
 /// behavioral shape (just a different source of records).
 ///
-/// Non-A/AAAA queries get a `NOTIMP` response — bunker in this mode is a
+/// Non-A/AAAA queries get a `NOTIMP` response â€” bunker in this mode is a
 /// thin getaddrinfo wrapper, not a full forwarder, so types the OS resolver
-/// can't satisfy (MX, TXT, PTR, …) get an honest "not implemented" rather
+/// can't satisfy (MX, TXT, PTR, â€¦) get an honest "not implemented" rather
 /// than a fabricated empty answer.
 pub async fn handle_dns_query_os(
     query_buf: &[u8],
@@ -738,17 +821,17 @@ pub async fn handle_dns_query_os(
     }
 
     // Only A and AAAA are answerable by getaddrinfo. Everything else gets
-    // NOTIMP — honest rather than silently empty.
+    // NOTIMP â€” honest rather than silently empty.
     if !matches!(query_type, RecordType::A | RecordType::AAAA) {
         if enable_logging {
             debug!(qtype = %query_type, client = %client,
-                   "DNS qtype not supported in os-resolver mode → NOTIMP");
+                   "DNS qtype not supported in os-resolver mode â†’ NOTIMP");
         }
         return create_dns_error_response(query_buf, ResponseCode::NotImp)
             .ok_or_else(|| "Failed to create NOTIMP response".into());
     }
 
-    // Cache check — uses the same shared Arc<Mutex<DnsCache>> the proxy's
+    // Cache check â€” uses the same shared Arc<Mutex<DnsCache>> the proxy's
     // DnsClient::Os also writes to, so a proxy lookup warms the LAN-side
     // response and vice versa.
     {
@@ -762,14 +845,14 @@ pub async fn handle_dns_query_os(
         }
     }
 
-    // getaddrinfo. Strip the trailing dot DnsQuery::parse adds — `lookup_host`
+    // getaddrinfo. Strip the trailing dot DnsQuery::parse adds â€” `lookup_host`
     // is happy without it and the OS expects bare hostnames.
     let bare_name = query_name.trim_end_matches('.');
     let resolve_result = tokio::net::lookup_host((bare_name, 0)).await;
     let ips: Vec<IpAddr> = match resolve_result {
         Ok(iter) => iter.map(|sa| sa.ip()).collect(),
         Err(e) => {
-            // Resolution failure → NXDOMAIN. Serve-stale takes priority if
+            // Resolution failure â†’ NXDOMAIN. Serve-stale takes priority if
             // the operator has a stale entry from before the failure.
             if enable_logging {
                 warn!(name = %crate::helpers::Escaped(&query_name), client = %client, error = %e,
@@ -800,7 +883,7 @@ pub async fn handle_dns_query_os(
                "DNS os-resolver response built");
     }
 
-    // Cache the response. TTL=0 → DnsCache::put's clamp raises it to
+    // Cache the response. TTL=0 â†’ DnsCache::put's clamp raises it to
     // min_ttl_seconds.
     {
         let mut cache_guard = cache.lock().await;
@@ -827,6 +910,36 @@ mod tests {
         // ...and is capped, including at the saturated counter value.
         assert_eq!(recv_error_backoff(10_000), Duration::from_secs(1));
         assert_eq!(recv_error_backoff(u32::MAX), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn only_queries_from_a_real_port_are_answerable() {
+        let client: SocketAddr = "192.0.2.7:40000".parse().unwrap();
+        let query = builder::build_query("example.com", RecordType::A, 1);
+        assert!(is_answerable(&query, client));
+
+        let mut response = query.clone();
+        response[2] |= 0x80;
+        assert!(!is_answerable(&response, client), "QR=1");
+        assert!(
+            !is_answerable(&query[..11], client),
+            "shorter than a header"
+        );
+        assert!(
+            !is_answerable(&query, "192.0.2.7:0".parse().unwrap()),
+            "port 0"
+        );
+    }
+
+    #[test]
+    fn per_datagram_receive_errors_are_told_apart() {
+        use std::io::{Error, ErrorKind};
+        assert!(is_per_datagram_error(&Error::from(
+            ErrorKind::ConnectionReset
+        )));
+        assert!(!is_per_datagram_error(&Error::from(ErrorKind::Other)));
+        #[cfg(windows)]
+        assert!(is_per_datagram_error(&Error::from_raw_os_error(10040)));
     }
     use crate::error::DnsError;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1572,7 +1685,7 @@ mod tests {
 
     #[tokio::test]
     async fn os_handler_notimp_for_mx() {
-        // MX queries aren't answerable via getaddrinfo → NOTIMP rather than
+        // MX queries aren't answerable via getaddrinfo â†’ NOTIMP rather than
         // a synthesized empty answer.
         let query = build_dns_query("example.com", RecordType::MX, 0x4003);
         let cache = Arc::new(Mutex::new(DnsCache::new(test_cache_config())));
