@@ -1024,6 +1024,7 @@ pub async fn proxy_forward<K: Connect>(
                             "https:// URL in a plain request (HTTPS needs CONNECT)"
                         }
                         ForwardError::NoTarget => "no target host",
+                        ForwardError::Userinfo => "user name or password in the URL",
                         _ => "malformed request",
                     };
                     warn!(client = %client_ip, reason, "Request rejected");
