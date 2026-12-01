@@ -594,6 +594,17 @@ fn say(msg: &str) {
     let _ = writeln!(std::io::stdout(), "{msg}");
 }
 
+/// Resolves when the process is asked to stop: Ctrl-C everywhere, SIGTERM on
+/// Unix (what service managers and `kill` send), and on Windows also
+/// Ctrl-Break and the console's close, log-off and shut-down events.
+///
+/// Closing the console window used to end the process with its last log
+/// lines still buffered. For the close, log-off and shut-down events tokio
+/// holds the event open until we exit, so the log is flushed first (Windows
+/// allows a few seconds). Windows sends log-off and shut-down only to console
+/// processes that have not loaded user32.dll, and Bunker links it for the
+/// tray, so those two are listened for but in practice not delivered:
+/// catching them would take WM_ENDSESSION handling in a window.
 async fn wait_for_stop_signal() {
     #[cfg(unix)]
     {
@@ -610,11 +621,50 @@ async fn wait_for_stop_signal() {
             }
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use tokio::signal::windows;
+        // One that cannot be registered just never fires; the others still do.
+        async fn on(listener: std::io::Result<impl WindowsSignal>) {
+            match listener {
+                Ok(mut listener) => listener.next().await,
+                Err(_) => std::future::pending().await,
+            }
+        }
+        tokio::select! {
+            _ = on(windows::ctrl_c()) => {}
+            _ = on(windows::ctrl_break()) => {}
+            _ = on(windows::ctrl_close()) => {}
+            _ = on(windows::ctrl_logoff()) => {}
+            _ = on(windows::ctrl_shutdown()) => {}
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = tokio::signal::ctrl_c().await;
     }
 }
+
+/// The console events of `tokio::signal::windows`, which are separate types
+/// with the same `recv` method.
+#[cfg(windows)]
+trait WindowsSignal {
+    async fn next(&mut self);
+}
+
+#[cfg(windows)]
+macro_rules! windows_signal {
+    ($($ty:ident),*) => {$(
+        impl WindowsSignal for tokio::signal::windows::$ty {
+            async fn next(&mut self) {
+                self.recv().await;
+            }
+        }
+    )*};
+}
+
+#[cfg(windows)]
+windows_signal!(CtrlC, CtrlBreak, CtrlClose, CtrlLogoff, CtrlShutdown);
 
 /// Initialization preset chosen via `bunker --init [mode]`.
 #[derive(Clone, Copy, Debug)]
