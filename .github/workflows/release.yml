@@ -25,6 +25,15 @@ jobs:
     permissions:
       contents: read
     steps:
+      # The tag name ends up in scripts, file names and manifests; a tag like
+      # v1.0.0$(...) must not get that far.
+      - name: Check the tag is a version
+        run: |
+          if ! [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::Tag is not a version like v1.2.3 or v1.2.3-rc.1"
+            exit 1
+          fi
+
       - name: Fail if release already exists
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -66,18 +75,25 @@ jobs:
           timestamp-rfc3161: http://timestamp.acs.microsoft.com
           timestamp-digest: SHA256
 
+      # The tag is passed through the environment, never pasted into the
+      # script, so its text cannot become code.
       - name: Update README version
         shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
         run: |
-          (Get-Content README.md) -replace '\$VERSION = "v[^"]*"', "`$VERSION = `"${{ github.ref_name }}`"" | Set-Content README.md
+          (Get-Content README.md) -replace '\$VERSION = "v[^"]*"', ('$VERSION = "' + $env:TAG + '"') | Set-Content README.md
 
       - name: Prepare artifact
+        shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
         run: |
           mkdir dist
           copy target\x86_64-pc-windows-msvc\release\bunker.exe dist\
           copy README.md dist\
           cd dist
-          7z a bunker-${{ github.ref_name }}-x86_64-pc-windows-msvc.zip bunker.exe README.md
+          7z a "bunker-$env:TAG-x86_64-pc-windows-msvc.zip" bunker.exe README.md
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -176,14 +192,23 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # The version goes into shell commands, a git branch and YAML manifests,
+      # so it is taken from the environment and must look like a version.
       - name: Get version
         id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "version=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            VERSION="$INPUT_VERSION"
           else
-            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+            VERSION="${GITHUB_REF_NAME#v}"
           fi
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::Not a version like 1.2.3 or 1.2.3-rc.1"
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Download artifact from workflow
         if: ${{ github.event_name == 'push' }}
@@ -305,8 +330,8 @@ jobs:
 
           # Create branch, commit, push
           cd winget-pkgs-repo
-          git config user.name "${{ github.actor }}"
-          git config user.email "${{ github.actor }}@users.noreply.github.com"
+          git config user.name "$GITHUB_ACTOR"
+          git config user.email "$GITHUB_ACTOR@users.noreply.github.com"
           BRANCH="bunker-${VERSION}"
           git checkout -b "$BRANCH"
           git add "manifests/b/Bunker/Bunker/${VERSION}/"

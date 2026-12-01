@@ -12,10 +12,18 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # The version is taken from the environment, never pasted into the
+      # script, and must look like a version before anything uses it.
       - name: Submit PR to Scoop Extras
         env:
           GH_TOKEN: ${{ secrets.WINGET_TOKEN }}
+          VERSION: ${{ inputs.version }}
         run: |
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::Not a version like 1.2.3 or 1.2.3-rc.1"
+            exit 1
+          fi
+
           # Sync fork with upstream
           gh repo sync wj1918/Extras --source ScoopInstaller/Extras --force
 
@@ -27,19 +35,19 @@ jobs:
 
           # Create branch, commit, push
           cd extras-repo
-          git config user.name "${{ github.actor }}"
-          git config user.email "${{ github.actor }}@users.noreply.github.com"
-          BRANCH="bunker-${{ inputs.version }}"
+          git config user.name "$GITHUB_ACTOR"
+          git config user.email "$GITHUB_ACTOR@users.noreply.github.com"
+          BRANCH="bunker-${VERSION}"
           git checkout -b "$BRANCH"
           git add bucket/bunker.json
-          git commit -m "bunker: Add version ${{ inputs.version }}"
+          git commit -m "bunker: Add version ${VERSION}"
           git push origin "$BRANCH" --force
 
           # Create PR
           gh pr create \
             --repo ScoopInstaller/Extras \
             --head "wj1918:$BRANCH" \
-            --title "bunker: Add version ${{ inputs.version }}" \
+            --title "bunker: Add version ${VERSION}" \
             --body "- [x] Use conventional PR title: \`<manifest-name[@version]|chore>: <general summary of the pull request>\`
           - [x] I have read the [Contributing Guide](https://github.com/ScoopInstaller/.github/blob/main/.github/CONTRIBUTING.md)
 
