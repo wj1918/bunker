@@ -351,12 +351,16 @@ pub enum RuleState {
     /// More than one rule has this name. One of them may be Bunker's, but
     /// the others can allow anything.
     Duplicate,
+    /// Bunker's, with the right id, but its settings were changed since,
+    /// say in the Windows Firewall console.
+    Edited,
 }
 
 impl RuleState {
     fn label(self) -> &'static str {
         match self {
             Self::Ok => "ok",
+            Self::Edited => "edited",
             Self::Missing => "missing",
             Self::Stale => "other path",
             Self::Changed => "outdated",
@@ -376,7 +380,11 @@ fn state_from_show(found: bool, output: &str, rule: &RuleSpec) -> RuleState {
         return RuleState::Duplicate;
     }
     if output.contains(&fingerprint(rule)) {
-        return RuleState::Ok;
+        return if edited_fields(output, rule).is_empty() {
+            RuleState::Ok
+        } else {
+            RuleState::Edited
+        };
     }
     if !output.contains(MANAGED_MARK) {
         return RuleState::Foreign;
@@ -391,10 +399,84 @@ fn state_from_show(found: bool, output: &str, rule: &RuleSpec) -> RuleState {
     }
 }
 
+/// The fields of a rule, as `netsh ... show rule verbose` printed them, that
+/// differ from what Bunker created. The id in the description only says
+/// what the rule was made for; this reads what it does now.
+///
+/// Only English output can be read. A field whose label is not found is
+/// not checked, so on other languages this finds nothing.
+fn edited_fields(output: &str, rule: &RuleSpec) -> Vec<&'static str> {
+    let field = |label: &str| {
+        output
+            .lines()
+            .find_map(|l| english_field(l.trim_end(), label))
+    };
+    let mut edited = Vec::new();
+    let mut check = |label: &'static str, ok: &dyn Fn(&str) -> bool| {
+        if field(label).is_some_and(|value| !ok(value)) {
+            edited.push(label);
+        }
+    };
+    check("Enabled", &|v| v == "Yes");
+    check("Action", &|v| v == "Allow");
+    match &rule.scope {
+        Scope::Outbound => {
+            check("Direction", &|v| v == "Out");
+            check("Profiles", &|v| v == "Domain,Private,Public");
+        }
+        Scope::Inbound {
+            protocol,
+            port,
+            local_ip,
+            remote_ips,
+            public_networks,
+        } => {
+            check("Direction", &|v| v == "In");
+            check("Profiles", &|v| {
+                v == if *public_networks {
+                    "Domain,Private,Public"
+                } else {
+                    "Domain,Private"
+                }
+            });
+            check("Protocol", &|v| v.eq_ignore_ascii_case(protocol));
+            check("LocalPort", &|v| v == port.to_string());
+            check("LocalIP", &|v| match local_ip {
+                None => v == "Any",
+                Some(ip) => normalize_entry(v) == normalize_entry(&ip.to_string()),
+            });
+            check("RemoteIP", &|v| {
+                if remote_ips.is_empty() {
+                    return v == "Any";
+                }
+                let mut shown: Vec<_> = v.split(',').map(normalize_entry).collect();
+                let mut planned: Vec<_> = remote_ips.iter().map(|e| normalize_entry(e)).collect();
+                shown.sort();
+                planned.sort();
+                shown == planned
+            });
+        }
+    }
+    edited
+}
+
 pub fn rule_state(rule: &RuleSpec) -> RuleState {
+    rule_state_and_edits(rule).0
+}
+
+/// The rule's state, and for an edited rule, which fields were changed.
+fn rule_state_and_edits(rule: &RuleSpec) -> (RuleState, Vec<&'static str>) {
     match run_netsh(&netsh_show_command(rule.name)) {
-        Ok((found, output)) => state_from_show(found, &output, rule),
-        Err(_) => RuleState::Missing,
+        Ok((found, output)) => {
+            let state = state_from_show(found, &output, rule);
+            let edits = if state == RuleState::Edited {
+                edited_fields(&output, rule)
+            } else {
+                Vec::new()
+            };
+            (state, edits)
+        }
+        Err(_) => (RuleState::Missing, Vec::new()),
     }
 }
 
@@ -841,19 +923,27 @@ fn print_status(rules: &[RuleSpec], program: &str) -> bool {
     let mut outdated = false;
     let mut unchecked = false;
     let mut duplicate = false;
+    let mut edited = false;
     for rule in rules {
-        let state = rule_state(rule);
+        let (state, edits) = rule_state_and_edits(rule);
         all_ok &= state == RuleState::Ok;
         other_path |= state == RuleState::Stale;
         outdated |= state == RuleState::Changed;
         unchecked |= state == RuleState::Foreign;
         duplicate |= state == RuleState::Duplicate;
+        edited |= state == RuleState::Edited;
         println!(
             "  [{:<10}] {:<24} {}",
             state.label(),
             rule.name,
             rule.describe()
         );
+        if !edits.is_empty() {
+            println!(
+                "               changed since Bunker made it: {}",
+                edits.join(", ")
+            );
+        }
     }
     if outdated {
         println!("Note: \"outdated\" rules were made for settings the config no longer has.");
@@ -869,6 +959,10 @@ fn print_status(rules: &[RuleSpec], program: &str) -> bool {
     if duplicate {
         println!("Note: more than one rule has a \"duplicate\" rule's name, and Bunker cannot");
         println!("tell what the extra ones allow. `bunker --firewall add` replaces them all.");
+    }
+    if edited {
+        println!("Note: \"edited\" rules carry Bunker's id but were changed afterwards, so they");
+        println!("may allow more than the config says. `bunker --firewall add` restores them.");
     }
     for name in RULE_NAMES {
         let planned = rules.iter().any(|r| r.name == name);
@@ -1062,6 +1156,14 @@ fn hint_for(rules: &[RuleSpec], states: &[RuleState], open_inbound: bool) -> Opt
         return Some(
             "WARNING: more than one firewall rule has the name of one of Bunker's. \
              Run `bunker --firewall add` to replace them."
+                .to_string(),
+        );
+    }
+    if states.contains(&RuleState::Edited) {
+        return Some(
+            "WARNING: Bunker's firewall rules were changed after Bunker made them \
+             (in the Windows Firewall console?). `bunker --firewall status` shows which. \
+             Run `bunker --firewall add` to restore them."
                 .to_string(),
         );
     }
@@ -1489,6 +1591,68 @@ dns:
         assert!(!outbound_only.open_inbound());
     }
 
+    /// Regression: "ok" only meant the id was in the description, so a rule
+    /// opened to any address in the Windows Firewall console still showed ok.
+    #[test]
+    fn edited_rules_are_reported() {
+        let rule = &plan_rules(&lan_config(), EXE)[0];
+        // As netsh printed one of Bunker's rules on Windows 11.
+        let shown = |remote: &str, enabled: &str| {
+            format!(
+                "\r\nRule Name:                            Bunker HTTP Proxy\r\n\
+                 ----------------------------------------------------------------------\r\n\
+                 Description:                          {MANAGED_MARK} (id {})\r\n\
+                 Enabled:                              {enabled}\r\n\
+                 Direction:                            In\r\n\
+                 Profiles:                             Domain,Private,Public\r\n\
+                 Grouping:                             \r\n\
+                 LocalIP:                              192.168.1.1/32\r\n\
+                 RemoteIP:                             {remote}\r\n\
+                 Protocol:                             TCP\r\n\
+                 LocalPort:                            8080\r\n\
+                 RemotePort:                           Any\r\n\
+                 Edge traversal:                       No\r\n\
+                 Program:                              {EXE}\r\n\
+                 InterfaceTypes:                       Any\r\n\
+                 Security:                             NotRequired\r\n\
+                 Rule source:                          Local Setting\r\n\
+                 Action:                               Allow\r\nOk.\r\n\r\n",
+                fingerprint(rule)
+            )
+        };
+        let as_made = shown("10.0.0.5/32,192.168.1.0/24", "Yes");
+        assert_eq!(state_from_show(true, &as_made, rule), RuleState::Ok);
+        assert!(edited_fields(&as_made, rule).is_empty());
+
+        let opened = shown("Any", "Yes");
+        assert_eq!(state_from_show(true, &opened, rule), RuleState::Edited);
+        assert_eq!(edited_fields(&opened, rule), ["RemoteIP"]);
+        let off = shown("10.0.0.5/32,192.168.1.0/24", "No");
+        assert_eq!(edited_fields(&off, rule), ["Enabled"]);
+        let widened = shown("10.0.0.5/32,192.168.0.0/16", "Yes");
+        assert_eq!(edited_fields(&widened, rule), ["RemoteIP"]);
+
+        // Labels in another language cannot be read; nothing is claimed.
+        let localized = as_made
+            .replace("RemoteIP:", "IP distante :")
+            .replace("10.0.0.5/32,", "");
+        assert_eq!(state_from_show(true, &localized, rule), RuleState::Ok);
+
+        let outbound = &plan_rules(&lan_config(), EXE)[3];
+        let out = format!(
+            "Rule Name:   Bunker outbound\r\n{}\r\nDescription:   {MANAGED_MARK} (id {})\r\n\
+             Enabled:   Yes\r\nDirection:   Out\r\nProfiles:   Domain,Private,Public\r\n\
+             LocalIP:   Any\r\nRemoteIP:   Any\r\nProtocol:   Any\r\nAction:   Allow\r\n",
+            "-".repeat(70),
+            fingerprint(outbound)
+        );
+        assert_eq!(state_from_show(true, &out, outbound), RuleState::Ok);
+        assert_eq!(
+            state_from_show(true, &out.replace("Allow", "Block"), outbound),
+            RuleState::Edited
+        );
+    }
+
     #[test]
     fn two_rules_with_one_name_are_reported() {
         let rule = &plan_rules(&lan_config(), EXE)[0];
@@ -1594,6 +1758,11 @@ dns:
         assert!(hint_for(&rules, &duplicate, false)
             .unwrap()
             .contains("more than one"));
+        let mut edited = all(RuleState::Ok);
+        edited[2] = RuleState::Edited;
+        assert!(hint_for(&rules, &edited, false)
+            .unwrap()
+            .contains("were changed after"));
 
         // Regression: all four rules "ok" said nothing while Windows' own
         // "Allow access" rules let anyone in.
