@@ -7,13 +7,14 @@ use crate::dns::os;
 use crate::dns::resolver::{DnsResolver, UdpDnsResolver};
 use crate::dns::validation::{create_dns_error_response, validate_dns_query};
 use crate::dns::wire::{
-    answer_for, builder, extract_ips, fit_for_udp, DnsQuery, DnsResponse, RecordType, ResponseCode,
+    answer_for, builder, extract_ips, fit_within, udp_payload_limit, DnsQuery, DnsResponse,
+    RecordType, ResponseCode, EDNS_UDP_SIZE,
 };
 use crate::error::DnsError;
 use crate::security::{is_source_ip_allowed, DnsRateLimiter};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::Mutex;
@@ -196,6 +197,7 @@ pub async fn run_dns_server_on(
     // make every read fail (Windows: WSAEMSGSIZE) by sending big datagrams.
     let mut recv_buf = vec![0u8; MAX_DATAGRAM];
     let mut consecutive_recv_errors: u32 = 0;
+    let large_answers = Arc::new(LargeAnswers::default());
     loop {
         // A receive error must never end the serve loop. Errors that concern
         // one datagram (see `is_per_datagram_error`) say nothing about the
@@ -268,6 +270,7 @@ pub async fn run_dns_server_on(
         let socket_clone = Arc::clone(&socket);
         let security_clone = Arc::clone(&security);
         let cache_clone = Arc::clone(&cache);
+        let large_answers = Arc::clone(&large_answers);
 
         if os_resolver_mode {
             // Mode 2: no upstreams — answer each query by calling getaddrinfo
@@ -288,6 +291,7 @@ pub async fn run_dns_server_on(
                         enable_logging,
                     )
                     .await,
+                    &large_answers,
                     enable_logging,
                 )
                 .await;
@@ -313,6 +317,7 @@ pub async fn run_dns_server_on(
                         enable_logging,
                     )
                     .await,
+                    &large_answers,
                     enable_logging,
                 )
                 .await;
@@ -346,8 +351,20 @@ const MAX_TCP_QUERIES_PER_CONNECTION: usize = 100;
 /// all `MAX_TCP_CONNECTIONS` (by opening them and sending nothing, say).
 const MAX_TCP_CONNECTIONS_PER_CLIENT: usize = 8;
 
-/// Open TCP connections per client. An IPv6 client counts by its /64, the
-/// block one host can pick addresses from at will.
+/// Who a client is, for per-client limits: its address, or for IPv6 its
+/// /64, the block one host can pick addresses from at will.
+fn client_key(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => {
+            let mut octets = v6.octets();
+            octets[8..].fill(0);
+            IpAddr::from(octets)
+        }
+        v4 => v4,
+    }
+}
+
+/// Open TCP connections per client (see `client_key`).
 #[derive(Default)]
 struct TcpClients {
     open: std::sync::Mutex<std::collections::HashMap<IpAddr, usize>>,
@@ -360,20 +377,9 @@ struct TcpClientSlot {
 }
 
 impl TcpClients {
-    fn key(ip: IpAddr) -> IpAddr {
-        match ip.to_canonical() {
-            IpAddr::V6(v6) => {
-                let mut octets = v6.octets();
-                octets[8..].fill(0);
-                IpAddr::from(octets)
-            }
-            v4 => v4,
-        }
-    }
-
     /// A connection for `ip`, unless it already holds the most it may.
     fn claim(self: &Arc<Self>, ip: IpAddr) -> Option<TcpClientSlot> {
-        let key = Self::key(ip);
+        let key = client_key(ip);
         let mut open = self.open.lock().unwrap_or_else(|p| p.into_inner());
         let count = open.entry(key).or_insert(0);
         if *count >= MAX_TCP_CONNECTIONS_PER_CLIENT {
@@ -396,6 +402,61 @@ impl Drop for TcpClientSlot {
                 open.remove(&self.key);
             }
         }
+    }
+}
+
+/// The classic UDP answer size, which every client can take.
+const PLAIN_UDP_SIZE: usize = 512;
+/// Bytes of large UDP answers (over `PLAIN_UDP_SIZE`) a client may receive
+/// per second, and at most at once.
+const LARGE_ANSWER_RATE: f64 = 4096.0;
+const LARGE_ANSWER_BURST: f64 = 16384.0;
+/// Clients whose budget is remembered at once.
+const LARGE_ANSWER_CLIENTS: usize = 4096;
+
+/// A per-client budget for large answers over UDP.
+///
+/// A UDP query's source address can be forged, so the server can be made to
+/// send its answers to someone else, an allowed address on the LAN: a query
+/// of 40-odd bytes for a name with a large answer bought up to about 70
+/// times that, 20 times a second (`max_qps`). Two limits bring that down.
+/// No UDP answer is larger than 1232 bytes, the size recommended to avoid
+/// fragmentation, whatever the client advertises. And answers over 512
+/// bytes come out of a budget of 4 KB a second per client (16 KB at once);
+/// past it, the client gets the "truncated, ask over TCP" reply instead,
+/// which is no larger than its query. A real client then asks over TCP,
+/// which a forged address cannot do. What is left is 512-byte answers
+/// within `max_qps`.
+#[derive(Default)]
+struct LargeAnswers {
+    budgets: std::sync::Mutex<std::collections::HashMap<IpAddr, (f64, Instant)>>,
+}
+
+impl LargeAnswers {
+    /// Whether `bytes` more may go to `ip` now (and if so, take them).
+    fn allow(&self, ip: IpAddr, bytes: usize, now: Instant) -> bool {
+        let key = client_key(ip);
+        let mut budgets = self.budgets.lock().unwrap_or_else(|p| p.into_inner());
+        let refill = |(tokens, at): (f64, Instant)| {
+            let gained = now.saturating_duration_since(at).as_secs_f64() * LARGE_ANSWER_RATE;
+            (tokens + gained).min(LARGE_ANSWER_BURST)
+        };
+        if !budgets.contains_key(&key) && budgets.len() >= LARGE_ANSWER_CLIENTS {
+            // A full budget is the same as none remembered.
+            budgets.retain(|_, budget| refill(*budget) < LARGE_ANSWER_BURST);
+            if budgets.len() >= LARGE_ANSWER_CLIENTS {
+                return false;
+            }
+        }
+        let budget = budgets.entry(key).or_insert((LARGE_ANSWER_BURST, now));
+        let tokens = refill(*budget);
+        let cost = bytes as f64;
+        if tokens < cost {
+            *budget = (tokens, now);
+            return false;
+        }
+        *budget = (tokens - cost, now);
+        true
     }
 }
 
@@ -603,14 +664,24 @@ async fn send_or_servfail(
     query_buf: &[u8],
     src: SocketAddr,
     result: Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>>,
+    large_answers: &LargeAnswers,
     enable_logging: bool,
 ) {
     match result {
         Ok(response) => {
             // An answer larger than this client can take over UDP (a cached
             // one fetched for a client with a bigger limit, say) goes out as
-            // "truncated, retry over TCP" instead.
-            let response = fit_for_udp(query_buf, response);
+            // "truncated, retry over TCP" instead. So does one larger than
+            // Bunker sends over UDP at all, or beyond this client's budget
+            // for large answers (see `LargeAnswers`).
+            let mut limit = udp_payload_limit(query_buf).min(usize::from(EDNS_UDP_SIZE));
+            if response.len() > PLAIN_UDP_SIZE
+                && response.len() <= limit
+                && !large_answers.allow(src.ip(), response.len(), Instant::now())
+            {
+                limit = PLAIN_UDP_SIZE;
+            }
+            let response = fit_within(response, limit);
             if enable_logging {
                 debug!(bytes = response.len(), client = %src, "DNS sending response");
             }
@@ -1036,6 +1107,30 @@ mod tests {
         // ...and is capped, including at the saturated counter value.
         assert_eq!(recv_error_backoff(10_000), Duration::from_secs(1));
         assert_eq!(recv_error_backoff(u32::MAX), Duration::from_secs(1));
+    }
+
+    /// Regression: with its source forged, a 40-byte query bought answers of
+    /// up to 4 KB for another address, at 20 queries a second.
+    #[test]
+    fn large_udp_answers_come_out_of_a_per_client_budget() {
+        let budget = LargeAnswers::default();
+        let t0 = Instant::now();
+        let a: IpAddr = "192.0.2.1".parse().unwrap();
+        for i in 0..16 {
+            assert!(budget.allow(a, 1000, t0), "answer {i}");
+        }
+        assert!(!budget.allow(a, 1000, t0), "burst used up");
+        assert!(budget.allow("192.0.2.2".parse().unwrap(), 1000, t0));
+        // It refills at 4 KB a second.
+        let later = t0 + Duration::from_secs(1);
+        for _ in 0..4 {
+            assert!(budget.allow(a, 1000, later));
+        }
+        assert!(!budget.allow(a, 1000, later));
+        // An IPv6 client counts by its /64.
+        let v6 = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert!(budget.allow(v6("2001:db8::1"), 16000, t0));
+        assert!(!budget.allow(v6("2001:db8::2"), 1000, t0));
     }
 
     /// Regression: one client could hold all 64 DNS-over-TCP connections.

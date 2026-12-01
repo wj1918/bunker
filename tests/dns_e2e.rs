@@ -72,6 +72,10 @@ const FAKE_ANSWER: [u8; 4] = [192, 0, 2, 1];
 /// answer is well past the 512 bytes a plain UDP client can take.
 const BIG_ANSWER_RECORDS: u8 = 50;
 
+/// Records for names starting with "huge": over the 1232 bytes Bunker sends
+/// in one UDP answer at most.
+const HUGE_ANSWER_RECORDS: u8 = 100;
+
 /// A stand-in for the upstream resolver, on loopback, so the DNS tests need
 /// no network and every assertion can be a hard one. Answers each query with
 /// one A record (`FAKE_ANSWER`, TTL 60) and counts the queries it receives.
@@ -90,18 +94,33 @@ impl FakeUpstream {
             let mut buf = [0u8; 512];
             while let Ok((len, from)) = socket.recv_from(&mut buf).await {
                 counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                let mut reply = buf[..len].to_vec();
+                // The header and question; the client's EDNS record, if
+                // any, is not echoed.
+                let mut question_end = 12;
+                while question_end < len && buf[question_end] != 0 {
+                    question_end += 1 + usize::from(buf[question_end]);
+                }
+                let mut reply = buf[..(question_end + 5).min(len)].to_vec();
+                reply[10..12].fill(0); // ARCOUNT
                 reply[2] = 0x81; // response, recursion desired
                 reply[3] = 0x80; // recursion available, NOERROR
-                                 // A name starting with "big" gets an answer too large for a
-                                 // plain 512-byte UDP client; everything else gets one record.
-                                 // (Names arrive in random letter case, as real ones do.)
-                let records: u8 =
-                    if reply.len() > 16 && reply[12..16].eq_ignore_ascii_case(b"\x03big") {
-                        BIG_ANSWER_RECORDS
-                    } else {
-                        1
-                    };
+
+                // A name starting with "big" gets an answer too large for a
+                // plain 512-byte UDP client, one starting with "huge" one
+                // too large for any UDP answer from Bunker; everything else
+                // gets one record. (Names arrive in random letter case, as
+                // real ones do.)
+                let starts = |prefix: &[u8]| {
+                    reply.len() > 12 + prefix.len()
+                        && reply[12..12 + prefix.len()].eq_ignore_ascii_case(prefix)
+                };
+                let records: u8 = if starts(b"\x03big") {
+                    BIG_ANSWER_RECORDS
+                } else if starts(b"\x04huge") {
+                    HUGE_ANSWER_RECORDS
+                } else {
+                    1
+                };
                 reply[7] = records;
                 for _ in 0..records {
                     reply.extend_from_slice(&[0xc0, 0x0c]); // name: pointer to the question
@@ -462,6 +481,64 @@ async fn test_dns_over_tcp_answers_queries() {
     // The same policy applies as over UDP.
     let reply = dns_reply_tcp(dns_addr, &build_any_dns_query("example.com", 0x7002)).await;
     assert_eq!(rcode(&reply), REFUSED);
+}
+
+/// `query` with an EDNS record advertising a 4096-byte UDP buffer.
+fn with_edns_4096(mut query: Vec<u8>) -> Vec<u8> {
+    query[11] = 1; // ARCOUNT
+    query.extend_from_slice(&[0, 0, 41, 0x10, 0x00, 0, 0, 0, 0, 0, 0]);
+    query
+}
+
+/// Send `query` from `socket` and wait for the reply, into a buffer large
+/// enough for any UDP answer.
+async fn exchange_large(
+    socket: &tokio::net::UdpSocket,
+    server: SocketAddr,
+    query: &[u8],
+) -> Vec<u8> {
+    socket.send_to(query, server).await.unwrap();
+    let mut buf = vec![0u8; 65535];
+    let (len, _) = tokio::time::timeout(Duration::from_secs(3), socket.recv_from(&mut buf))
+        .await
+        .expect("no reply from the DNS server")
+        .unwrap();
+    buf.truncate(len);
+    assert_eq!(&buf[..2], &query[..2]);
+    buf
+}
+
+/// Regression: with its source address forged, a small query bought an
+/// answer many times its size for someone else, 20 times a second. No UDP
+/// answer is now over 1232 bytes, and large ones come out of a per-client
+/// budget, past which the client is told to ask over TCP.
+#[tokio::test]
+async fn test_dns_large_udp_answers_are_capped_and_budgeted() {
+    let upstream = FakeUpstream::start().await;
+    let (dns_addr, _handle) = start_test_dns_server_with(upstream.addr).await;
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+    // Over 1232 bytes: truncated whatever the client advertises...
+    let huge = with_edns_4096(build_dns_query("huge.example.com", 0x8001));
+    let reply = exchange_large(&socket, dns_addr, &huge).await;
+    assert!(reply[2] & 0x02 != 0, "TC: {} bytes", reply.len());
+    assert!(reply.len() <= huge.len(), "{} bytes", reply.len());
+    // ...and whole over TCP.
+    let whole = dns_reply_tcp(dns_addr, &huge).await;
+    assert_eq!(answer_count(&whole), u16::from(HUGE_ANSWER_RECORDS));
+
+    // Between 512 and 1232 bytes: sent whole for a while, then truncated.
+    let mut sizes = Vec::new();
+    for id in 0..30u16 {
+        let big = with_edns_4096(build_dns_query("big.example.com", 0x8100 + id));
+        let reply = exchange_large(&socket, dns_addr, &big).await;
+        sizes.push((reply.len(), reply[2] & 0x02 != 0));
+    }
+    assert!(sizes[0].0 > 512 && !sizes[0].1, "{sizes:?}");
+    let (last_len, last_truncated) = sizes[29];
+    assert!(last_truncated && last_len <= 512, "{sizes:?}");
+    let whole: usize = sizes.iter().filter(|(_, tc)| !tc).map(|(len, _)| len).sum();
+    assert!(whole <= 16384 + 2048, "{whole} bytes of large answers");
 }
 
 /// Regression: one client could take every DNS-over-TCP connection slot by

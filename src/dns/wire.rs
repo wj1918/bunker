@@ -598,8 +598,15 @@ pub fn udp_payload_limit(query: &[u8]) -> usize {
 /// or over TCP — is replaced by an empty answer with the TC bit set, which
 /// tells the client to ask again over TCP. Sending it as it is would either
 /// be cut off by the client's buffer or fail outright.
+#[cfg(test)]
 pub fn fit_for_udp(query: &[u8], response: Vec<u8>) -> Vec<u8> {
-    if response.len() <= udp_payload_limit(query) || response.len() < HEADER_SIZE {
+    fit_within(response, udp_payload_limit(query))
+}
+
+/// `response` if it is at most `limit` bytes, or else the empty, truncated
+/// answer described at `fit_for_udp`.
+pub fn fit_within(response: Vec<u8>, limit: usize) -> Vec<u8> {
+    if response.len() <= limit || response.len() < HEADER_SIZE {
         return response;
     }
     let question_count = u16::from_be_bytes([response[4], response[5]]) as usize;
