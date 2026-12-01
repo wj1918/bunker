@@ -23,6 +23,8 @@ const DNS_HEADER_SIZE: usize = 12;
 /// Beyond the source-address check (already done by the caller), an honest
 /// response from our upstream MUST:
 ///   - echo our transaction ID in the header (RFC 1035 §4.1.1)
+///   - be a response (QR=1) to the same kind of request (same OPCODE)
+///   - carry as many questions as we asked (QDCOUNT)
 ///   - echo our question section verbatim (same QNAME / QTYPE / QCLASS)
 ///
 /// Without these, a spoofed packet that races to the ephemeral socket can
@@ -31,11 +33,21 @@ const DNS_HEADER_SIZE: usize = 12;
 /// attacker that can spoof the upstream's source IP. Treat both mismatch
 /// classes as spoofing rather than parse errors.
 fn validate_upstream_response(query_buf: &[u8], response_buf: &[u8]) -> Result<(), DnsError> {
-    if response_buf.len() < DNS_HEADER_SIZE {
+    if response_buf.len() < DNS_HEADER_SIZE || query_buf.len() < DNS_HEADER_SIZE {
         return Err(DnsError::SpoofingDetected);
     }
     // ID check — first two bytes of the header, big-endian.
     if response_buf[0..2] != query_buf[0..2] {
+        return Err(DnsError::SpoofingDetected);
+    }
+    // QR set, and the OPCODE (the four bits after it) the same as asked.
+    const QR: u8 = 0x80;
+    const OPCODE: u8 = 0x78;
+    if response_buf[2] & QR == 0 || response_buf[2] & OPCODE != query_buf[2] & OPCODE {
+        return Err(DnsError::SpoofingDetected);
+    }
+    // QDCOUNT.
+    if response_buf[4..6] != query_buf[4..6] {
         return Err(DnsError::SpoofingDetected);
     }
     // QNAME / QTYPE / QCLASS echo. Parse the query (we built it, so this
@@ -762,6 +774,44 @@ mod tests {
             validate_upstream_response(&query, &resp),
             Err(DnsError::SpoofingDetected)
         ));
+    }
+
+    /// Regression: only the ID and the question were compared, so a message
+    /// with QR=0, another OPCODE or another question count passed.
+    #[test]
+    fn validate_rejects_wrong_header_fields() {
+        let query = builder::build_query("example.com", RecordType::A, 0xABCD);
+        let good = builder::build_response(
+            "example.com",
+            "93.184.216.34",
+            0xABCD,
+            300,
+            ResponseCode::NoError,
+        );
+        assert!(validate_upstream_response(&query, &good).is_ok());
+
+        let mut not_a_response = good.clone();
+        not_a_response[2] &= !0x80;
+        let mut notify = good.clone();
+        notify[2] |= 4 << 3;
+        let mut two_questions = good.clone();
+        two_questions[5] = 2;
+        let mut no_question = good.clone();
+        no_question[5] = 0;
+        for (bad, what) in [
+            (not_a_response, "QR=0"),
+            (notify, "OPCODE"),
+            (two_questions, "QDCOUNT 2"),
+            (no_question, "QDCOUNT 0"),
+        ] {
+            assert!(
+                matches!(
+                    validate_upstream_response(&query, &bad),
+                    Err(DnsError::SpoofingDetected)
+                ),
+                "{what}"
+            );
+        }
     }
 
     #[test]

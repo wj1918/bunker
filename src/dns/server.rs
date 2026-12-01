@@ -614,8 +614,8 @@ pub async fn handle_dns_query<R: DnsResolver>(
         );
     }
 
-    // Validate query (block ANY, zone transfers)
-    if let Err(reason) = validate_dns_query(&query, security) {
+    // Validate query (standard query, block ANY, zone transfers)
+    if let Err((rcode, reason)) = validate_dns_query(&query, security) {
         if enable_logging {
             warn!(
                 id = id,
@@ -624,7 +624,7 @@ pub async fn handle_dns_query<R: DnsResolver>(
                 "DNS query blocked"
             );
         }
-        return create_dns_error_response(query_buf, ResponseCode::Refused)
+        return create_dns_error_response(query_buf, rcode)
             .ok_or_else(|| "Failed to create error response".into());
     }
 
@@ -811,12 +811,12 @@ pub async fn handle_dns_query_os(
                "DNS query (os-resolver mode)");
     }
 
-    // Validate (block ANY, AXFR/IXFR).
-    if let Err(reason) = validate_dns_query(&query, security) {
+    // Validate (standard query, block ANY, AXFR/IXFR).
+    if let Err((rcode, reason)) = validate_dns_query(&query, security) {
         if enable_logging {
             warn!(id = id, client = %client, reason = %reason, "DNS query blocked");
         }
-        return create_dns_error_response(query_buf, ResponseCode::Refused)
+        return create_dns_error_response(query_buf, rcode)
             .ok_or_else(|| "Failed to create error response".into());
     }
 

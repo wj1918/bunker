@@ -207,8 +207,12 @@ async fn resolve_via_upstream(
     // other half is the source port) — `validate_upstream_response` checks it,
     // and that check is worthless against a fixed, known value. The cache
     // rewrites IDs on lookup, so nothing downstream depends on the value.
-    let a_query = builder::build_query(host, RecordType::A, random_query_id());
-    let aaaa_query = builder::build_query(host, RecordType::AAAA, random_query_id());
+    // A host that is not a valid DNS name is not sent anywhere.
+    let invalid = || DnsError::ParseError("not a valid DNS name".into());
+    let a_query =
+        builder::try_build_query(host, RecordType::A, random_query_id()).ok_or_else(invalid)?;
+    let aaaa_query =
+        builder::try_build_query(host, RecordType::AAAA, random_query_id()).ok_or_else(invalid)?;
 
     // Run A and AAAA in parallel. Each task: cache check first, then if miss
     // forward to upstreams (with the existing failover/serve-stale machinery).

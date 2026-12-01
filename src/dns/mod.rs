@@ -101,8 +101,13 @@ async fn cache_store_ips(host: &str, ips: &[IpAddr], cache_arc: &Arc<Mutex<DnsCa
     // Fixed TX-ID for the synthetic queries — the cache rewrites IDs on
     // lookup, so the value here is irrelevant for correctness.
     const SYNTH_ID: u16 = 0;
-    let synth_a_query = builder::build_query(host, RecordType::A, SYNTH_ID);
-    let synth_aaaa_query = builder::build_query(host, RecordType::AAAA, SYNTH_ID);
+    // A name that is not a valid DNS name has no cache entry to write.
+    let (Some(synth_a_query), Some(synth_aaaa_query)) = (
+        builder::try_build_query(host, RecordType::A, SYNTH_ID),
+        builder::try_build_query(host, RecordType::AAAA, SYNTH_ID),
+    ) else {
+        return;
+    };
     let a_response = builder::build_response_with_ips(&synth_a_query, ips, RecordType::A, 0);
     let aaaa_response =
         builder::build_response_with_ips(&synth_aaaa_query, ips, RecordType::AAAA, 0);

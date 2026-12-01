@@ -435,7 +435,8 @@ impl Breaker {
 
     /// Whether any upstream replies to a query that is this module's own.
     async fn any_upstream_answers(self: &Arc<Self>) -> bool {
-        let query = builder::build_query(".", RecordType::NS, random_query_id());
+        let query = builder::try_build_query(".", RecordType::NS, random_query_id())
+            .expect("the root name is valid");
         let mut checks = tokio::task::JoinSet::new();
         for &upstream in &self.upstreams {
             let me = Arc::clone(self);

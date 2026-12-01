@@ -10,6 +10,11 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 const HEADER_SIZE: usize = 12;
 const FLAG_QR: u16 = 0x8000; // Query/Response flag
 const FLAG_RCODE_MASK: u16 = 0x000F; // Response code mask
+const OPCODE_SHIFT: u16 = 11;
+
+fn opcode(flags: u16) -> u8 {
+    ((flags >> OPCODE_SHIFT) & 0x0f) as u8
+}
 
 // RFC 1035: Maximum hostname length is 253 characters
 const MAX_HOSTNAME_LEN: usize = 253;
@@ -135,9 +140,10 @@ impl fmt::Display for RecordType {
 #[derive(Debug)]
 pub struct DnsQuery {
     id: u16,
+    flags: u16,
+    qdcount: u16,
     qname: String,
     qtype: RecordType,
-    #[allow(dead_code)] // May be useful for future extensions
     qname_end: usize, // Position after QNAME+QTYPE+QCLASS
 }
 
@@ -179,6 +185,8 @@ impl DnsQuery {
 
         Ok(DnsQuery {
             id,
+            flags,
+            qdcount,
             qname,
             qtype,
             qname_end,
@@ -188,6 +196,17 @@ impl DnsQuery {
     /// Get query ID
     pub fn id(&self) -> u16 {
         self.id
+    }
+
+    /// The OPCODE: 0 for a standard query. Others (NOTIFY, UPDATE, ...) are
+    /// not lookups at all.
+    pub fn opcode(&self) -> u8 {
+        opcode(self.flags)
+    }
+
+    /// QDCOUNT. In practice exactly one question is ever asked (RFC 9619).
+    pub fn question_count(&self) -> u16 {
+        self.qdcount
     }
 
     /// Get query name (domain)
@@ -664,9 +683,17 @@ fn skip_name(buf: &[u8], start: usize) -> Option<usize> {
 pub mod builder {
     use super::*;
 
-    /// Build a DNS query packet
+    /// Build a DNS query packet for a name that is known to be valid (tests).
+    #[cfg(test)]
     pub fn build_query(domain: &str, qtype: RecordType, id: u16) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(64);
+        try_build_query(domain, qtype, id).expect("a valid test name")
+    }
+
+    /// Build a DNS query packet, or `None` when `domain` cannot be written as
+    /// a DNS name (see `encode_host`).
+    pub fn try_build_query(domain: &str, qtype: RecordType, id: u16) -> Option<Vec<u8>> {
+        let name = encode_host(domain)?;
+        let mut buf = Vec::with_capacity(HEADER_SIZE + name.len() + 4);
 
         // Header
         buf.extend_from_slice(&id.to_be_bytes()); // ID
@@ -677,14 +704,14 @@ pub mod builder {
         buf.extend_from_slice(&[0x00, 0x00]); // ARCOUNT = 0
 
         // Question section - QNAME
-        encode_name(&mut buf, domain);
+        buf.extend_from_slice(&name);
 
         // QTYPE
         buf.extend_from_slice(&qtype.to_u16().to_be_bytes());
         // QCLASS = IN (1)
         buf.extend_from_slice(&[0x00, 0x01]);
 
-        buf
+        Some(buf)
     }
 
     /// Build a DNS response packet from a query, populating the answer
@@ -823,18 +850,39 @@ pub mod builder {
         buf
     }
 
-    /// Encode a domain name in DNS wire format
+    /// Encode a domain name in DNS wire format (tests; the name must be valid).
+    #[cfg(test)]
     fn encode_name(buf: &mut Vec<u8>, domain: &str) {
-        let domain = domain.trim_end_matches('.');
-        for label in domain.split('.') {
-            if label.is_empty() {
-                continue;
-            }
-            buf.push(label.len() as u8);
-            buf.extend_from_slice(label.as_bytes());
-        }
-        buf.push(0); // Terminating zero
+        buf.extend_from_slice(&encode_host(domain).expect("a valid test name"));
     }
+}
+
+/// `host` as a DNS name in wire format (length-prefixed labels, then a zero
+/// byte), or `None` if it cannot be one: an empty label (`a..b`, `.a`), a
+/// label over 63 bytes, or a name over 253. One trailing dot is allowed, and
+/// `.` alone is the root.
+///
+/// Writing a longer label anyway would put its length in the top bits of the
+/// length byte, where they mean "compression pointer": the query would ask
+/// for some other name, or be malformed.
+pub fn encode_host(host: &str) -> Option<Vec<u8>> {
+    let host = host.strip_suffix('.').unwrap_or(host);
+    let mut out = Vec::with_capacity(host.len() + 2);
+    if !host.is_empty() {
+        for label in host.split('.') {
+            if label.is_empty() || label.len() > MAX_LABEL_LEN {
+                return None;
+            }
+            out.push(label.len() as u8);
+            out.extend_from_slice(label.as_bytes());
+        }
+    }
+    // The same count `parse_name` limits: each label plus its dot.
+    if out.len() > MAX_HOSTNAME_LEN {
+        return None;
+    }
+    out.push(0);
+    Some(out)
 }
 
 #[cfg(test)]
@@ -1097,6 +1145,45 @@ mod tests {
 
         let result = DnsQuery::parse(&buf);
         assert!(result.is_ok(), "253-char hostname should be valid");
+    }
+
+    /// Regression: a label over 63 bytes was written with its length in the
+    /// pointer bits of the length byte, and over-long names went out as well.
+    #[test]
+    fn names_that_are_not_valid_dns_names_are_not_encoded() {
+        let label63 = "a".repeat(63);
+        let label64 = "a".repeat(64);
+        assert!(encode_host(&format!("{label63}.example")).is_some());
+        assert!(encode_host(&format!("{label64}.example")).is_none());
+        assert!(builder::try_build_query(&label64, RecordType::A, 1).is_none());
+
+        // 253 counted as `parse_name` counts it (each label and its dot).
+        let at_limit = format!("{l}.{l}.{l}.{}", "b".repeat(60), l = label63);
+        let over = format!("{at_limit}c");
+        let query = builder::try_build_query(&at_limit, RecordType::A, 1).unwrap();
+        assert!(DnsQuery::parse(&query).is_ok());
+        assert!(encode_host(&over).is_none());
+
+        for bad in ["a..b", ".a", "a.b..", ".."] {
+            assert!(encode_host(bad).is_none(), "{bad:?}");
+        }
+        assert_eq!(encode_host("."), Some(vec![0]));
+        assert_eq!(encode_host("a.b."), encode_host("a.b"));
+        assert_eq!(encode_host("a.b").unwrap(), b"\x01a\x01b\x00");
+    }
+
+    #[test]
+    fn query_header_fields() {
+        let mut query = builder::build_query("example.com", RecordType::A, 1);
+        let parsed = DnsQuery::parse(&query).unwrap();
+        assert_eq!(
+            (parsed.opcode(), parsed.question_count()),
+            (0, 1),
+            "standard query, one question"
+        );
+        query[2] |= 5 << 3; // UPDATE
+        let parsed = DnsQuery::parse(&query).unwrap();
+        assert_eq!(parsed.opcode(), 5);
     }
 
     // ==================== extract_ips ====================
