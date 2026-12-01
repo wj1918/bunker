@@ -11,7 +11,6 @@ mod registry {
     pub const HKEY_CURRENT_USER: isize = 0x80000001u32 as isize;
     pub const KEY_READ: u32 = 0x20019;
     pub const KEY_WRITE: u32 = 0x20006;
-    pub const KEY_ALL_ACCESS: u32 = 0xF003F;
     pub const REG_SZ: u32 = 1;
     pub const ERROR_SUCCESS: u32 = 0;
     pub const ERROR_FILE_NOT_FOUND: u32 = 2;
@@ -148,119 +147,112 @@ pub fn startup_status() -> CmdResult {
             }
         }
     }
+    if is_cmd_entry(&command) {
+        println!("Note: this entry was made by an older Bunker and starts it through cmd.");
+        println!(
+            "Run `bunker --startup add` to replace it with one that starts bunker.exe directly."
+        );
+    }
     Ok(())
 }
 
-/// Install Bunker to Windows startup (Registry Run key)
-pub fn install_startup(config_path: Option<&str>) -> CmdResult {
+/// Whether a Run value is the `cmd /c cd /d "..." && "...bunker.exe"` form
+/// that Bunker wrote before it started the exe directly.
+fn is_cmd_entry(command: &str) -> bool {
+    let lower = command.trim_start().to_ascii_lowercase();
+    lower.starts_with("cmd ") || lower.starts_with("cmd.exe ")
+}
+
+/// The Run value that starts `exe`, with `config` when given.
+///
+/// The exe is started directly. Through `cmd /c`, as Bunker used to, `%NAME%`
+/// in a path is expanded even inside quotes, `cmd` itself is looked up on the
+/// search path, and a failed `cd` stops the launch without a word. Bunker no
+/// longer needs a working folder: relative paths in the config are taken
+/// from the config file's folder.
+fn startup_command(exe: &str, config: Option<&str>) -> String {
+    match config {
+        Some(config) => format!(r#""{exe}" -c "{config}""#),
+        None => format!(r#""{exe}""#),
+    }
+}
+
+/// Write `command` as Bunker's value in the Run key.
+fn write_startup_entry(command: &str) -> Result<(), String> {
     use registry::*;
 
-    // Get absolute path of current executable
-    let exe_path = std::env::current_exe()?;
-    let exe_path = exe_path.to_string_lossy();
-    // Remove \\?\ prefix if present
-    let exe_path = exe_path.strip_prefix(r"\\?\").unwrap_or(&exe_path);
-
-    // Get the directory containing the executable
-    let exe_dir = std::path::Path::new(exe_path)
-        .parent()
-        .ok_or("Failed to get executable directory")?;
-
-    // Determine working directory (use config file's directory if provided, otherwise exe directory)
-    let (work_dir, cfg_abs_path) = if let Some(cfg_path) = config_path {
-        let cfg_abs = std::fs::canonicalize(cfg_path)?;
-        let cfg_abs_str = cfg_abs.to_string_lossy();
-        let cfg_abs_str = cfg_abs_str
-            .strip_prefix(r"\\?\")
-            .unwrap_or(&cfg_abs_str)
-            .to_string();
-        let dir = std::path::Path::new(&cfg_abs_str)
-            .parent()
-            .map(|p| p.to_path_buf())
-            .unwrap_or_else(|| exe_dir.to_path_buf());
-        (dir, Some(cfg_abs_str))
-    } else {
-        (exe_dir.to_path_buf(), None)
-    };
-
-    // Load and verify config file if specified. A missing file is reported
-    // as `None` from `load_config`; here we just skip the log-dir pre-create
-    // step in that case rather than erroring — the runtime entrypoint will
-    // surface the missing-file error on the next launch.
-    if let Some(cfg_path) = config_path {
-        if let Some(config) = load_config(Some(cfg_path))? {
-            // Create log directory if specified in config
-            if let Some(file_config) = &config.logging.file {
-                let log_dir_path = std::path::Path::new(&file_config.log_dir);
-                let log_dir = if log_dir_path.is_absolute() {
-                    log_dir_path.to_path_buf()
-                } else {
-                    // Relative path: resolve from config file's directory
-                    work_dir.join(log_dir_path)
-                };
-
-                if !log_dir.exists() {
-                    std::fs::create_dir_all(&log_dir)?;
-                    eprintln!("Created logs directory: {}", log_dir.display());
-                }
-            }
-        }
-    }
-
-    // Build the command string
-    let work_dir_str = work_dir.to_string_lossy();
-    let cmd_value = if let Some(cfg_abs) = cfg_abs_path {
-        format!(
-            r#"cmd /c cd /d "{}" && "{}" -c "{}""#,
-            work_dir_str, exe_path, cfg_abs
-        )
-    } else {
-        format!(r#"cmd /c cd /d "{}" && "{}""#, work_dir_str, exe_path)
-    };
-
-    // Add to registry using Win32 API
+    let key_path = to_wide(RUN_KEY_PATH);
+    let value_name = to_wide(REGISTRY_APP_NAME);
+    let command_wide = to_wide(command);
     unsafe {
-        let key_path = to_wide(RUN_KEY_PATH);
-        let value_name = to_wide(REGISTRY_APP_NAME);
-        let command_wide = to_wide(&cmd_value);
         let mut hkey: isize = 0;
         let mut disposition: u32 = 0;
-
         let result = RegCreateKeyExW(
             HKEY_CURRENT_USER,
             key_path.as_ptr(),
             0,
             std::ptr::null(),
             0,
-            KEY_ALL_ACCESS,
+            KEY_WRITE,
             std::ptr::null(),
             &mut hkey,
             &mut disposition,
         );
-
         if result != ERROR_SUCCESS {
-            return Err(format!("Failed to create registry key: error {}", result).into());
+            return Err(format!("Failed to create registry key: error {result}"));
         }
-
-        let data_size = (command_wide.len() * 2) as u32;
         let result = RegSetValueExW(
             hkey,
             value_name.as_ptr(),
             0,
             REG_SZ,
             command_wide.as_ptr() as *const u8,
-            data_size,
+            (command_wide.len() * 2) as u32,
         );
-
         RegCloseKey(hkey);
-
         if result != ERROR_SUCCESS {
-            return Err(format!("Failed to set registry value: error {}", result).into());
+            return Err(format!("Failed to set registry value: error {result}"));
+        }
+    }
+    Ok(())
+}
+
+/// Add Bunker to Windows startup, or point the entry at this bunker.exe.
+pub fn install_startup(config_path: Option<&str>) -> CmdResult {
+    // Not canonicalized: under Scoop this is the `current` junction, which
+    // still leads to bunker.exe after an update.
+    let exe = strip_verbatim(&std::env::current_exe()?.to_string_lossy());
+
+    let config_abs = match config_path {
+        Some(path) => Some(strip_verbatim(
+            &std::fs::canonicalize(path)
+                .map_err(|e| format!("cannot open config file {path}: {e}"))?
+                .to_string_lossy(),
+        )),
+        None => None,
+    };
+
+    // At login nobody sees what Bunker prints before it exits, so check the
+    // config now, while someone is watching.
+    match load_config(config_abs.as_deref())? {
+        Some(config) => {
+            if let Err(problem) = config.validate() {
+                return Err(format!(
+                    "invalid configuration: {problem}\nThe startup entry was not changed."
+                )
+                .into());
+            }
+        }
+        None => {
+            eprintln!("WARNING: no config file found. Bunker will stop right after login");
+            eprintln!("until you create one with `bunker --init`.");
         }
     }
 
+    let command = startup_command(&exe, config_abs.as_deref());
+    write_startup_entry(&command)?;
     eprintln!("Bunker added to Windows startup.");
-    eprintln!("Registry value: {}", cmd_value);
+    eprintln!("Registry value: {command}");
     Ok(())
 }
 
@@ -329,4 +321,40 @@ pub fn uninstall_startup() -> CmdResult {
 
     eprintln!("Bunker removed from Windows startup.");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_command_starts_the_exe_directly() {
+        assert_eq!(
+            startup_command(r"C:\Apps\Bunker\bunker.exe", None),
+            r#""C:\Apps\Bunker\bunker.exe""#
+        );
+        let command = startup_command(
+            r"\\host\share\bunker.exe",
+            Some(r"C:\Users\me\%TEMP%\config.yaml"),
+        );
+        // No cmd, so `%TEMP%` stays as written.
+        assert_eq!(
+            command,
+            r#""\\host\share\bunker.exe" -c "C:\Users\me\%TEMP%\config.yaml""#
+        );
+        assert!(!is_cmd_entry(&command));
+        assert_eq!(startup_exe_path(&command), Some(r"\\host\share\bunker.exe"));
+    }
+
+    /// Entries written by older Bunker builds are still read, so `status`
+    /// and `remove` keep working on existing installs.
+    #[test]
+    fn old_cmd_entries_are_recognised() {
+        let old =
+            r#"cmd /c cd /d "C:\Bunker" && "C:\Bunker\bunker.exe" -c "C:\Bunker\config.yaml""#;
+        assert!(is_cmd_entry(old));
+        assert_eq!(startup_exe_path(old), Some(r"C:\Bunker\bunker.exe"));
+        let old = r#"cmd /c cd /d "C:\Bunker" && "C:\Bunker\bunker.exe""#;
+        assert_eq!(startup_exe_path(old), Some(r"C:\Bunker\bunker.exe"));
+    }
 }

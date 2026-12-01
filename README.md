@@ -306,7 +306,7 @@ bunker --startup remove   # Remove auto-start
 bunker --startup status   # Show the startup entry
 ```
 
-Add `-c C:\path\to\config.yaml` to `--startup add` to start with a config other than the default. `--install` and `--uninstall` still work as older names for `add` and `remove`.
+Add `-c C:\path\to\config.yaml` to `--startup add` to start with a config other than the default. `--startup add` checks the config first and refuses an invalid one, since nobody sees the error at login. The entry starts `bunker.exe` directly; entries made by 0.1.5 go through `cmd` and keep working, and `--startup add` replaces them. `--install` and `--uninstall` still work as older names for `add` and `remove`.
 
 ### Step 5: Verify
 
