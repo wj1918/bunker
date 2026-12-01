@@ -71,6 +71,9 @@ pub enum Scope {
         local_ip: Option<IpAddr>,
         /// Empty means any source.
         remote_ips: Vec<String>,
+        /// Whether the rule also applies on networks Windows counts as
+        /// Public (`app.firewall_public_networks`).
+        public_networks: bool,
     },
     /// Any protocol, any port: upstream connections and DNS queries.
     Outbound,
@@ -92,6 +95,7 @@ impl RuleSpec {
                 protocol,
                 port,
                 remote_ips,
+                public_networks,
                 ..
             } => {
                 let from = if remote_ips.is_empty() {
@@ -99,7 +103,12 @@ impl RuleSpec {
                 } else {
                     remote_ips.join(",")
                 };
-                format!("in   {protocol} {port} from {from}")
+                let networks = if *public_networks {
+                    ""
+                } else {
+                    ", private/domain networks only"
+                };
+                format!("in   {protocol} {port} from {from}{networks}")
             }
         }
     }
@@ -183,6 +192,7 @@ fn normalize_entry(entry: &str) -> Option<(IpAddr, u8)> {
 /// The rules this config needs, bound to `program`.
 pub fn plan_rules(config: &Config, program: &str) -> Vec<RuleSpec> {
     let allowed = &config.proxy.security.allowed_source_ips;
+    let public_networks = config.app.firewall_public_networks;
     let mut rules = Vec::new();
     let mut inbound = |name: &'static str, protocol: &'static str, listen: &str| {
         if let Some((port, local_ip, remote_ips)) = inbound_reach(listen, allowed) {
@@ -194,6 +204,7 @@ pub fn plan_rules(config: &Config, program: &str) -> Vec<RuleSpec> {
                     port,
                     local_ip,
                     remote_ips,
+                    public_networks,
                 },
             });
         }
@@ -217,8 +228,17 @@ pub fn plan_rules(config: &Config, program: &str) -> Vec<RuleSpec> {
 /// Everything about `rule` except its name, as `netsh` arguments. Built as
 /// one raw string because netsh wants the quotes inside each `key="value"`.
 fn rule_settings(rule: &RuleSpec) -> String {
+    // Outbound is needed on every network. The text for `any` is what it
+    // always was, so the ids of existing rules stay valid.
+    let profile = match &rule.scope {
+        Scope::Inbound {
+            public_networks: false,
+            ..
+        } => "private,domain",
+        _ => "any",
+    };
     let mut args = format!(
-        "action=allow enable=yes profile=any program=\"{}\"",
+        "action=allow enable=yes profile={profile} program=\"{}\"",
         rule.program
     );
     match &rule.scope {
@@ -228,6 +248,7 @@ fn rule_settings(rule: &RuleSpec) -> String {
             port,
             local_ip,
             remote_ips,
+            ..
         } => {
             args.push_str(&format!(" dir=in protocol={protocol} localport={port}"));
             if let Some(ip) = local_ip {
@@ -1109,6 +1130,7 @@ dns:
                 local_ip: Some("192.168.1.1".parse().unwrap()),
                 // Loopback entries never cross the firewall and are left out.
                 remote_ips: vec!["192.168.1.0/24".to_string(), "10.0.0.5".to_string()],
+                public_networks: true,
             }
         );
         assert!(matches!(
@@ -1210,6 +1232,29 @@ dns:
         assert_eq!(normalize_entry("10.0.0.0/33"), None);
         assert_eq!(normalize_entry("10.0.0.0/-1"), None);
         assert_eq!(normalize_entry("nonsense"), None);
+    }
+
+    #[test]
+    fn inbound_rules_can_leave_out_public_networks() {
+        let mut private = lan_config();
+        private.app.firewall_public_networks = false;
+        let rules = plan_rules(&private, EXE);
+        assert!(
+            rule_settings(&rules[0]).starts_with("action=allow enable=yes profile=private,domain ")
+        );
+        assert!(rules[0]
+            .describe()
+            .ends_with("private/domain networks only"));
+        // Outbound is needed wherever the machine is.
+        assert!(rule_settings(&rules[3]).contains(" profile=any "));
+        // Rules made under the other setting show as outdated, so `add`
+        // replaces them.
+        let any = &plan_rules(&lan_config(), EXE)[0];
+        assert_ne!(fingerprint(&rules[0]), fingerprint(any));
+        assert_eq!(
+            fingerprint(&rules[3]),
+            fingerprint(&plan_rules(&lan_config(), EXE)[3])
+        );
     }
 
     #[test]

@@ -240,7 +240,16 @@ This asks for administrator rights (one UAC prompt) and creates rules from your 
 | Bunker DNS Server (TCP) | Inbound TCP on the DNS port, used for answers too large for UDP |
 | Bunker outbound | Outbound traffic from `bunker.exe`, needed on hosts that block outbound by default |
 
-Every rule applies only to `bunker.exe`. Inbound rules are limited to the listen address and to `allowed_source_ips`, and apply on all network profiles. A listener on `127.0.0.1` gets no inbound rule.
+Every rule applies only to `bunker.exe`. Inbound rules are limited to the listen address and to `allowed_source_ips`. A listener on `127.0.0.1` gets no inbound rule.
+
+By default the inbound rules apply on every network profile, Public included. Windows calls a network Public until told otherwise, and always for one it cannot identify (such as a LAN with no gateway), so limiting the rules to Private networks would cut many LANs off. On a laptop that joins public Wi-Fi, an allowlist like `192.168.1.0/24` also matches strangers on a café network that uses the same subnet. If your LAN is set to Private (Settings > Network & internet > Properties), limit the rules to Private and Domain networks:
+
+```yaml
+app:
+  firewall_public_networks: false
+```
+
+Then run `bunker --firewall add` again; `status` shows the old rules as outdated until you do.
 
 ```powershell
 bunker --firewall status   # show which rules exist (no administrator rights needed)

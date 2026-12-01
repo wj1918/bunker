@@ -357,12 +357,19 @@ pub struct AppConfig {
     #[cfg_attr(not(windows), allow(dead_code))]
     #[serde(default = "default_tray_enabled")]
     pub tray_enabled: bool,
+    /// Windows: whether the inbound rules `bunker --firewall add` creates
+    /// also apply while Windows counts the network as Public. `false`
+    /// limits them to Private and Domain networks.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    #[serde(default = "default_firewall_public_networks")]
+    pub firewall_public_networks: bool,
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
         AppConfig {
             tray_enabled: default_tray_enabled(),
+            firewall_public_networks: default_firewall_public_networks(),
         }
     }
 }
@@ -981,6 +988,13 @@ pub fn default_dns_upstream() -> String {
 }
 
 pub fn default_tray_enabled() -> bool {
+    true
+}
+
+/// On by default: Windows counts a network it cannot identify (a LAN with
+/// no gateway, say) as Public, and many home networks start out as Public.
+/// Rules limited to Private would cut those clients off without a word.
+pub fn default_firewall_public_networks() -> bool {
     true
 }
 
