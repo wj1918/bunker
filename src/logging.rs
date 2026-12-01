@@ -6,6 +6,7 @@ use flate2::Compression;
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tracing::Subscriber;
@@ -87,11 +88,20 @@ pub fn init_logging(config: &LoggingConfig) -> LogGuard {
 
     // The console uses `logging.format`. The file uses `logging.file.format`
     // when set, and otherwise the same format as the console.
-    let (file_layer, guard) = match &config.file {
-        Some(file_config) => {
-            let (file_writer, guard) = create_file_writer(file_config);
+    //
+    // A log folder that cannot be created or written used to panic at
+    // startup — at every login, for a startup entry. Now Bunker runs with
+    // console logging only and says why.
+    let mut file_problem = None;
+    let (file_layer, guard) = match config.file.as_ref().map(create_file_writer) {
+        Some(Ok((file_writer, guard))) => {
+            FILE_LOGGING.store(true, Ordering::Relaxed);
             let layer = format_layer(&config.file_format(), file_writer, Target::File);
             (Some(layer), Some(guard))
+        }
+        Some(Err(problem)) => {
+            file_problem = Some(problem);
+            (None, None)
         }
         None => (None, None),
     };
@@ -101,8 +111,16 @@ pub fn init_logging(config: &LoggingConfig) -> LogGuard {
         .with(format_layer(&config.format, io::stdout, Target::Console))
         .with(file_layer)
         .init();
+    if let Some(problem) = file_problem {
+        eprintln!("ERROR: {problem}. Logging to the console only.");
+        tracing::error!("{problem}. Logging to the console only.");
+    }
     LogGuard::holding(guard)
 }
+
+/// Whether log lines are going to a file: set once `init_logging` has opened
+/// it. The cleanup task has nothing to do otherwise.
+static FILE_LOGGING: AtomicBool = AtomicBool::new(false);
 
 /// Where a log layer writes.
 #[derive(Clone, Copy, PartialEq)]
@@ -133,9 +151,14 @@ where
 
 fn create_file_writer(
     config: &FileLoggingConfig,
-) -> (tracing_appender::non_blocking::NonBlocking, WorkerGuard) {
-    // Ensure log directory exists
-    fs::create_dir_all(&config.log_dir).ok();
+) -> Result<(tracing_appender::non_blocking::NonBlocking, WorkerGuard), String> {
+    let cannot = |e: &dyn std::fmt::Display| {
+        format!(
+            "cannot write log files in logging.file.log_dir {:?}: {e}",
+            config.log_dir
+        )
+    };
+    fs::create_dir_all(&config.log_dir).map_err(|e| cannot(&e))?;
 
     let rotation = match config.rotation {
         LogRotation::Daily => Rotation::DAILY,
@@ -143,13 +166,22 @@ fn create_file_writer(
         LogRotation::Never => Rotation::NEVER,
     };
 
-    let file_appender = RollingFileAppender::new(rotation, &config.log_dir, &config.file_prefix);
+    // `RollingFileAppender::new` panics when it cannot open the file; the
+    // builder reports it instead.
+    let file_appender = RollingFileAppender::builder()
+        .rotation(rotation)
+        .filename_prefix(&config.file_prefix)
+        .build(&config.log_dir)
+        .map_err(|e| cannot(&e))?;
 
-    tracing_appender::non_blocking(file_appender)
+    Ok(tracing_appender::non_blocking(file_appender))
 }
 
 /// Spawn a background task to compress rotated logs and clean up old files.
 pub fn spawn_log_cleanup_task(config: Arc<LoggingConfig>) {
+    if !FILE_LOGGING.load(Ordering::Relaxed) {
+        return;
+    }
     if let Some(ref file_config) = config.file {
         let log_dir = file_config.log_dir.clone();
         let file_prefix = file_config.file_prefix.clone();
@@ -542,6 +574,31 @@ mod tests {
             names_in(&dir),
             ["config.yaml", "proxy.log", "proxy.log.bak"]
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Regression: a log folder that could not be created made the file
+    /// writer panic at startup.
+    #[test]
+    fn an_unusable_log_folder_is_an_error_not_a_panic() {
+        let dir = scratch_dir("unusable");
+        // A file where the folder should be.
+        let blocked = dir.join("not-a-folder");
+        fs::write(&blocked, "x").unwrap();
+        let config = FileLoggingConfig {
+            log_dir: blocked.join("logs").to_string_lossy().into_owned(),
+            ..FileLoggingConfig::default()
+        };
+        let problem = create_file_writer(&config).err().unwrap();
+        assert!(problem.contains("logging.file.log_dir"), "{problem}");
+
+        // And a usable one still works.
+        let config = FileLoggingConfig {
+            log_dir: dir.join("logs").to_string_lossy().into_owned(),
+            ..FileLoggingConfig::default()
+        };
+        let (_writer, guard) = create_file_writer(&config).unwrap();
+        drop(guard);
         let _ = fs::remove_dir_all(&dir);
     }
 
