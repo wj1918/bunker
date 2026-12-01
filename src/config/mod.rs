@@ -979,6 +979,12 @@ pub struct FileLoggingConfig {
     /// Days to keep old log files (0 = keep forever)
     #[serde(default = "default_max_age_days")]
     pub max_age_days: u64,
+    /// Cap, in MiB, on the total size of the log files (0 = no cap). When
+    /// they add up to more, the oldest rotated files are deleted first. The
+    /// file being written is never deleted, so it alone can exceed the cap;
+    /// hourly rotation keeps it smaller.
+    #[serde(default = "default_max_total_size_mb")]
+    pub max_total_size_mb: u64,
     /// Compress rotated log files with gzip
     #[serde(default = "default_compress")]
     pub compress: bool,
@@ -1017,6 +1023,12 @@ fn default_max_age_days() -> u64 {
     7
 }
 
+/// A flood of refused connections can write gigabytes a day; age alone
+/// does not bound that.
+fn default_max_total_size_mb() -> u64 {
+    1024
+}
+
 fn default_compress() -> bool {
     true
 }
@@ -1028,6 +1040,7 @@ impl Default for FileLoggingConfig {
             file_prefix: default_log_file_prefix(),
             rotation: LogRotation::Daily,
             max_age_days: default_max_age_days(),
+            max_total_size_mb: default_max_total_size_mb(),
             compress: default_compress(),
             format: None,
         }
@@ -1847,7 +1860,15 @@ logging:
         assert_eq!(config.file_prefix, "proxy.log");
         assert_eq!(config.rotation, LogRotation::Daily);
         assert_eq!(config.max_age_days, 7);
+        assert_eq!(config.max_total_size_mb, 1024);
         assert!(config.compress);
+
+        // Existing file blocks without the new setting get the default.
+        let yaml = "logging:\n  file:\n    log_dir: logs\n";
+        let file = config_from(yaml).logging.file.unwrap();
+        assert_eq!(file.max_total_size_mb, 1024);
+        let yaml = "logging:\n  file:\n    max_total_size_mb: 0\n";
+        assert_eq!(config_from(yaml).logging.file.unwrap().max_total_size_mb, 0);
     }
 
     #[test]

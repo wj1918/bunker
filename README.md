@@ -207,6 +207,7 @@ logging:
     log_dir: "logs"
     rotation: daily
     max_age_days: 7
+    max_total_size_mb: 1024   # oldest rotated files are deleted beyond this
     compress: true
     # format: json   # optional: a different format for the file only
 
@@ -220,6 +221,8 @@ app:
 Each such test also makes Bunker reopen its connections to the upstreams (at most once every 10 seconds). A network change, such as Wi-Fi dropping and reconnecting, can leave the old ones unusable even though the network is back; this way Bunker recovers after a few failed lookups instead of needing a restart.
 
 **Log folder.** A relative `log_dir` is resolved against the folder that holds the config file, not the folder Bunker was started from, so a run from a terminal and one from the startup entry write to the same place. (Up to 0.1.5 it followed the working folder.) `log_dir` must not be the config file's own folder: Bunker refuses to start with that setting, because log cleanup compresses and deletes old log files there. If the folder cannot be created or written, Bunker starts anyway, logs to the console only, and says why.
+
+**Log size.** Besides `max_age_days`, `max_total_size_mb` (default 1024, `0` for no cap) bounds the log files together: checked every 10 minutes, the oldest rotated files are deleted until the total fits. The file being written is never deleted, so it can grow past the cap on its own; `rotation: hourly` keeps it smaller. With `rotation: never` there is nothing to delete.
 
 **Log format.** `logging.format` (`text` or `json`) applies to the console and to the log file. To use a different format for the file only, set `format` inside the `file:` block. Up to 0.1.5 the log file was always JSON, whatever `logging.format` said; if something reads your log file as JSON and your config has `format: text`, add `format: json` under `file:`.
 

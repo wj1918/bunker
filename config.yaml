@@ -148,6 +148,9 @@ logging:
   #   file_prefix: "proxy.log"
   #   rotation: daily                 # "daily", "hourly", or "never"
   #   max_age_days: 7                 # 0 = keep forever
+  #   max_total_size_mb: 1024         # cap on all log files together; the oldest
+  #                                   # rotated files go first (0 = no cap). The
+  #                                   # file being written is never cut
   #   compress: true                  # gzip rotated logs
   #   format: json                    # optional: a format for the file only,
   #                                   # e.g. text on the console, json in the file
