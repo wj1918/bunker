@@ -312,8 +312,17 @@ enum HeadEnd {
 /// than what is forwarded — and the bytes in between, framed as nothing, would
 /// reach the client as the start of the next response.
 fn find_head_end(buf: &[u8]) -> HeadEnd {
-    let mut from = 0;
-    while let Some(offset) = buf[from..].iter().position(|&b| b == b'\n') {
+    find_head_end_from(buf, 0)
+}
+
+/// `find_head_end`, looking only at line ends from `from` on. Every line end
+/// before `from` must already have been checked (a CRLF that ended no head),
+/// which holds when `from` is the length `buf` had at the previous call.
+fn find_head_end_from(buf: &[u8], mut from: usize) -> HeadEnd {
+    while let Some(offset) = buf
+        .get(from..)
+        .and_then(|rest| rest.iter().position(|&b| b == b'\n'))
+    {
         let lf = from + offset;
         if lf == 0 || buf[lf - 1] != b'\r' {
             return HeadEnd::BareLf;
@@ -324,6 +333,20 @@ fn find_head_end(buf: &[u8]) -> HeadEnd {
         from = lf + 1;
     }
     HeadEnd::Incomplete
+}
+
+/// Whether the head at the start of `buf` may be complete, judging only by
+/// the bytes from `from` on (see `find_head_end_from` for what `from` must
+/// satisfy). False means more bytes are needed; true means it is worth
+/// parsing the head (`parse_request_head` / `scan_response_head`), which then
+/// decides whether it is complete and well-formed.
+///
+/// Calling this with `from` set to the length the buffer had last time keeps
+/// the work of waiting for a head linear in its size. Parsing from the start
+/// after every read made a head that arrives a byte at a time cost time
+/// quadratic in its length.
+pub fn head_may_be_complete(buf: &[u8], from: usize) -> bool {
+    find_head_end_from(buf, from) != HeadEnd::Incomplete
 }
 
 /// Most headers parsed in one message head; more is rejected.
@@ -919,6 +942,40 @@ mod tests {
             find_head_end(b"HTTP/1.1 200 OK\r\n\r\na\nb"),
             HeadEnd::At(19)
         );
+    }
+
+    /// Resuming the search where the previous one stopped finds what a
+    /// search from the start finds, wherever the reads split the head.
+    #[test]
+    fn head_end_search_can_resume_where_it_stopped() {
+        for raw in [
+            &b"GET / HTTP/1.1\r\nHost: x\r\n\r\nbody"[..],
+            b"GET / HTTP/1.1\nHost: x\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: x\r\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\n\r\n",
+            b"\r\n\r\n",
+        ] {
+            let full = find_head_end(raw);
+            // Feed it in every pair of pieces, and a byte at a time.
+            for cut in 0..=raw.len() {
+                let first = find_head_end_from(&raw[..cut], 0);
+                let found = if first == HeadEnd::Incomplete {
+                    find_head_end_from(raw, cut)
+                } else {
+                    first
+                };
+                assert_eq!(found, full, "{raw:?} cut at {cut}");
+            }
+            let mut found = HeadEnd::Incomplete;
+            for len in 1..=raw.len() {
+                if !head_may_be_complete(&raw[..len], len - 1) {
+                    continue;
+                }
+                found = find_head_end(&raw[..len]);
+                break;
+            }
+            assert_eq!(found, full, "{raw:?} a byte at a time");
+        }
     }
 
     /// Regression: httparse ends a head at a bare-LF empty line, while the

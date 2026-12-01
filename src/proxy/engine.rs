@@ -14,8 +14,8 @@ use crate::proxy::forward::{
     parse_connect_target, rewrite_forward_with_metadata, ForwardError, Target,
 };
 use crate::proxy::framing::{
-    scan_response_head, BodyFraming, ChunkProgress, ChunkedTracker, MessageError, MessageMetadata,
-    ResponseBody, ResponseHead,
+    head_may_be_complete, scan_response_head, BodyFraming, ChunkProgress, ChunkedTracker,
+    MessageError, MessageMetadata, ResponseBody, ResponseHead,
 };
 use crate::security::{
     is_blocked_target, is_source_ip_allowed, resolved_addrs_blocked, RateLimiter,
@@ -210,10 +210,18 @@ pub async fn read_request<C: ProxyIo>(
 
     // ---- head ----
     let start = std::time::Instant::now();
+    // How much of `acc` has been looked at for the end of the head.
+    let mut scanned = 0;
     let (meta, framing, expects_continue) = loop {
-        #[cfg(test)]
-        HEAD_PARSES.with(|n| n.set(n.get() + 1));
-        match parse_request_head(acc, max_body) {
+        let state = if head_may_be_complete(acc, scanned) {
+            #[cfg(test)]
+            HEAD_PARSES.with(|n| n.set(n.get() + 1));
+            parse_request_head(acc, max_body)
+        } else {
+            RequestHead::Incomplete
+        };
+        scanned = acc.len();
+        match state {
             RequestHead::Complete {
                 meta,
                 framing,
@@ -1473,8 +1481,16 @@ async fn read_response_head<C: ProxyIo>(
     let mut acc: BytesMut = BytesMut::with_capacity(4096);
     let mut interim: Option<BytesMut> = None; // forwarded 1xx bytes, if any
     let mut interim_count = 0usize;
+    // How much of `acc` has been looked at for the end of the head.
+    let mut scanned = 0;
     loop {
-        match scan_response_head(&acc, head_request) {
+        let state = if head_may_be_complete(&acc, scanned) {
+            scan_response_head(&acc, head_request)
+        } else {
+            ResponseHead::Incomplete
+        };
+        scanned = acc.len();
+        match state {
             ResponseHead::Complete {
                 head,
                 interim: true,
@@ -1490,7 +1506,9 @@ async fn read_response_head<C: ProxyIo>(
                         .get_or_insert_with(BytesMut::new)
                         .extend_from_slice(&msg);
                 }
-                // The final response follows; rescan what's already buffered.
+                // The final response follows; scan what's already buffered
+                // from its start.
+                scanned = 0;
             }
             ResponseHead::Complete {
                 head,
@@ -3968,6 +3986,44 @@ mod tests {
         ]);
         let mut acc = BytesMut::new();
         assert!(block_on(relay_once(&mut ok, &mut acc, None, 100)).is_ok());
+    }
+
+    /// Regression: the head was parsed from its start after every read, so a
+    /// head arriving a byte at a time cost time quadratic in its length. It
+    /// is now parsed once, when its end has arrived.
+    #[test]
+    fn head_arriving_a_byte_at_a_time_is_parsed_once() {
+        let mut head = b"GET http://h/ HTTP/1.1\r\nHost: h\r\n".to_vec();
+        for i in 0..90 {
+            head.extend_from_slice(format!("X-Pad-{i}: {}\r\n", "v".repeat(40)).as_bytes());
+        }
+        head.extend_from_slice(b"\r\n");
+        HEAD_PARSES.with(|n| n.set(0));
+        let mut conn = MockConn::new(head.chunks(1).collect());
+        let mut acc = BytesMut::new();
+        let msg = block_on(relay_once(&mut conn, &mut acc, None, 0)).unwrap();
+        assert_eq!(msg.len(), head.len());
+        assert_eq!(HEAD_PARSES.with(|n| n.get()), 1);
+
+        // A bare LF is still caught however the head is split.
+        let bad = b"GET http://h/ HTTP/1.1\r\nHost: h\nX: y\r\n\r\n";
+        let mut conn = MockConn::new(bad.chunks(1).collect());
+        let mut acc = BytesMut::new();
+        assert!(matches!(
+            block_on(relay_once(&mut conn, &mut acc, None, 0)),
+            Err(RelayErr::Malformed)
+        ));
+    }
+
+    /// Same for responses: a trickled response head is still found, framed
+    /// and relayed correctly, including after an interim response.
+    #[test]
+    fn response_head_arriving_a_byte_at_a_time_is_relayed() {
+        let resp: &[u8] =
+            b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK";
+        let upstream = SharedConn::new(resp.chunks(1).collect());
+        let (client, _) = run_forward_test(vec![GET], std::slice::from_ref(&upstream));
+        assert_eq!(client.as_bytes(), resp);
     }
 
     /// Regression: every read re-scanned the whole request, so an upload sent
