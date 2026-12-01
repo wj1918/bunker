@@ -134,7 +134,7 @@ pub fn ip_in_cidr(ip: &IpAddr, network: &IpAddr, prefix_len: u8) -> bool {
 /// "Private" here means "not a public unicast address": besides the RFC 1918
 /// ranges it covers every special-purpose block a proxy has no business
 /// reaching on a client's behalf, and IPv6 forms that carry an IPv4 address
-/// inside them (NAT64, 6to4, IPv4-compatible), which are judged by that
+/// inside them (NAT64, 6to4, SIIT, IPv4-compatible), which are judged by that
 /// inner address.
 pub fn is_private_ip(ip: &IpAddr) -> bool {
     let ip = normalize_ip(ip);
@@ -144,14 +144,24 @@ pub fn is_private_ip(ip: &IpAddr) -> bool {
             if let Some(inner) = embedded_ipv4(ipv6) {
                 return is_special_ipv4(&inner);
             }
-            let first = ipv6.segments()[0];
+            let s = ipv6.segments();
+            let first = s[0];
             ipv6.is_loopback()              // ::1
             || ipv6.is_unspecified()        // ::
             || is_ipv6_unique_local(ipv6)   // fc00::/7 (unique local addresses)
             || is_ipv6_link_local(ipv6)     // fe80::/10 (link-local addresses)
             || (first & 0xffc0) == 0xfec0   // fec0::/10 (site-local, deprecated)
             || (first & 0xff00) == 0xff00   // ff00::/8 (multicast)
-            || (first == 0x2001 && ipv6.segments()[1] == 0x0db8) // 2001:db8::/32 (documentation)
+            || (first == 0x2001 && s[1] == 0x0db8) // 2001:db8::/32 (documentation)
+            // 64:ff9b:1::/48 (local-use NAT64): translated by a local
+            // translator, with a layout of its choosing, to IPv4 addresses
+            // that may well be internal ones.
+            || (first == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001)
+            // 2001::/32 (Teredo): tunnels to an IPv4 relay and client.
+            || (first == 0x2001 && s[1] == 0x0000)
+            || (s[..4] == [0x0100, 0, 0, 0]) // 100::/64 (discard-only)
+            || (first == 0x2001 && s[1] == 0x0002 && s[2] == 0) // 2001:2::/48 (benchmarking)
+            || (first == 0x2001 && (s[1] & 0xfff0) == 0x0010) // 2001:10::/28 (ORCHID)
         }
     }
 }
@@ -184,6 +194,10 @@ fn embedded_ipv4(ipv6: &Ipv6Addr) -> Option<std::net::Ipv4Addr> {
     if s[0] == 0x2002 {
         return Some(from(s[1], s[2])); // 2002::/16 (6to4)
     }
+    // ::ffff:0:a.b.c.d (IPv4-translated, SIIT).
+    if s[..6] == [0, 0, 0, 0, 0xffff, 0] {
+        return Some(from(s[6], s[7]));
+    }
     // ::a.b.c.d (IPv4-compatible, deprecated). `::` and `::1` are not this.
     if s[..6] == [0, 0, 0, 0, 0, 0] && (s[6] != 0 || s[7] > 1) {
         return Some(from(s[6], s[7]));
@@ -206,9 +220,70 @@ pub fn is_ipv6_link_local(ipv6: &Ipv6Addr) -> bool {
     (segments[0] & 0xffc0) == 0xfe80
 }
 
+/// The proxy host's own addresses, as (network, prefix length) blocks: each
+/// IPv4 address exactly, each IPv6 address exactly, and for a global IPv6
+/// address its whole /64 (the host can take any address in it, and privacy
+/// extensions keep adding new ones).
+///
+/// The private ranges already cover most of a host's addresses, but not a
+/// public one — on IPv6, every global address. Without this, `CONNECT
+/// [own-global-IPv6]:445` reached services on the proxy host itself, quite
+/// possibly ones its firewall keeps from the LAN.
+static LOCAL_BLOCKS: std::sync::RwLock<Vec<(IpAddr, u8)>> = std::sync::RwLock::new(Vec::new());
+
+/// The blocks to hold for a host with these interface addresses.
+fn local_blocks(addrs: impl IntoIterator<Item = IpAddr>) -> Vec<(IpAddr, u8)> {
+    let mut blocks: Vec<(IpAddr, u8)> = Vec::new();
+    for ip in addrs {
+        let ip = normalize_ip(&ip);
+        let block = match ip {
+            IpAddr::V4(_) => (ip, 32),
+            IpAddr::V6(v6) if !is_private_ip(&ip) => {
+                let net = u128::from(v6) & !((1u128 << 64) - 1);
+                (IpAddr::V6(Ipv6Addr::from(net)), 64)
+            }
+            IpAddr::V6(_) => (ip, 128),
+        };
+        if !blocks.contains(&block) {
+            blocks.push(block);
+        }
+    }
+    blocks
+}
+
+/// Replace the set of the host's own addresses (see `LOCAL_BLOCKS`).
+/// Returns how many blocks are now held.
+fn set_local_addresses(addrs: impl IntoIterator<Item = IpAddr>) -> usize {
+    let blocks = local_blocks(addrs);
+    let held = blocks.len();
+    *LOCAL_BLOCKS.write().unwrap_or_else(|p| p.into_inner()) = blocks;
+    held
+}
+
+/// Re-read the host's interface addresses into the blocked set. Called at
+/// startup and then periodically, since addresses come and go (DHCP, IPv6
+/// privacy addresses, VPNs). Returns how many blocks are now held, or the
+/// error if the interfaces could not be listed (the previous set is kept).
+pub fn refresh_local_addresses() -> std::io::Result<usize> {
+    let interfaces = if_addrs::get_if_addrs()?;
+    Ok(set_local_addresses(interfaces.iter().map(|i| i.ip())))
+}
+
+/// True if `ip` is one of the proxy host's own addresses (or in the /64 of
+/// one of its global IPv6 addresses).
+fn is_local_address(ip: &IpAddr) -> bool {
+    let ip = normalize_ip(ip);
+    LOCAL_BLOCKS
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .any(|(net, prefix)| ip_in_cidr(&ip, net, *prefix))
+}
+
 /// DNS-rebinding check on already-resolved addresses: returns Some(reason) if
-/// any resolved IP is private/internal and `block_private_ips` is on. Sync — the
-/// async resolution itself is the caller's job, so this works on any runtime.
+/// any resolved IP is private/internal, or one of the proxy host's own, and
+/// `block_private_ips` is on. Sync — the async resolution itself is the
+/// caller's job, so this works on any runtime.
 pub fn resolved_addrs_blocked(
     addrs: &[SocketAddr],
     security: &SecurityConfig,
@@ -217,6 +292,9 @@ pub fn resolved_addrs_blocked(
         for addr in addrs {
             if is_private_ip(&addr.ip()) {
                 return Some("DNS resolved to private/internal IP (rebinding blocked)");
+            }
+            if is_local_address(&addr.ip()) {
+                return Some("DNS resolved to an address of the proxy host");
             }
         }
     }
@@ -260,6 +338,32 @@ pub fn split_host_port(authority: &str) -> (&str, Option<u16>) {
     }
 }
 
+/// Check one `blocked_hosts` entry. An entry is a host name (or IP address),
+/// which blocks that host and everything under it, optionally written with a
+/// leading `*.` (same meaning). Nothing else is a pattern: `metadata.*` or
+/// `*internal` used to be accepted and then never matched anything, leaving
+/// the operator believing a host was blocked when it was not.
+pub fn check_blocked_host_entry(entry: &str) -> Result<(), String> {
+    let bad = |why: &str| Err(format!("blocked_hosts entry {entry:?} {why}"));
+    let name = entry.strip_prefix("*.").unwrap_or(entry);
+    if name.contains('*') {
+        return bad("has a wildcard other than a leading \"*.\", which is not supported");
+    }
+    if name.trim_end_matches('.').is_empty() {
+        return bad("names no host");
+    }
+    if name
+        .chars()
+        .any(|c| c.is_whitespace() || matches!(c, '/' | '@' | '[' | ']'))
+    {
+        return bad("is not a host name (no scheme, path, port or brackets)");
+    }
+    if name.contains(':') && name.parse::<std::net::Ipv6Addr>().is_err() {
+        return bad("is not a host name (no scheme, path, port or brackets)");
+    }
+    Ok(())
+}
+
 /// True if `host` is `domain` itself or a subdomain of it (`a.b.domain`),
 /// compared ASCII case-insensitively. An empty `domain` matches nothing.
 fn host_is_or_under(host: &str, domain: &str) -> bool {
@@ -295,12 +399,14 @@ pub fn is_blocked_target(
     // Hostnames are case-insensitive and may be written with a trailing dot
     // (the fully-qualified form). Both spellings resolve to the same host, so
     // match on the canonical form: `WWW.EVIL.COM` and `www.evil.com.` must hit
-    // a `*.evil.com` pattern exactly like `www.evil.com` does.
-    let host = host.strip_suffix('.').unwrap_or(host);
+    // a `*.evil.com` pattern exactly like `www.evil.com` does. Every trailing
+    // dot goes: stripping only one let `evil.com..` (which can still reach
+    // the host) past an `evil.com` entry.
+    let host = host.trim_end_matches('.');
 
     // Check blocked hosts patterns
     for pattern in &security.blocked_hosts {
-        let pattern = pattern.strip_suffix('.').unwrap_or(pattern);
+        let pattern = pattern.trim_end_matches('.');
         if let Some(domain) = pattern.strip_prefix("*.") {
             // Wildcard pattern like "*.internal": the domain and its subdomains.
             if host_is_or_under(host, domain) {
@@ -317,6 +423,9 @@ pub fn is_blocked_target(
         if let Ok(ip) = host.parse::<IpAddr>() {
             if is_private_ip(&ip) {
                 return Some("Private/internal IP blocked");
+            }
+            if is_local_address(&ip) {
+                return Some("Address of the proxy host blocked");
             }
         }
 
@@ -347,10 +456,12 @@ mod tests {
             allowed_source_ips: vec![],
             rate_limit: RateLimitConfig::default(),
             max_connections: 0,
+            max_connections_per_client: 0,
             max_request_body_bytes: 0,
             header_read_timeout_seconds: 0,
             upstream_read_timeout_seconds: 0,
             client_idle_timeout_seconds: 0,
+            tunnel_idle_timeout_seconds: 0,
             max_requests_per_connection: 0,
         }
     }
@@ -594,10 +705,12 @@ mod tests {
             allowed_source_ips: vec![],
             rate_limit: RateLimitConfig::default(),
             max_connections: 0,
+            max_connections_per_client: 0,
             max_request_body_bytes: 0,
             header_read_timeout_seconds: 0,
             upstream_read_timeout_seconds: 0,
             client_idle_timeout_seconds: 0,
+            tunnel_idle_timeout_seconds: 0,
             max_requests_per_connection: 0,
         };
 
@@ -616,10 +729,12 @@ mod tests {
             allowed_source_ips: vec![],
             rate_limit: RateLimitConfig::default(),
             max_connections: 0,
+            max_connections_per_client: 0,
             max_request_body_bytes: 0,
             header_read_timeout_seconds: 0,
             upstream_read_timeout_seconds: 0,
             client_idle_timeout_seconds: 0,
+            tunnel_idle_timeout_seconds: 0,
             max_requests_per_connection: 0,
         };
 
@@ -638,10 +753,12 @@ mod tests {
             allowed_source_ips: vec![],
             rate_limit: RateLimitConfig::default(),
             max_connections: 0,
+            max_connections_per_client: 0,
             max_request_body_bytes: 0,
             header_read_timeout_seconds: 0,
             upstream_read_timeout_seconds: 0,
             client_idle_timeout_seconds: 0,
+            tunnel_idle_timeout_seconds: 0,
             max_requests_per_connection: 0,
         };
 
@@ -880,10 +997,12 @@ mod tests {
             allowed_source_ips: vec![],
             rate_limit: RateLimitConfig::default(),
             max_connections: 0,
+            max_connections_per_client: 0,
             max_request_body_bytes: 0,
             header_read_timeout_seconds: 0,
             upstream_read_timeout_seconds: 0,
             client_idle_timeout_seconds: 0,
+            tunnel_idle_timeout_seconds: 0,
             max_requests_per_connection: 0,
         };
         // Should block subdomain patterns
@@ -902,10 +1021,12 @@ mod tests {
             allowed_source_ips: vec![],
             rate_limit: RateLimitConfig::default(),
             max_connections: 0,
+            max_connections_per_client: 0,
             max_request_body_bytes: 0,
             header_read_timeout_seconds: 0,
             upstream_read_timeout_seconds: 0,
             client_idle_timeout_seconds: 0,
+            tunnel_idle_timeout_seconds: 0,
             max_requests_per_connection: 0,
         };
         // Exact match
@@ -1033,6 +1154,65 @@ mod tests {
         assert!(is_blocked_target("example.com.", Some(80), &sec).is_none());
     }
 
+    /// Regression: only one trailing dot was stripped, so `evil.com..` got
+    /// past an `evil.com` entry.
+    #[test]
+    fn blocked_hosts_match_whatever_the_trailing_dots() {
+        let mut sec = default_security();
+        sec.blocked_hosts = vec!["evil.com".to_string(), "*.bad.example..".to_string()];
+        for host in [
+            "evil.com",
+            "evil.com.",
+            "evil.com..",
+            "EVIL.COM...",
+            "a.evil.com..",
+            "bad.example",
+            "x.bad.example...",
+        ] {
+            assert!(
+                is_blocked_target(host, Some(80), &sec).is_some(),
+                "{host} should be blocked"
+            );
+        }
+        assert!(is_blocked_target("notevil.com..", Some(80), &sec).is_none());
+    }
+
+    /// Regression: entries such as `metadata.*` (suggested by the config
+    /// template) were accepted but matched nothing. Only a leading `*.` is a
+    /// wildcard; anything else that can never match is refused at startup.
+    #[test]
+    fn blocked_host_entries_that_can_never_match_are_refused() {
+        for ok in [
+            "evil.com",
+            "*.internal",
+            "secret-server.local",
+            "evil.com.",
+            "10.1.2.3",
+            "::1",
+            "fd00::1",
+        ] {
+            assert!(check_blocked_host_entry(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "metadata.*",
+            "*internal",
+            "*.*.internal",
+            "ev*l.com",
+            "*",
+            "*.",
+            "",
+            ".",
+            "http://evil.com",
+            "evil.com/path",
+            "evil.com:8080",
+            "[::1]",
+            "user@evil.com",
+            "evil .com",
+        ] {
+            assert!(check_blocked_host_entry(bad).is_err(), "{bad:?}");
+        }
+    }
+
     /// Regression: only the best-known private ranges were blocked. Requests
     /// to other special-purpose addresses, and to IPv6 forms that wrap an
     /// IPv4 address, were attempted.
@@ -1056,6 +1236,16 @@ mod tests {
             "2002:c0a8:101::1", // 6to4 -> 192.168.1.1
             "::127.0.0.1",      // IPv4-compatible
             "::ffff:169.254.169.254",
+            "64:ff9b:1::a00:1",        // local-use NAT64
+            "64:ff9b:1:ffff::808:808", // local-use NAT64, any layout
+            "::ffff:0:a00:1",          // SIIT -> 10.0.0.1
+            "::ffff:0:7f00:1",         // SIIT -> 127.0.0.1
+            "2001::1",                 // Teredo
+            "2001:0:4136:e378:8000:63bf:3fff:fdd2",
+            "100::1",     // discard-only
+            "2001:2::1",  // benchmarking
+            "2001:10::1", // ORCHID
+            "2001:1f:ffff::1",
         ];
         for ip in private {
             assert!(
@@ -1076,6 +1266,11 @@ mod tests {
             "2001:4860:4860::8888",
             "64:ff9b::808:808", // NAT64 -> 8.8.8.8 (how IPv6-only networks reach IPv4)
             "2002:808:808::1",  // 6to4 -> 8.8.8.8
+            "::ffff:0:808:808", // SIIT -> 8.8.8.8
+            "64:ff9b:2::1",     // just outside local-use NAT64
+            "2001:3::1",
+            "2001:20::1",
+            "100:0:0:1::1",
         ];
         for ip in public {
             assert!(
@@ -1083,5 +1278,45 @@ mod tests {
                 "{ip} should be allowed"
             );
         }
+    }
+
+    /// Regression: the host's own public addresses — on IPv6, its global
+    /// ones — were not blocked, so a client could reach services on the
+    /// proxy host itself through it.
+    #[test]
+    fn the_proxy_hosts_own_addresses_are_blocked() {
+        // Addresses no other test uses: the set is process-wide.
+        let own_v4: IpAddr = "198.51.99.7".parse().unwrap();
+        let own_v6: IpAddr = "2a0f:dead:beef:1:aaaa:bbbb:cccc:dddd".parse().unwrap();
+        let held = set_local_addresses([
+            own_v4,
+            own_v6,
+            "fe80::1".parse().unwrap(),
+            "127.0.0.1".parse().unwrap(),
+        ]);
+        assert_eq!(held, 4);
+        let sec = SecurityConfig::default();
+        assert!(is_blocked_target("198.51.99.7", Some(445), &sec).is_some());
+        assert!(is_blocked_target("::ffff:198.51.99.7", Some(445), &sec).is_some());
+        // The whole /64 of a global IPv6 address: the host can use any of it.
+        assert!(is_blocked_target("2a0f:dead:beef:1::1", Some(445), &sec).is_some());
+        let addr = |s: &str| SocketAddr::new(s.parse().unwrap(), 80);
+        assert!(resolved_addrs_blocked(&[addr("2a0f:dead:beef:1::99")], &sec).is_some());
+        // Neighbours are not the host.
+        assert!(is_blocked_target("198.51.99.8", Some(445), &sec).is_none());
+        assert!(is_blocked_target("2a0f:dead:beef:2::1", Some(445), &sec).is_none());
+        // Only with block_private_ips on, like the rest of the address policy.
+        let off = SecurityConfig {
+            block_private_ips: false,
+            ..SecurityConfig::default()
+        };
+        assert!(is_blocked_target("198.51.99.7", Some(445), &off).is_none());
+    }
+
+    /// The interface list can be read here, and the loopback address is in it.
+    #[test]
+    fn local_addresses_can_be_read_from_the_interfaces() {
+        let blocks = local_blocks(if_addrs::get_if_addrs().unwrap().iter().map(|i| i.ip()));
+        assert!(blocks.contains(&("127.0.0.1".parse().unwrap(), 32)));
     }
 }

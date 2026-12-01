@@ -1,23 +1,21 @@
-//! Runtime-agnostic proxy engine: a common I/O interface (`ProxyIo`) plus the
-//! generic relay core written once against it. The two async runtimes bunker
-//! cares about — tokio (portable, incl. Windows) and monoio (Linux/io_uring) —
-//! unify only under a **thread-per-core, `!Send`** model: monoio is inherently
-//! that, and tokio matches it with a `current_thread` runtime + `LocalSet`. So
-//! the trait's futures need not be `Send`, the proxy core is written exactly
-//! once, and each runtime supplies a backend (a `ProxyIo` impl + a runner).
+//! The forward proxy: a common I/O interface (`ProxyIo`) plus the relay core
+//! written once against it. The two async runtimes bunker uses — tokio
+//! (portable, incl. Windows) and monoio (Linux/io_uring) — unify only under a
+//! **thread-per-core, `!Send`** model: monoio is inherently that, and tokio
+//! matches it with a `current_thread` runtime + `LocalSet`. So the trait's
+//! futures need not be `Send`, the proxy core is written exactly once, and
+//! each runtime supplies a backend (a `ProxyIo` impl + a runner).
 //!
-//! This module owns the portable pieces: the trait, the relay loop, the tokio
-//! backend, and a portable thread-per-core runner. The monoio backend lives in
-//! the Linux-only example (it can't compile on Windows).
-#![allow(dead_code)] // spike engine; not yet wired into the shipped binary
+//! This module holds the trait, the relay loop and both backends: tokio
+//! everywhere, and monoio on Linux when the `engine-uring` feature is built.
 
 use crate::config::{RateLimitConfig, SecurityConfig};
 use crate::proxy::forward::{
     parse_connect_target, rewrite_forward_with_metadata, ForwardError, Target,
 };
 use crate::proxy::framing::{
-    scan_response_head, BodyFraming, ChunkProgress, ChunkedTracker, MessageError, MessageMetadata,
-    ResponseBody, ResponseHead,
+    head_may_be_complete, is_connection_auth, scan_response_head, BodyFraming, ChunkProgress,
+    ChunkedTracker, MessageError, MessageMetadata, ResponseBody, ResponseHead,
 };
 use crate::security::{
     is_blocked_target, is_source_ip_allowed, resolved_addrs_blocked, RateLimiter,
@@ -58,6 +56,10 @@ pub struct EngineConfig {
     /// Longest wait for the client to send more of a request body or accept
     /// more of a response; zero = no limit. Idle limit, like the one above.
     pub client_idle_timeout: Duration,
+    /// Close a CONNECT tunnel once nothing has moved either way for this
+    /// long; zero = never. TCP keep-alive can't do this: a live but idle
+    /// peer answers its probes forever.
+    pub tunnel_idle_timeout: Duration,
     /// TCP keep-alive for client and upstream sockets. This is what notices a
     /// peer that vanished without closing on an idle CONNECT tunnel.
     pub tcp_keepalive: crate::config::TcpKeepaliveConfig,
@@ -69,6 +71,8 @@ pub struct EngineConfig {
     pub max_requests_per_conn: u32,
     /// Max concurrent client connections across all workers; 0 = unlimited.
     pub max_connections: usize,
+    /// Max concurrent connections from one client address; 0 = unlimited.
+    pub max_connections_per_client: usize,
     /// Emit per-request INFO logs for HTTP forwards and CONNECT tunnels.
     /// (`logging.log_requests`.)
     pub log_requests: bool,
@@ -119,6 +123,15 @@ pub trait ProxyIo {
         _dur: Duration,
     ) -> std::io::Result<usize> {
         self.read_append(acc).await
+    }
+    /// Check, without waiting, whether an idle upstream connection has
+    /// anything to read or has been closed. Either way it must not carry
+    /// another request: bytes that arrived unasked (say, the answer to a
+    /// request smuggled inside the previous one's body) would be taken as
+    /// the next response, and could reach a different client. The default
+    /// never finds anything.
+    fn stale(&self) -> bool {
+        false
     }
 }
 
@@ -181,7 +194,10 @@ pub enum BodyRest {
 /// pipelined next request.
 ///
 /// * `head_timeout` bounds the *total* time to receive the head (slowloris).
-/// * `body_idle_timeout` bounds each wait for more of the body, not the whole.
+/// * `body_timeout` bounds the *total* time to receive the part of the body
+///   read here (at most `stream_above` bytes), so a client can't hold the
+///   connection by trickling a small body a byte at a time. Whatever is
+///   streamed after it is bounded per wait instead (`pump_request_body`).
 /// * `max_body` (> 0) rejects a larger body: up front when it is declared, and
 ///   as soon as it is exceeded when it is chunked.
 ///
@@ -195,7 +211,7 @@ pub async fn read_request<C: ProxyIo>(
     src: &mut C,
     acc: &mut BytesMut,
     head_timeout: Option<Duration>,
-    body_idle_timeout: Option<Duration>,
+    body_timeout: Option<Duration>,
     max_body: u64,
     stream_above: usize,
 ) -> Result<RequestRead, RelayErr> {
@@ -203,10 +219,18 @@ pub async fn read_request<C: ProxyIo>(
 
     // ---- head ----
     let start = std::time::Instant::now();
+    // How much of `acc` has been looked at for the end of the head.
+    let mut scanned = 0;
     let (meta, framing, expects_continue) = loop {
-        #[cfg(test)]
-        HEAD_PARSES.with(|n| n.set(n.get() + 1));
-        match parse_request_head(acc, max_body) {
+        let state = if head_may_be_complete(acc, scanned) {
+            #[cfg(test)]
+            HEAD_PARSES.with(|n| n.set(n.get() + 1));
+            parse_request_head(acc, max_body)
+        } else {
+            RequestHead::Incomplete
+        };
+        scanned = acc.len();
+        match state {
             RequestHead::Complete {
                 meta,
                 framing,
@@ -238,14 +262,18 @@ pub async fn read_request<C: ProxyIo>(
     let head_end = meta.head_end;
 
     // ---- body ----
-    // One more read of the body, bounded by the idle limit if there is one.
+    let body_deadline = body_timeout.map(|t| std::time::Instant::now() + t);
+    // One more read of the body, if the deadline hasn't passed.
     async fn more<C: ProxyIo>(
         src: &mut C,
         acc: &mut BytesMut,
-        idle: Option<Duration>,
+        deadline: Option<std::time::Instant>,
     ) -> Result<(), RelayErr> {
-        let read = match idle {
-            Some(t) => src.read_append_timeout(acc, t).await,
+        let read = match deadline {
+            Some(at) => match at.checked_duration_since(std::time::Instant::now()) {
+                Some(left) if !left.is_zero() => src.read_append_timeout(acc, left).await,
+                _ => return Err(RelayErr::Closed), // body too slow
+            },
             None => src.read_append(acc).await,
         };
         match read {
@@ -272,7 +300,7 @@ pub async fn read_request<C: ProxyIo>(
                 return Err(RelayErr::Malformed);
             };
             if acc.len() < total && go_ahead_due {
-                if src.write_all(CONTINUE_100).await.is_err() {
+                if write_client(src, CONTINUE_100, body_timeout).await.is_err() {
                     return Err(RelayErr::Closed);
                 }
                 go_ahead_due = false;
@@ -291,7 +319,7 @@ pub async fn read_request<C: ProxyIo>(
                 });
             }
             while acc.len() < total {
-                more(src, acc, body_idle_timeout).await?;
+                more(src, acc, body_deadline).await?;
             }
             Ok(whole(acc, total, meta))
         }
@@ -324,12 +352,12 @@ pub async fn read_request<C: ProxyIo>(
                     });
                 }
                 if go_ahead_due {
-                    if src.write_all(CONTINUE_100).await.is_err() {
+                    if write_client(src, CONTINUE_100, body_timeout).await.is_err() {
                         return Err(RelayErr::Closed);
                     }
                     go_ahead_due = false;
                 }
-                more(src, acc, body_idle_timeout).await?;
+                more(src, acc, body_deadline).await?;
             }
         }
     }
@@ -350,9 +378,25 @@ pub trait Connect {
     /// Connect to an already-resolved, already-validated address (no second
     /// resolution — avoids a rebinding TOCTOU between validation and connect).
     async fn connect(&self, addr: SocketAddr) -> std::io::Result<Self::Conn>;
+    /// The time allowed for opening one upstream connection, all addresses
+    /// tried included; `None` = no limit.
+    fn connect_timeout(&self) -> Option<Duration> {
+        None
+    }
     /// Pump bytes both ways between an established client and upstream until
-    /// either side closes (the CONNECT tunnel). Consumes both connections.
-    async fn tunnel(client: Self::Conn, upstream: Self::Conn);
+    /// both sides have closed (the CONNECT tunnel), or until nothing has
+    /// moved either way for `idle`. Consumes both connections.
+    async fn tunnel(client: Self::Conn, upstream: Self::Conn, idle: Option<Duration>);
+}
+
+/// Buffer size for each direction of a CONNECT tunnel.
+const TUNNEL_BUF_BYTES: usize = 16 * 1024;
+
+/// How long a tunnel last active at `last` may still stay idle, or `None` if
+/// its `idle` limit has passed.
+fn tunnel_idle_left(last: std::time::Instant, idle: Duration) -> Option<Duration> {
+    idle.checked_sub(last.elapsed())
+        .filter(|left| !left.is_zero())
 }
 
 /// Outcome of resolving + validating a target before connecting.
@@ -426,13 +470,38 @@ async fn connect_fresh<K: Connect>(
 }
 
 /// Connect to the first of `addrs` that accepts, trying at most
-/// `MAX_CONNECT_ATTEMPTS` of them.
+/// `MAX_CONNECT_ATTEMPTS` of them, all within the connector's
+/// `connect_timeout` in total.
+///
+/// Each address used to get the whole timeout, so a host with three dead
+/// addresses held the request for three times the configured limit. Now
+/// every attempt but the last gets half of what is left (as curl does): a
+/// dead first address can't use up the budget, and the last one tried gets
+/// all that remains.
 async fn connect_first_reachable<K: Connect>(
     connector: &K,
     addrs: Vec<SocketAddr>,
 ) -> Result<(K::Conn, std::time::Instant), AcquireErr> {
-    for addr in addrs.into_iter().take(MAX_CONNECT_ATTEMPTS) {
-        if let Ok(conn) = connector.connect(addr).await {
+    let deadline = connector
+        .connect_timeout()
+        .map(|budget| std::time::Instant::now() + budget);
+    let tries = addrs.len().min(MAX_CONNECT_ATTEMPTS);
+    for (i, addr) in addrs.into_iter().take(tries).enumerate() {
+        let attempt = connector.connect(addr);
+        let connected = match deadline {
+            None => attempt.await.ok(),
+            Some(at) => {
+                let left = at.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                let slice = if i + 1 < tries { left / 2 } else { left };
+                <K::Conn as ProxyIo>::timeout(slice, attempt)
+                    .await
+                    .and_then(Result::ok)
+            }
+        };
+        if let Some(conn) = connected {
             crate::platform::outbound_block::upstream_succeeded();
             return Ok((conn, std::time::Instant::now()));
         }
@@ -599,15 +668,50 @@ fn new_pool<C>(
     )))
 }
 
+/// Longest spent writing a refusal or error response (403, 429, 502, ...)
+/// to a client.
+const REJECT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Sent when a client already holds `max_connections_per_client` connections.
+const RESP_429_CLIENT_CONNS: &[u8] = b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\
+Connection: close\r\nRetry-After: 1\r\n\r\n";
+
+/// Admission state shared by every worker: the per-IP rate limiter, the
+/// connection counts (in total and per client), and the throttle for the
+/// "not in the allowlist" log line.
+pub struct Admission {
+    limiter: Mutex<RateLimiter>,
+    conns: AtomicUsize,
+    per_client: Mutex<HashMap<IpAddr, usize>>,
+    dropped: DropLog,
+}
+
+impl Admission {
+    pub fn new(rate_limit: RateLimitConfig) -> Arc<Self> {
+        Arc::new(Admission {
+            limiter: Mutex::new(RateLimiter::new(rate_limit)),
+            conns: AtomicUsize::new(0),
+            per_client: Mutex::new(HashMap::new()),
+            dropped: DropLog::default(),
+        })
+    }
+
+    /// Connections currently admitted (and not yet finished).
+    #[cfg(test)]
+    fn open(&self) -> usize {
+        self.conns.load(Ordering::Acquire)
+    }
+}
+
 /// Outcome of admission control. `Reject(_)` carries the response bytes the
 /// caller should write to the socket before closing it — distinguishing
 /// rate-limit (429 + Retry-After) and capacity (503 + Retry-After) so the
 /// client knows what to do. Allowlist rejections are silent on purpose:
 /// unauthorized sources get no protocol-level signal back.
 pub enum AdmitDecision {
-    /// Accept the connection. `conns` has already been incremented; the caller
-    /// must hold a `ConnGuard` to release it on task end.
-    Allowed,
+    /// Accept the connection. The guard holds its slots (in total and for
+    /// its client); keep it until the connection is finished.
+    Allowed(ConnGuard),
     /// Reject without sending anything (allowlist).
     SilentDrop,
     /// Reject and send these bytes to the socket before closing.
@@ -615,17 +719,22 @@ pub enum AdmitDecision {
 }
 
 /// Admission control for a new client connection, shared by both runners:
-/// source-IP allowlist, global connection cap, per-IP rate limit (checked once
-/// per connection — for the per-request semantics gap see CODE_ANALYSIS_2 #5).
-fn admit(
-    cfg: &EngineConfig,
-    limiter: &Mutex<RateLimiter>,
-    conns: &AtomicUsize,
-    peer: IpAddr,
-) -> AdmitDecision {
+/// source-IP allowlist, global connection cap, per-client connection cap,
+/// per-IP rate limit (checked once per connection, not per request).
+fn admit(cfg: &EngineConfig, adm: &Arc<Admission>, peer: IpAddr) -> AdmitDecision {
     let allow = &cfg.security.allowed_source_ips;
     if !allow.is_empty() && !is_source_ip_allowed(&peer, allow) {
-        info!(client = %peer, "Connection dropped: source address not in allowed_source_ips");
+        // Anyone who can reach the port can trigger this, as fast as they
+        // can connect, so it is logged once a minute per address at most.
+        if let Some(suppressed) = adm.dropped.should_log(peer, std::time::Instant::now()) {
+            if suppressed > 0 {
+                // `suppressed`: drops from this address not logged since
+                // the previous line.
+                info!(client = %peer, suppressed, "Connection dropped: source address not in allowed_source_ips");
+            } else {
+                info!(client = %peer, "Connection dropped: source address not in allowed_source_ips");
+            }
+        }
         return AdmitDecision::SilentDrop;
     }
     // Reserve a connection slot atomically. Previously a Relaxed load + later
@@ -634,6 +743,7 @@ fn admit(
     // live count briefly reach `max + worker_count - 1`. The CAS loop below
     // makes the cap a strict ceiling and uses AcqRel ordering so the count
     // is observed consistently on weakly-ordered architectures.
+    let conns = &adm.conns;
     if cfg.max_connections > 0 {
         let mut cur = conns.load(Ordering::Acquire);
         loop {
@@ -651,15 +761,98 @@ fn admit(
         // task end, and we may use it for observability), but no cap check.
         conns.fetch_add(1, Ordering::AcqRel);
     }
-    // Rate-limit check AFTER the slot is reserved. If the limiter rejects we
-    // must give the slot back so the cap stays accurate. (Order: cap before
-    // limiter keeps capacity rejection cheaper than per-IP lookup.)
-    if !limiter.lock().unwrap().is_allowed(peer) {
-        conns.fetch_sub(1, Ordering::AcqRel);
+    // From here on, returning without the guard gives the slot back.
+    let mut guard = ConnGuard {
+        adm: Arc::clone(adm),
+        client: None,
+    };
+
+    // The global cap alone let one client hold every slot (idle CONNECT
+    // tunnels cost it nothing), locking everyone else out with 503s.
+    let client = crate::security::normalize_ip(&peer);
+    {
+        let mut per_client = adm
+            .per_client
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let held = per_client.entry(client).or_insert(0);
+        if cfg.max_connections_per_client > 0 && *held >= cfg.max_connections_per_client {
+            if *held == 0 {
+                per_client.remove(&client);
+            }
+            drop(per_client);
+            warn!(client = %peer, limit = cfg.max_connections_per_client, "Connection refused: max_connections_per_client reached");
+            return AdmitDecision::Reject(RESP_429_CLIENT_CONNS);
+        }
+        *held += 1;
+    }
+    guard.client = Some(client);
+
+    // Rate-limit check AFTER the slots are reserved; the guard gives them back
+    // if it rejects. (Order: cap before limiter keeps capacity rejection
+    // cheaper than per-IP lookup.) A panic elsewhere while holding the lock
+    // must not take every worker's accept loop down with it: the limiter's
+    // table is still usable.
+    let allowed = adm
+        .limiter
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .is_allowed(peer);
+    if !allowed {
         warn!(client = %peer, "Connection refused: rate limit exceeded");
         return AdmitDecision::Reject(crate::helpers::ACCEPT_RATELIMIT_RESP);
     }
-    AdmitDecision::Allowed
+    AdmitDecision::Allowed(guard)
+}
+
+/// How often the "not in the allowlist" line is logged per address at most.
+const DROP_LOG_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Addresses whose dropped connections are being counted. A flood from more
+/// addresses than this within one interval is not reported per address.
+const DROP_LOG_MAX_ADDRESSES: usize = 4096;
+
+/// Throttles the log line for connections from outside the allowlist: the
+/// first one from an address is logged, later ones within the interval are
+/// only counted, and the count is reported with the next line logged for
+/// that address. Without it a connect loop from any reachable host wrote a
+/// line per connection, enough to fill a disk.
+#[derive(Default)]
+struct DropLog {
+    seen: Mutex<HashMap<IpAddr, (std::time::Instant, u64)>>,
+}
+
+impl DropLog {
+    /// Whether to log a dropped connection from `peer` now; if so, how many
+    /// were dropped without a log line since the last one.
+    fn should_log(&self, peer: IpAddr, now: std::time::Instant) -> Option<u64> {
+        let mut seen = self.seen.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((last, suppressed)) = seen.get_mut(&peer) {
+            if now.duration_since(*last) < DROP_LOG_INTERVAL {
+                *suppressed += 1;
+                return None;
+            }
+            let reported = *suppressed;
+            *last = now;
+            *suppressed = 0;
+            return Some(reported);
+        }
+        if seen.len() >= DROP_LOG_MAX_ADDRESSES {
+            seen.retain(|_, (last, _)| now.duration_since(*last) < DROP_LOG_INTERVAL);
+            if seen.len() >= DROP_LOG_MAX_ADDRESSES {
+                return None;
+            }
+        }
+        seen.insert(peer, (now, 0));
+        Some(0)
+    }
+
+    /// Forget addresses that have been quiet for a whole interval. Their
+    /// uncounted drops, if any, are lost; the next one is logged afresh.
+    fn cleanup(&self, now: std::time::Instant) {
+        let mut seen = self.seen.lock().unwrap_or_else(|p| p.into_inner());
+        seen.retain(|_, (last, _)| now.duration_since(*last) < DROP_LOG_INTERVAL);
+    }
 }
 
 /// Pause before the next accept after `consecutive` failed ones. Accept can
@@ -678,31 +871,46 @@ fn log_accept_error(error: &std::io::Error, consecutive: u32) {
     }
 }
 
-/// Periodically drop rate-limiter records that have aged out of the window.
-/// Without this an address stays in the table until it is evicted for space,
-/// so the table only ever grows to its cap.
-fn spawn_rate_limiter_cleanup(limiter: Arc<Mutex<RateLimiter>>) {
+/// Periodically drop rate-limiter records that have aged out of the window,
+/// and forget quiet addresses in the drop-log throttle. Without this an
+/// address stays in the table until it is evicted for space, so the table
+/// only ever grows to its cap.
+fn spawn_admission_cleanup(adm: Arc<Admission>) {
     let _ = std::thread::Builder::new()
         .name("rate-limit-cleanup".into())
         .spawn(move || loop {
             std::thread::sleep(Duration::from_secs(60));
-            limiter
+            adm.limiter
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .cleanup();
+            adm.dropped.cleanup(std::time::Instant::now());
         });
 }
 
-/// Releases a reserved connection slot when the connection task ends.
-struct ConnGuard(Arc<AtomicUsize>);
-impl ConnGuard {
-    fn new(conns: Arc<AtomicUsize>) -> Self {
-        ConnGuard(conns)
-    }
+/// Holds an admitted connection's slots, in total and for its client, and
+/// gives them back when the connection task ends.
+pub struct ConnGuard {
+    adm: Arc<Admission>,
+    /// The client whose count this connection is in, once it has been added.
+    client: Option<IpAddr>,
 }
 impl Drop for ConnGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        if let Some(client) = self.client {
+            let mut per_client = self
+                .adm
+                .per_client
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(held) = per_client.get_mut(&client) {
+                *held -= 1;
+                if *held == 0 {
+                    per_client.remove(&client);
+                }
+            }
+        }
+        self.adm.conns.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -723,15 +931,15 @@ pub async fn proxy_forward<K: Connect>(
     let dns_client = &cfg.dns_client;
     let mut req_acc: BytesMut = BytesMut::with_capacity(512);
     // Fast 1-slot reuse for consecutive same-target requests on this client
-    // connection — avoids touching the shared pool in the common case. Carries
-    // the connection's created_at for pool lifetime accounting.
-    let mut current: Option<(Target, K::Conn, std::time::Instant)> = None;
+    // connection — avoids touching the shared pool in the common case.
+    let mut current: Option<Held<K::Conn>> = None;
     let mut served: u32 = 0;
     // Header-read (slowloris) timeout + request body-size limit from config.
     let head_timeout = (!cfg.header_read_timeout.is_zero()).then_some(cfg.header_read_timeout);
     let max_body = cfg.max_request_body_bytes;
     let read_timeout = (!cfg.upstream_read_timeout.is_zero()).then_some(cfg.upstream_read_timeout);
     let client_timeout = (!cfg.client_idle_timeout.is_zero()).then_some(cfg.client_idle_timeout);
+    let tunnel_idle = (!cfg.tunnel_idle_timeout.is_zero()).then_some(cfg.tunnel_idle_timeout);
 
     loop {
         // Read the head and — unless the body is large — the whole request.
@@ -754,12 +962,12 @@ pub async fn proxy_forward<K: Connect>(
             Ok(x) => x,
             Err(RelayErr::TooLarge) => {
                 warn!(client = %client_ip, limit = max_body, "Request body over the size limit");
-                let _ = client.write_all(RESP_413).await;
+                reply(&mut client, RESP_413).await;
                 break;
             }
             Err(RelayErr::Malformed) => {
                 warn!(client = %client_ip, "Malformed request rejected (bad head or body framing)");
-                let _ = client.write_all(RESP_400).await;
+                reply(&mut client, RESP_400).await;
                 break;
             }
             Err(RelayErr::Closed) => break, // EOF / slowloris timeout / stalled upload
@@ -769,33 +977,42 @@ pub async fn proxy_forward<K: Connect>(
         // the next request with an error instead would fail a request from a
         // client that did nothing wrong but reuse its connection.)
         served += 1;
-        let last_request = cfg.max_requests_per_conn > 0 && served >= cfg.max_requests_per_conn;
+        // The client's own wish counts too: `Connection: close`, or HTTP/1.0
+        // (whose connections close after each response unless it asks for
+        // keep-alive; keeping them open is not worth the corner cases).
+        let last_request = (cfg.max_requests_per_conn > 0 && served >= cfg.max_requests_per_conn)
+            || meta.version == 0
+            || asks_to_close(&req, &meta);
         let forwarded_for = cfg.forwarded_for.then_some(client_ip);
         let (target, head, body) =
             match rewrite_forward_with_metadata(&req, forwarded_for, Some(&meta)) {
                 Ok(x) => x,
-                Err(ForwardError::IsConnect) if !matches!(rest, BodyRest::Complete) => {
-                    // A CONNECT announcing a large body is not a tunnel request.
+                Err(ForwardError::IsConnect)
+                    if !matches!(rest, BodyRest::Complete) || req.len() > meta.head_end =>
+                {
+                    // A CONNECT announcing a body is not a tunnel request. (A
+                    // small one used to be read and silently dropped.)
                     warn!(client = %client_ip, "CONNECT with a request body rejected");
-                    let _ = client.write_all(RESP_400).await;
+                    reply(&mut client, RESP_400).await;
                     break;
                 }
                 Err(ForwardError::IsConnect) => {
                     // CONNECT tunnel: validate target, connect, 200, then pump bytes.
                     let Some(target) = parse_connect_target(&req) else {
                         warn!(client = %client_ip, "CONNECT without a valid host:port");
-                        let _ = client.write_all(RESP_400).await;
+                        reply(&mut client, RESP_400).await;
                         break;
                     };
                     if let Some(reason) =
                         is_blocked_target(&target.host, Some(target.port), security)
                     {
                         log_blocked(client_ip, &target, reason);
-                        let _ = client.write_all(RESP_403).await;
+                        reply(&mut client, RESP_403).await;
                         break;
                     }
                     if cfg.log_requests {
-                        // Per-request at DEBUG (was INFO) — see proxy/connect.rs.
+                        // Per-request lines are DEBUG so the default INFO
+                        // level stays quiet under normal traffic.
                         debug!(
                             client = %client_ip,
                             target = %format_args!("{}:{}", target.host, target.port),
@@ -803,8 +1020,8 @@ pub async fn proxy_forward<K: Connect>(
                         );
                     }
                     // Release any pooled HTTP upstream we were holding.
-                    if let Some((t, c, ca)) = current.take() {
-                        pool.borrow_mut().checkin(t.host, t.port, c, ca);
+                    if let Some(held) = current.take() {
+                        park(&pool, held);
                     }
                     // Resolve + validate (rebinding) + connect to the tunnel target.
                     let mut upstream =
@@ -812,24 +1029,31 @@ pub async fn proxy_forward<K: Connect>(
                             Ok((c, _)) => c, // tunnel conn isn't pooled; created_at unused
                             Err(AcquireErr::Blocked) => {
                                 log_blocked(client_ip, &target, REBINDING);
-                                let _ = client.write_all(RESP_403).await;
+                                reply(&mut client, RESP_403).await;
                                 break;
                             }
                             Err(AcquireErr::Failed(why)) => {
                                 log_upstream_failure(client_ip, &target, why);
-                                let _ = client.write_all(RESP_502).await;
+                                reply(&mut client, RESP_502).await;
                                 break;
                             }
                         };
-                    if client.write_all(CONNECT_OK).await.is_err() {
+                    if write_client(&mut client, CONNECT_OK, client_timeout)
+                        .await
+                        .is_err()
+                    {
                         break;
                     }
                     // Forward any bytes the client pipelined after the CONNECT head
                     // (e.g. an eager TLS ClientHello) before starting the pump.
-                    if !req_acc.is_empty() && upstream.write_all(&req_acc).await.is_err() {
+                    if !req_acc.is_empty()
+                        && write_client(&mut upstream, &req_acc, read_timeout)
+                            .await
+                            .is_err()
+                    {
                         break;
                     }
-                    K::tunnel(client, upstream).await; // consumes both; runs to close
+                    K::tunnel(client, upstream, tunnel_idle).await; // consumes both
                     return;
                 }
                 Err(e) => {
@@ -838,21 +1062,22 @@ pub async fn proxy_forward<K: Connect>(
                             "https:// URL in a plain request (HTTPS needs CONNECT)"
                         }
                         ForwardError::NoTarget => "no target host",
+                        ForwardError::Userinfo => "user name or password in the URL",
                         _ => "malformed request",
                     };
                     warn!(client = %client_ip, reason, "Request rejected");
-                    let _ = client.write_all(RESP_400).await;
+                    reply(&mut client, RESP_400).await;
                     break;
                 }
             };
         // SSRF: blocklist / port allowlist / literal private-IP.
         if let Some(reason) = is_blocked_target(&target.host, Some(target.port), security) {
             log_blocked(client_ip, &target, reason);
-            let _ = client.write_all(RESP_403).await;
+            reply(&mut client, RESP_403).await;
             break;
         }
         if cfg.log_requests {
-            // Per-request at DEBUG (was INFO) — see proxy/connect.rs.
+            // DEBUG, like the CONNECT line above.
             debug!(
                 client = %client_ip,
                 host = %target.host,
@@ -867,8 +1092,15 @@ pub async fn proxy_forward<K: Connect>(
         let head_request = method == b"HEAD";
         let idempotent = is_idempotent_method(method);
         // 1xx interim responses are forwarded, except to HTTP/1.0 clients,
-        // which don't know them (RFC 7231 §6.2).
-        let forward_interim = meta.version != 0;
+        // which don't know them (RFC 7231 §6.2). And except the origin's
+        // `100 Continue` when the client sent `Expect: 100-continue`: the
+        // proxy answers that itself (`read_request`), so the origin's would
+        // be a second one; or the body came along with the head, and the
+        // client needs none.
+        let interim = Interim {
+            forward: meta.version != 0,
+            drop_continue: request_header_has_token(&req, &meta, b"expect", b"100-continue"),
+        };
         // A body still on its way from the client can be sent only once, so
         // such a request is treated like a non-idempotent one below: it gets
         // a fresh connection and is never replayed.
@@ -882,31 +1114,38 @@ pub async fn proxy_forward<K: Connect>(
         // connection: if a reused keep-alive turned out to be dead we could
         // not tell whether the origin had already acted on the request, so we
         // could neither retry it safely nor avoid a spurious 502.
+        //
+        // A connection with anything to read before it has been asked is out
+        // of step with us (see `ProxyIo::stale`) and is never reused.
         let acquired = match current.take() {
-            Some((t, c, ca)) if idempotent && t == target => Ok((c, ca, true)),
+            Some(held) if idempotent && held.target == target && !held.conn.stale() => {
+                Ok((held.conn, held.created_at, true, held.shareable))
+            }
             held => {
-                if let Some((t, c, ca)) = held {
-                    pool.borrow_mut().checkin(t.host, t.port, c, ca); // park it
+                if let Some(held) = held {
+                    park(&pool, held);
                 }
-                if idempotent {
+                let fresh = if idempotent {
                     acquire(&connector, &pool, &target, security, dns_client).await
                 } else {
                     connect_fresh(&connector, &target, security, dns_client)
                         .await
                         .map(|(c, created_at)| (c, created_at, false))
-                }
+                };
+                // Anything from the pool was shareable when it went in.
+                fresh.map(|(c, created_at, reused)| (c, created_at, reused, true))
             }
         };
-        let (mut conn, mut created_at, reused) = match acquired {
-            Ok(triple) => triple,
+        let (mut conn, mut created_at, reused, mut shareable) = match acquired {
+            Ok(acquired) => acquired,
             Err(AcquireErr::Blocked) => {
                 log_blocked(client_ip, &target, REBINDING);
-                let _ = client.write_all(RESP_403).await;
+                reply(&mut client, RESP_403).await;
                 break;
             }
             Err(AcquireErr::Failed(why)) => {
                 log_upstream_failure(client_ip, &target, why);
-                let _ = client.write_all(RESP_502).await;
+                reply(&mut client, RESP_502).await;
                 break;
             }
         };
@@ -938,36 +1177,27 @@ pub async fn proxy_forward<K: Connect>(
                 }),
             };
             match sent {
-                Ok(()) => {
-                    read_response_head(&mut conn, head_request, forward_interim, read_timeout).await
-                }
+                Ok(()) => read_response_head(&mut conn, head_request, interim, read_timeout).await,
                 Err(PumpErr::Upstream { timed_out }) => Err(RoundtripFailed {
                     retryable: false,
                     timed_out,
                 }),
                 Err(PumpErr::TooLarge) => {
                     warn!(client = %client_ip, limit = max_body, "Request body over the size limit");
-                    let _ = client.write_all(RESP_413).await;
+                    reply(&mut client, RESP_413).await;
                     break;
                 }
                 Err(PumpErr::Malformed) => {
                     warn!(client = %client_ip, "Malformed request rejected (bad body framing)");
-                    let _ = client.write_all(RESP_400).await;
+                    reply(&mut client, RESP_400).await;
                     break;
                 }
                 // The client went away or stalled mid-upload: nobody to answer.
                 Err(PumpErr::ClientGone) => break,
             }
         } else {
-            match begin_roundtrip(
-                &mut conn,
-                &head,
-                &body,
-                head_request,
-                forward_interim,
-                read_timeout,
-            )
-            .await
+            match begin_roundtrip(&mut conn, &head, &body, head_request, interim, read_timeout)
+                .await
             {
                 Ok(r) => Ok(r),
                 Err(failed) if reused && idempotent && failed.retryable => {
@@ -975,12 +1205,13 @@ pub async fn proxy_forward<K: Connect>(
                         Ok((fresh, fresh_ca)) => {
                             conn = fresh;
                             created_at = fresh_ca;
+                            shareable = true;
                             begin_roundtrip(
                                 &mut conn,
                                 &head,
                                 &body,
                                 head_request,
-                                forward_interim,
+                                interim,
                                 read_timeout,
                             )
                             .await
@@ -1000,10 +1231,35 @@ pub async fn proxy_forward<K: Connect>(
                     (RESP_502, "no valid response")
                 };
                 log_upstream_failure(client_ip, &target, why);
-                let _ = client.write_all(status).await;
+                reply(&mut client, status).await;
                 break;
             }
         };
+
+        // A 407 is about authenticating to a proxy, and the client's proxy
+        // is this one, which asks for nothing: relayed, it would have the
+        // client offer the origin (whoever runs it) its proxy credentials.
+        if started.status == 407 {
+            warn!(
+                client = %client_ip,
+                target = %format_args!("{}:{}", target.host, target.port),
+                reason = "upstream asked for proxy authentication (407)",
+                "Upstream request failed"
+            );
+            reply(&mut client, RESP_502).await;
+            break;
+        }
+
+        // NTLM and Negotiate authenticate the connection, not the request:
+        // once either has been offered or used on it, it belongs to this
+        // client and is never put in the shared pool for another one.
+        let request_auth = meta.headers.iter().any(|h| {
+            req[h.name.clone()].eq_ignore_ascii_case(b"authorization")
+                && is_connection_auth(&req[h.value.clone()])
+        });
+        if request_auth || started.connection_auth {
+            shareable = false;
+        }
 
         // Relay the response as it arrives. From here on the client has (or is
         // about to have) part of the response, so a failure can only be
@@ -1020,8 +1276,22 @@ pub async fn proxy_forward<K: Connect>(
 
         // Keep the upstream for the next request (fast path) only if it can
         // carry one; otherwise it is dropped (closed) here.
-        if relayed.upstream_reusable {
-            current = Some((target, conn, created_at));
+        //
+        // Nor after a body on a method that gives a body no meaning: an origin
+        // that ignores it would read it as a request of its own (smuggled in
+        // by the client), and that request's answer would be waiting for the
+        // next one sent on this connection.
+        let ignorable_body = matches!(method, b"GET" | b"HEAD" | b"OPTIONS" | b"TRACE")
+            && (streaming || !body.is_empty());
+        // An HTTP/1.0 request went upstream as HTTP/1.0; the origin may well
+        // close after answering it, whatever its response says.
+        if relayed.upstream_reusable && !ignorable_body && meta.version != 0 {
+            current = Some(Held {
+                target,
+                conn,
+                created_at,
+                shareable,
+            });
         }
         if !relayed.client_open || last_request {
             break;
@@ -1029,8 +1299,49 @@ pub async fn proxy_forward<K: Connect>(
     }
 
     // Return the live upstream (if any) to the pool for cross-connection reuse.
-    if let Some((t, c, ca)) = current {
-        pool.borrow_mut().checkin(t.host, t.port, c, ca);
+    if let Some(held) = current {
+        park(&pool, held);
+    }
+}
+
+/// True if a `name` header of the request lists `token` (both compared
+/// case-insensitively).
+fn request_header_has_token(req: &[u8], meta: &MessageMetadata, name: &[u8], token: &[u8]) -> bool {
+    meta.headers
+        .iter()
+        .filter(|h| req[h.name.clone()].eq_ignore_ascii_case(name))
+        .flat_map(|h| req[h.value.clone()].split(|&c| c == b','))
+        .any(|t| t.trim_ascii().eq_ignore_ascii_case(token))
+}
+
+/// True if the request has `Connection: close`.
+fn asks_to_close(req: &[u8], meta: &MessageMetadata) -> bool {
+    request_header_has_token(req, meta, b"connection", b"close")
+}
+
+/// An upstream connection kept by a client connection for its next request.
+struct Held<C> {
+    target: Target,
+    conn: C,
+    /// When the connection was opened (for the pool's lifetime limit).
+    created_at: std::time::Instant,
+    /// Whether it may be handed to other clients through the pool. Not after
+    /// connection-bound authentication (NTLM, Negotiate) was used on it.
+    shareable: bool,
+}
+
+/// Put a held connection in the pool for other clients, or close it if it
+/// must not be shared or already has something unasked to read.
+fn park<C: ProxyIo>(pool: &SharedPool<C>, held: Held<C>) {
+    if held.shareable && !held.conn.stale() {
+        let Held {
+            target,
+            conn,
+            created_at,
+            ..
+        } = held;
+        pool.borrow_mut()
+            .checkin(target.host, target.port, conn, created_at);
     }
 }
 
@@ -1071,8 +1382,15 @@ async fn acquire<K: Connect>(
     security: &SecurityConfig,
     dns_client: &Arc<crate::dns::DnsClient>,
 ) -> Result<(K::Conn, std::time::Instant, bool), AcquireErr> {
-    if let Some((c, created_at)) = pool.borrow_mut().checkout(&target.host, target.port) {
-        return Ok((c, created_at, true));
+    // Skip (and close) connections that have something unasked to read or
+    // have been closed: see `ProxyIo::stale`.
+    loop {
+        let Some((c, created_at)) = pool.borrow_mut().checkout(&target.host, target.port) else {
+            break;
+        };
+        if !c.stale() {
+            return Ok((c, created_at, true));
+        }
     }
     connect_fresh(connector, target, security, dns_client)
         .await
@@ -1099,6 +1417,9 @@ struct ResponseStarted {
     head: usize,
     body: ResponseBody,
     keep_alive: bool,
+    status: u16,
+    /// A 401 offering NTLM or Negotiate (see `framing::is_connection_auth`).
+    connection_auth: bool,
 }
 
 /// A round-trip that produced no response head.
@@ -1116,6 +1437,16 @@ impl RoundtripFailed {
         retryable: false,
         timed_out: false,
     };
+}
+
+/// Which 1xx interim responses from the upstream are relayed to the client.
+#[derive(Debug, Clone, Copy)]
+struct Interim {
+    /// Relay them at all (not to HTTP/1.0 clients).
+    forward: bool,
+    /// Except `100 Continue`, when the request carried
+    /// `Expect: 100-continue`: the proxy has handled that itself.
+    drop_continue: bool,
 }
 
 /// Upper bound on 1xx interim responses per request, so an upstream can't keep
@@ -1143,6 +1474,12 @@ async fn write_client<C: ProxyIo>(
     }
 }
 
+/// Send a refusal or error response, with a bounded wait: the connection is
+/// closed right after, so a client that doesn't read it gets no longer.
+async fn reply<C: ProxyIo>(client: &mut C, response: &[u8]) {
+    let _ = write_client(client, response, Some(REJECT_WRITE_TIMEOUT)).await;
+}
+
 /// One read from the upstream, bounded by the idle timeout when one is set.
 async fn read_upstream<C: ProxyIo>(
     conn: &mut C,
@@ -1162,7 +1499,7 @@ async fn read_upstream<C: ProxyIo>(
 ///
 /// The head is framed with the response rules of RFC 7230 §3.3.3 (see
 /// `scan_response_head`): `head_request` suppresses the body, and 1xx interim
-/// responses are skipped over (and kept for relaying when `forward_interim`).
+/// responses are skipped over (and kept for relaying as `interim` says).
 /// Nothing is written to the client here, so a failure can still be answered
 /// with an error status or, when `retryable`, a second attempt.
 async fn begin_roundtrip<C: ProxyIo>(
@@ -1170,11 +1507,11 @@ async fn begin_roundtrip<C: ProxyIo>(
     head: &Bytes,
     body: &Bytes,
     head_request: bool,
-    forward_interim: bool,
+    interim: Interim,
     read_timeout: Option<Duration>,
 ) -> Result<ResponseStarted, RoundtripFailed> {
     send_request(conn, head, body, read_timeout).await?;
-    read_response_head(conn, head_request, forward_interim, read_timeout).await
+    read_response_head(conn, head_request, interim, read_timeout).await
 }
 
 /// Write a request head and the body bytes in hand to the upstream.
@@ -1241,17 +1578,20 @@ async fn pump_request_body<C: ProxyIo>(
                 *left -= take;
                 (take as usize, *left == 0)
             }
-            BodyRest::Chunked { tracker, seen } => match tracker.advance(acc) {
-                ChunkProgress::Malformed => return Err(PumpErr::Malformed),
-                ChunkProgress::Done(n) => (n, true),
-                ChunkProgress::More(n) => {
-                    *seen += n as u64;
-                    if max_body > 0 && *seen > max_body {
-                        return Err(PumpErr::TooLarge);
-                    }
-                    (n, false)
+            BodyRest::Chunked { tracker, seen } => {
+                let (n, done) = match tracker.advance(acc) {
+                    ChunkProgress::Malformed => return Err(PumpErr::Malformed),
+                    ChunkProgress::Done(n) => (n, true),
+                    ChunkProgress::More(n) => (n, false),
+                };
+                // The last piece counts too: it can carry up to a read's
+                // worth of chunk data before the terminator.
+                *seen += n as u64;
+                if max_body > 0 && *seen > max_body {
+                    return Err(PumpErr::TooLarge);
                 }
-            },
+                (n, done)
+            }
         };
         if ready > 0 {
             let written = match upstream_timeout {
@@ -1283,20 +1623,34 @@ async fn pump_request_body<C: ProxyIo>(
 }
 
 /// Read from the upstream until the final response head is in.
+///
+/// `read_timeout` bounds the whole head (interim responses included), not
+/// just each wait: an upstream sending a byte now and then could otherwise
+/// hold the request open indefinitely.
 async fn read_response_head<C: ProxyIo>(
     conn: &mut C,
     head_request: bool,
-    forward_interim: bool,
+    policy: Interim,
     read_timeout: Option<Duration>,
 ) -> Result<ResponseStarted, RoundtripFailed> {
+    let deadline = read_timeout.map(|t| std::time::Instant::now() + t);
     let mut acc: BytesMut = BytesMut::with_capacity(4096);
     let mut interim: Option<BytesMut> = None; // forwarded 1xx bytes, if any
     let mut interim_count = 0usize;
+    // How much of `acc` has been looked at for the end of the head.
+    let mut scanned = 0;
     loop {
-        match scan_response_head(&acc, head_request) {
+        let state = if head_may_be_complete(&acc, scanned) {
+            scan_response_head(&acc, head_request)
+        } else {
+            ResponseHead::Incomplete
+        };
+        scanned = acc.len();
+        match state {
             ResponseHead::Complete {
                 head,
                 interim: true,
+                status,
                 ..
             } => {
                 interim_count += 1;
@@ -1304,17 +1658,21 @@ async fn read_response_head<C: ProxyIo>(
                     return Err(RoundtripFailed::BAD_RESPONSE);
                 }
                 let msg = acc.split_to(head);
-                if forward_interim {
+                if policy.forward && !(status == 100 && policy.drop_continue) {
                     interim
                         .get_or_insert_with(BytesMut::new)
                         .extend_from_slice(&msg);
                 }
-                // The final response follows; rescan what's already buffered.
+                // The final response follows; scan what's already buffered
+                // from its start.
+                scanned = 0;
             }
             ResponseHead::Complete {
                 head,
                 keep_alive,
                 body,
+                status,
+                connection_auth,
                 ..
             } => {
                 return Ok(ResponseStarted {
@@ -1323,6 +1681,8 @@ async fn read_response_head<C: ProxyIo>(
                     head,
                     body,
                     keep_alive,
+                    status,
+                    connection_auth,
                 })
             }
             ResponseHead::Error(_) => return Err(RoundtripFailed::BAD_RESPONSE),
@@ -1331,7 +1691,19 @@ async fn read_response_head<C: ProxyIo>(
                     return Err(RoundtripFailed::BAD_RESPONSE); // head never ends
                 }
                 let nothing_yet = interim_count == 0 && acc.is_empty();
-                match read_upstream(conn, &mut acc, read_timeout).await {
+                let left = match deadline {
+                    Some(at) => match at.checked_duration_since(std::time::Instant::now()) {
+                        Some(left) if !left.is_zero() => Some(left),
+                        _ => {
+                            return Err(RoundtripFailed {
+                                retryable: false,
+                                timed_out: true,
+                            })
+                        }
+                    },
+                    None => None,
+                };
+                match read_upstream(conn, &mut acc, left).await {
                     Ok(n) if n > 0 => {}
                     Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
                         return Err(RoundtripFailed {
@@ -1352,23 +1724,71 @@ async fn read_response_head<C: ProxyIo>(
     }
 }
 
-/// A copy of a response head that tells the client the connection will close:
-/// any `Connection` header is replaced by `Connection: close`. `head` is a
-/// complete, already-validated head ending in an empty line.
-fn head_with_connection_close(head: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(head.len() + 24);
+/// Response headers that describe the upstream hop only and are not passed
+/// to the client (RFC 7230 §6.1). `Transfer-Encoding` is hop-by-hop too, but
+/// stays: the body is relayed as it came, so it keeps its framing.
+const HOP_BY_HOP_RESPONSE: &[&[u8]] = &[
+    b"connection",
+    b"keep-alive",
+    b"proxy-authenticate",
+    b"proxy-authentication-info",
+    b"proxy-connection",
+    b"te",
+    b"upgrade",
+];
+
+/// The response head as the client should get it, or `None` when it can go
+/// as it came: the upstream hop's own headers (see `HOP_BY_HOP_RESPONSE`, and
+/// any header named in `Connection`) removed, and, when `close`, a
+/// `Connection: close` telling the client this connection ends after it.
+/// `head` is a complete, already-validated head ending in an empty line.
+fn client_response_head(head: &[u8], close: bool) -> Option<Vec<u8>> {
     let lines = head.strip_suffix(b"\r\n\r\n").unwrap_or(head);
-    for line in lines.split_inclusive(|&b| b == b'\n') {
-        let name = line.split(|&b| b == b':').next().unwrap_or(&[]);
-        if !name.eq_ignore_ascii_case(b"connection") {
+    let mut lines = lines.split_inclusive(|&b| b == b'\n');
+    let status = lines.next().unwrap_or_default();
+    let fields: Vec<(&[u8], &[u8])> = lines
+        .map(|line| {
+            let name = line.split(|&b| b == b':').next().unwrap_or_default();
+            (name, line)
+        })
+        .collect();
+    let nominated: Vec<&[u8]> = fields
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case(b"connection"))
+        .flat_map(|(name, line)| {
+            let value = line.get(name.len() + 1..).unwrap_or_default();
+            value.split(|&b| b == b',')
+        })
+        .map(|token| token.trim_ascii())
+        .filter(|token| {
+            !token.eq_ignore_ascii_case(b"content-length")
+                && !token.eq_ignore_ascii_case(b"transfer-encoding")
+        })
+        .collect();
+    let dropped = |name: &[u8]| {
+        HOP_BY_HOP_RESPONSE
+            .iter()
+            .chain(nominated.iter())
+            .any(|h| name.eq_ignore_ascii_case(h))
+    };
+    if !close && !fields.iter().any(|(name, _)| dropped(name)) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(head.len() + 24);
+    out.extend_from_slice(status);
+    for (name, line) in &fields {
+        if !dropped(name) {
             out.extend_from_slice(line);
         }
     }
     if !out.ends_with(b"\n") {
         out.extend_from_slice(b"\r\n");
     }
-    out.extend_from_slice(b"Connection: close\r\n\r\n");
-    out
+    if close {
+        out.extend_from_slice(b"Connection: close\r\n");
+    }
+    out.extend_from_slice(b"\r\n");
+    Some(out)
 }
 
 /// What relaying a response left behind.
@@ -1410,17 +1830,18 @@ async fn relay_response<C: ProxyIo>(
         mut head,
         body,
         keep_alive,
+        ..
     } = started;
     if let Some(pre) = interim {
         if write_client(client, &pre, client_timeout).await.is_err() {
             return Relayed::ABORTED;
         }
     }
-    // The proxy is about to close the client connection (request cap): say so
-    // in this response, so the client opens a new connection for its next
-    // request instead of sending it into a closed one.
-    if announce_close {
-        let rewritten = head_with_connection_close(&buf[..head]);
+    // The upstream hop's own headers are not passed on. And when the proxy
+    // is about to close the client connection (request cap, or the client
+    // asked), say so in this response, so the client opens a new connection
+    // for its next request instead of sending it into a closed one.
+    if let Some(rewritten) = client_response_head(&buf[..head], announce_close) {
         if write_client(client, &rewritten, client_timeout)
             .await
             .is_err()
@@ -1550,12 +1971,10 @@ async fn relay_response<C: ProxyIo>(
 // ===================== tokio backend (portable) =====================
 
 mod tokio_backend {
-    use super::{proxy_forward, ConnGuard, Connect, EngineConfig, ProxyIo};
-    use crate::security::RateLimiter;
+    use super::{proxy_forward, Admission, Connect, EngineConfig, ProxyIo};
     use bytes::BytesMut;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-    use std::sync::atomic::AtomicUsize;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     /// `ProxyIo` over a tokio TcpStream.
@@ -1617,6 +2036,14 @@ mod tokio_backend {
         ) -> Option<F::Output> {
             tokio::time::timeout(dur, fut).await.ok()
         }
+        fn stale(&self) -> bool {
+            // tokio sockets are non-blocking, so this returns at once.
+            let mut probe = [std::mem::MaybeUninit::<u8>::uninit(); 1];
+            match socket2::SockRef::from(&self.0).peek(&mut probe) {
+                Err(e) => e.kind() != std::io::ErrorKind::WouldBlock,
+                Ok(_) => true, // data waiting (n > 0) or closed (n == 0)
+            }
+        }
     }
 
     /// Opens upstream connections via tokio. Hostname resolution is delegated
@@ -1643,9 +2070,59 @@ mod tokio_backend {
             let _ = crate::helpers::apply_tcp_keepalive(&stream, &self.tcp_keepalive);
             Ok(TokioConn(stream))
         }
-        async fn tunnel(mut client: TokioConn, mut upstream: TokioConn) {
-            // tokio's built-in bidirectional copy (32 KiB buffers each way).
-            let _ = tokio::io::copy_bidirectional(&mut client.0, &mut upstream.0).await;
+        fn connect_timeout(&self) -> Option<std::time::Duration> {
+            (!self.connect_timeout.is_zero()).then_some(self.connect_timeout)
+        }
+        async fn tunnel(
+            mut client: TokioConn,
+            mut upstream: TokioConn,
+            idle: Option<std::time::Duration>,
+        ) {
+            let Some(idle) = idle else {
+                // tokio's built-in bidirectional copy.
+                let _ = tokio::io::copy_bidirectional(&mut client.0, &mut upstream.0).await;
+                return;
+            };
+            let last = std::cell::Cell::new(std::time::Instant::now());
+            let (mut cr, mut cw) = client.0.split();
+            let (mut ur, mut uw) = upstream.0.split();
+            // Both directions until both have ended; the first error ends
+            // the tunnel (as copy_bidirectional does).
+            let pumps = async {
+                tokio::try_join!(pump(&mut cr, &mut uw, &last), pump(&mut ur, &mut cw, &last))
+            };
+            let watchdog = async {
+                while let Some(left) = super::tunnel_idle_left(last.get(), idle) {
+                    tokio::time::sleep(left).await;
+                }
+            };
+            tokio::select! {
+                _ = pumps => {}
+                _ = watchdog => {}
+            }
+        }
+    }
+
+    /// Copy one direction of a tunnel until the reader ends, then pass the
+    /// end on by shutting down the writer. Records each piece moved in
+    /// `last`, for the idle limit.
+    async fn pump<R, W>(
+        from: &mut R,
+        to: &mut W,
+        last: &std::cell::Cell<std::time::Instant>,
+    ) -> std::io::Result<()>
+    where
+        R: tokio::io::AsyncRead + Unpin,
+        W: tokio::io::AsyncWrite + Unpin,
+    {
+        let mut buf = vec![0u8; super::TUNNEL_BUF_BYTES];
+        loop {
+            let n = from.read(&mut buf).await?;
+            if n == 0 {
+                return to.shutdown().await;
+            }
+            to.write_all(&buf[..n]).await?;
+            last.set(std::time::Instant::now());
         }
     }
 
@@ -1659,19 +2136,17 @@ mod tokio_backend {
         cfg: Arc<EngineConfig>,
         threads: usize,
     ) -> std::io::Result<()> {
-        let listener = reuseaddr_listener(listen)?;
-        // Shared across workers: per-IP rate limiter + global connection count.
-        let limiter = Arc::new(Mutex::new(RateLimiter::new(cfg.rate_limit.clone())));
-        super::spawn_rate_limiter_cleanup(Arc::clone(&limiter));
-        let conns = Arc::new(AtomicUsize::new(0));
+        let listener = exclusive_listener(listen)?;
+        // Shared across workers: rate limiter and connection counts.
+        let admission = Admission::new(cfg.rate_limit.clone());
+        super::spawn_admission_cleanup(Arc::clone(&admission));
         let mut senders = Vec::with_capacity(threads);
         let mut workers = Vec::with_capacity(threads);
         for _ in 0..threads {
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<std::net::TcpStream>();
             senders.push(tx);
             let cfg = Arc::clone(&cfg);
-            let limiter = Arc::clone(&limiter);
-            let conns = Arc::clone(&conns);
+            let admission = Arc::clone(&admission);
             workers.push(std::thread::spawn(move || {
                 let rt = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
@@ -1708,15 +2183,22 @@ mod tokio_backend {
                             Ok(s) => s,
                             Err(_) => continue,
                         };
-                        match super::admit(&cfg, &limiter, &conns, peer) {
-                            super::AdmitDecision::Allowed => {}
+                        let guard = match super::admit(&cfg, &admission, peer) {
+                            super::AdmitDecision::Allowed(guard) => guard,
                             super::AdmitDecision::SilentDrop => continue,
                             super::AdmitDecision::Reject(bytes) => {
-                                let _ = client.write_all(bytes).await;
+                                // Off the accept path, and bounded: a client
+                                // that doesn't read must not hold this loop.
+                                tokio::task::spawn_local(async move {
+                                    let _ = tokio::time::timeout(
+                                        super::REJECT_WRITE_TIMEOUT,
+                                        client.write_all(bytes),
+                                    )
+                                    .await;
+                                });
                                 continue;
                             }
-                        }
-                        let guard = ConnGuard::new(Arc::clone(&conns)); // dec on task end
+                        };
                         let _ = client.set_nodelay(true);
                         let _ = crate::helpers::apply_tcp_keepalive(&client, &cfg.tcp_keepalive);
                         let cfg = Arc::clone(&cfg);
@@ -1733,37 +2215,91 @@ mod tokio_backend {
                 });
             }));
         }
-        accept_loop(listener, &senders, threads);
+        // Returns only when no worker is left to take connections. Dropping
+        // the senders (moved into it) lets any worker still running finish.
+        let result = accept_loop(listener, senders);
         for w in workers {
             let _ = w.join();
         }
-        Ok(())
+        result
     }
 
-    /// SO_REUSEADDR listener (single shared, acceptor model — no REUSEPORT) so a
-    /// restart doesn't fail while the old listener is in TIME_WAIT.
-    fn reuseaddr_listener(addr: SocketAddr) -> std::io::Result<std::net::TcpListener> {
+    /// The proxy's listening socket (single shared, acceptor model), which no
+    /// other socket may bind while it is open.
+    ///
+    /// On Unix, SO_REUSEADDR only lets a restart bind while old connections
+    /// are in TIME_WAIT; a second listener on the same port still fails. On
+    /// Windows it means something else: any later socket that also sets it
+    /// can bind the same port, so a second Bunker (say, one started by hand
+    /// next to the one started at login, perhaps with an older config) would
+    /// share the port and take an unpredictable share of the connections,
+    /// instead of failing with "address in use". SO_EXCLUSIVEADDRUSE is
+    /// what Windows servers use to own their port.
+    fn exclusive_listener(addr: SocketAddr) -> std::io::Result<std::net::TcpListener> {
         let sock = socket2::Socket::new(
             socket2::Domain::for_address(addr),
             socket2::Type::STREAM,
             Some(socket2::Protocol::TCP),
         )?;
+        #[cfg(windows)]
+        set_exclusive_address_use(&sock)?;
+        #[cfg(not(windows))]
         sock.set_reuse_address(true)?;
         sock.bind(&addr.into())?;
         sock.listen(1024)?;
         Ok(sock.into())
     }
 
-    /// Blocking accept loop on the calling thread; round-robins sockets to workers.
+    /// Set SO_EXCLUSIVEADDRUSE, which socket2 has no setter for.
+    #[cfg(windows)]
+    fn set_exclusive_address_use(sock: &socket2::Socket) -> std::io::Result<()> {
+        use std::os::windows::io::AsRawSocket;
+        #[link(name = "ws2_32")]
+        extern "system" {
+            fn setsockopt(
+                s: usize,
+                level: i32,
+                optname: i32,
+                optval: *const u8,
+                optlen: i32,
+            ) -> i32;
+        }
+        const SOL_SOCKET: i32 = 0xffff;
+        const SO_EXCLUSIVEADDRUSE: i32 = !4; // ~SO_REUSEADDR, as in winsock2.h
+        let on: i32 = 1;
+        // SAFETY: the socket handle is valid for the duration of the call, and
+        // `optval` points at a live i32 whose size is passed as `optlen`.
+        let rc = unsafe {
+            setsockopt(
+                sock.as_raw_socket() as usize,
+                SOL_SOCKET,
+                SO_EXCLUSIVEADDRUSE,
+                (&on as *const i32).cast(),
+                std::mem::size_of::<i32>() as i32,
+            )
+        };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Blocking accept loop on the calling thread; round-robins sockets to
+    /// workers.
+    ///
+    /// A worker that has stopped (its thread panicked) is taken out of the
+    /// rotation and the connection goes to the next one. This used to end the
+    /// loop, so one dead worker stopped the proxy from accepting anything
+    /// while the process kept running. Returns an error only when every
+    /// worker has stopped.
     fn accept_loop(
         listener: std::net::TcpListener,
-        senders: &[tokio::sync::mpsc::UnboundedSender<std::net::TcpStream>],
-        threads: usize,
-    ) {
+        mut senders: Vec<tokio::sync::mpsc::UnboundedSender<std::net::TcpStream>>,
+    ) -> std::io::Result<()> {
         let mut i = 0usize;
         let mut failures = 0u32;
         for stream in listener.incoming() {
-            let stream = match stream {
+            let mut stream = match stream {
                 Ok(s) => {
                     failures = 0;
                     s
@@ -1775,11 +2311,30 @@ mod tokio_backend {
                     continue;
                 }
             };
-            if senders[i % threads].send(stream).is_err() {
-                break;
+            loop {
+                if senders.is_empty() {
+                    return Err(std::io::Error::other(
+                        "every proxy worker thread has stopped",
+                    ));
+                }
+                let next = i % senders.len();
+                match senders[next].send(stream) {
+                    Ok(()) => {
+                        i = next + 1;
+                        break;
+                    }
+                    Err(tokio::sync::mpsc::error::SendError(back)) => {
+                        tracing::error!(
+                            remaining = senders.len() - 1,
+                            "A proxy worker thread stopped; the others take its connections"
+                        );
+                        senders.remove(next);
+                        stream = back;
+                    }
+                }
             }
-            i += 1;
         }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -1822,6 +2377,183 @@ mod tokio_backend {
             let conn = off.connect(addr).await.unwrap();
             assert!(!socket2::SockRef::from(&conn.0).keepalive().unwrap());
         }
+
+        /// A connected pair of tokio sockets: (the proxy's end, the peer's).
+        async fn socket_pair() -> (tokio::net::TcpStream, tokio::net::TcpStream) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let peer = tokio::net::TcpStream::connect(listener.local_addr().unwrap());
+            let (peer, accepted) = tokio::join!(peer, listener.accept());
+            (accepted.unwrap().0, peer.unwrap())
+        }
+
+        /// Regression: each resolved address got the whole connect timeout,
+        /// so three dead addresses held a request for three times the limit.
+        #[tokio::test]
+        async fn connect_timeout_bounds_all_attempts_together() {
+            use std::time::{Duration, Instant};
+            struct Hanging;
+            impl Connect for Hanging {
+                type Conn = TokioConn;
+                async fn connect(&self, _: SocketAddr) -> std::io::Result<TokioConn> {
+                    std::future::pending().await
+                }
+                fn connect_timeout(&self) -> Option<Duration> {
+                    Some(Duration::from_millis(300))
+                }
+                async fn tunnel(_: TokioConn, _: TokioConn, _: Option<Duration>) {}
+            }
+            let addrs: Vec<SocketAddr> = (1..=3)
+                .map(|i| SocketAddr::from(([93, 184, 216, i], 80)))
+                .collect();
+            let started = Instant::now();
+            assert!(super::super::connect_first_reachable(&Hanging, addrs)
+                .await
+                .is_err());
+            let took = started.elapsed();
+            assert!(took >= Duration::from_millis(250), "{took:?}");
+            assert!(took < Duration::from_millis(700), "{took:?}");
+        }
+
+        /// `stale` sees data sent unasked, and a peer that has closed, without
+        /// consuming anything or waiting.
+        #[tokio::test]
+        async fn stale_detects_unasked_data_and_close() {
+            let (ours, mut peer) = socket_pair().await;
+            let conn = TokioConn(ours);
+            assert!(!conn.stale());
+            peer.write_all(b"HTTP/1.1 200 OK\r\n").await.unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !conn.stale() {
+                assert!(std::time::Instant::now() < deadline);
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            // Still there to read: the peek consumed nothing.
+            let mut conn = conn;
+            let mut buf = BytesMut::new();
+            assert_eq!(conn.read_append(&mut buf).await.unwrap(), 17);
+
+            let (ours, peer) = socket_pair().await;
+            let conn = TokioConn(ours);
+            assert!(!conn.stale());
+            drop(peer);
+            while !conn.stale() {
+                assert!(std::time::Instant::now() < deadline);
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }
+
+        /// Regression: a CONNECT tunnel had no idle limit, and TCP keep-alive
+        /// is answered by a live but idle peer, so idle tunnels stayed open
+        /// for good — enough of them used up every connection slot.
+        #[tokio::test]
+        async fn tunnel_closes_once_idle_but_not_while_in_use() {
+            use std::time::{Duration, Instant};
+            let (proxy_client, mut client) = socket_pair().await;
+            let (proxy_upstream, mut server) = socket_pair().await;
+            let idle = Duration::from_millis(300);
+            let tunnel = <TokioConnector as Connect>::tunnel(
+                TokioConn(proxy_client),
+                TokioConn(proxy_upstream),
+                Some(idle),
+            );
+            let peers = async {
+                let started = Instant::now();
+                let mut buf = [0u8; 8];
+                // Traffic every 100 ms, in alternating directions, for
+                // well past the limit.
+                for round in 0..8 {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    if round % 2 == 0 {
+                        client.write_all(b"ping").await.unwrap();
+                        server.read_exact(&mut buf[..4]).await.unwrap();
+                    } else {
+                        server.write_all(b"pong").await.unwrap();
+                        client.read_exact(&mut buf[..4]).await.unwrap();
+                    }
+                }
+                assert!(started.elapsed() > idle * 2);
+                // Then silence: both ends see the tunnel close.
+                let quiet = Instant::now();
+                assert_eq!(client.read(&mut buf).await.unwrap(), 0);
+                assert_eq!(server.read(&mut buf).await.unwrap(), 0);
+                assert!(quiet.elapsed() >= idle - Duration::from_millis(50));
+            };
+            tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(tunnel, peers)
+            })
+            .await
+            .expect("the idle tunnel was not closed");
+        }
+
+        /// A half-close is passed on, and the other direction keeps working.
+        #[tokio::test]
+        async fn tunnel_passes_on_a_half_close() {
+            let (proxy_client, mut client) = socket_pair().await;
+            let (proxy_upstream, mut server) = socket_pair().await;
+            let tunnel = <TokioConnector as Connect>::tunnel(
+                TokioConn(proxy_client),
+                TokioConn(proxy_upstream),
+                Some(std::time::Duration::from_secs(60)),
+            );
+            let peers = async {
+                client.write_all(b"request").await.unwrap();
+                client.shutdown().await.unwrap();
+                let mut got = Vec::new();
+                server.read_to_end(&mut got).await.unwrap();
+                assert_eq!(got, b"request");
+                server.write_all(b"response").await.unwrap();
+                drop(server);
+                let mut got = Vec::new();
+                client.read_to_end(&mut got).await.unwrap();
+                assert_eq!(got, b"response");
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                tokio::join!(tunnel, peers)
+            })
+            .await
+            .expect("tunnel did not finish");
+        }
+
+        /// Regression: the accept loop stopped for good as soon as one worker
+        /// had died, while the process kept running.
+        #[test]
+        fn accept_loop_skips_a_dead_worker_and_stops_when_none_is_left() {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (dead_tx, dead_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (live_tx, mut live_rx) = tokio::sync::mpsc::unbounded_channel();
+            drop(dead_rx);
+            let looping = std::thread::spawn(move || accept_loop(listener, vec![dead_tx, live_tx]));
+
+            let _a = std::net::TcpStream::connect(addr).unwrap();
+            let _b = std::net::TcpStream::connect(addr).unwrap();
+            assert!(live_rx.blocking_recv().is_some());
+            assert!(live_rx.blocking_recv().is_some());
+
+            // With the last worker gone, the loop reports it instead of
+            // carrying on with nobody to serve the connections.
+            drop(live_rx);
+            let _c = std::net::TcpStream::connect(addr).unwrap();
+            assert!(looping.join().unwrap().is_err());
+        }
+
+        /// Regression: the listener set SO_REUSEADDR, which on Windows let a
+        /// second listener bind the same port and share its connections.
+        #[test]
+        fn a_second_listener_cannot_bind_the_proxy_port() {
+            let first = exclusive_listener("127.0.0.1:0".parse().unwrap()).unwrap();
+            let addr = first.local_addr().unwrap();
+            assert!(exclusive_listener(addr).is_err());
+            // Nor can a socket that asks to share the address.
+            let other = socket2::Socket::new(
+                socket2::Domain::IPV4,
+                socket2::Type::STREAM,
+                Some(socket2::Protocol::TCP),
+            )
+            .unwrap();
+            other.set_reuse_address(true).unwrap();
+            assert!(other.bind(&addr.into()).is_err());
+        }
     }
 }
 
@@ -1832,14 +2564,12 @@ pub use tokio_backend::{run_forward as run_tokio_forward, TokioConn, TokioConnec
 
 #[cfg(all(feature = "engine-uring", target_os = "linux"))]
 mod monoio_backend {
-    use super::{proxy_forward, ConnGuard, Connect, EngineConfig, ProxyIo};
-    use crate::security::RateLimiter;
+    use super::{proxy_forward, Admission, Connect, EngineConfig, ProxyIo};
     use monoio::io::{AsyncReadRent, AsyncWriteRentExt};
     use monoio::net::{TcpListener, TcpStream};
     use socket2::{Domain, Protocol, Socket, Type};
     use std::net::SocketAddr;
-    use std::sync::atomic::AtomicUsize;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     /// `ProxyIo` over a monoio io_uring TcpStream. Bridges monoio's owned-buffer
     /// completion model to the accumulator interface, reusing read/write buffers
@@ -1915,6 +2645,21 @@ mod monoio_backend {
         ) -> Option<F::Output> {
             monoio::time::timeout(dur, fut).await.ok()
         }
+        fn stale(&self) -> bool {
+            use std::os::fd::{AsRawFd, BorrowedFd};
+            // The socket may be in blocking mode under io_uring, so ask for
+            // a non-blocking peek explicitly (Linux flag values).
+            const MSG_PEEK: std::os::raw::c_int = 0x2;
+            const MSG_DONTWAIT: std::os::raw::c_int = 0x40;
+            // SAFETY: the descriptor belongs to `self.stream`, which outlives
+            // this borrow; it is only used for the recv call below.
+            let fd = unsafe { BorrowedFd::borrow_raw(self.stream.as_raw_fd()) };
+            let mut probe = [std::mem::MaybeUninit::<u8>::uninit(); 1];
+            match socket2::SockRef::from(&fd).recv_with_flags(&mut probe, MSG_PEEK | MSG_DONTWAIT) {
+                Err(e) => e.kind() != std::io::ErrorKind::WouldBlock,
+                Ok(_) => true, // data waiting (n > 0) or closed (n == 0)
+            }
+        }
     }
 
     /// Apply the configured TCP keep-alive to a monoio stream.
@@ -1965,29 +2710,66 @@ mod monoio_backend {
             apply_keepalive(&stream, &self.tcp_keepalive);
             Ok(MonoConn::new(stream))
         }
-        async fn tunnel(client: MonoConn, upstream: MonoConn) {
+        fn connect_timeout(&self) -> Option<std::time::Duration> {
+            (!self.connect_timeout.is_zero()).then_some(self.connect_timeout)
+        }
+        async fn tunnel(client: MonoConn, upstream: MonoConn, idle: Option<std::time::Duration>) {
             // monoio has no copy_bidirectional: split each stream and run both
             // unidirectional copies concurrently on this thread via join!.
             use monoio::io::Splitable;
             let (mut cr, mut cw) = client.stream.into_split();
             let (mut ur, mut uw) = upstream.stream.into_split();
-            // When one direction reaches end-of-stream, pass that on by
-            // shutting down the write side it was feeding. Without it a peer
-            // that finishes sending and waits for the other to close (an
-            // ordinary half-close) left the tunnel open for good, since the
-            // other side never learned the stream had ended. tokio's
-            // copy_bidirectional does the same.
-            use monoio::io::AsyncWriteRent;
-            let client_to_upstream = async {
-                let _ = monoio::io::copy(&mut cr, &mut uw).await;
-                let _ = uw.shutdown().await;
+            let last = std::cell::Cell::new(std::time::Instant::now());
+            let pumps = async {
+                monoio::join!(pump(&mut cr, &mut uw, &last), pump(&mut ur, &mut cw, &last));
             };
-            let upstream_to_client = async {
-                let _ = monoio::io::copy(&mut ur, &mut cw).await;
-                let _ = cw.shutdown().await;
+            let watchdog = async {
+                match idle {
+                    Some(idle) => {
+                        while let Some(left) = super::tunnel_idle_left(last.get(), idle) {
+                            monoio::time::sleep(left).await;
+                        }
+                    }
+                    None => std::future::pending::<()>().await,
+                }
             };
-            monoio::join!(client_to_upstream, upstream_to_client);
+            monoio::select! {
+                _ = pumps => {}
+                _ = watchdog => {}
+            }
         }
+    }
+
+    /// Copy one direction of a tunnel until the reader ends or fails.
+    ///
+    /// When it ends, pass that on by shutting down the write side it was
+    /// feeding. Without it a peer that finishes sending and waits for the
+    /// other to close (an ordinary half-close) left the tunnel open for good,
+    /// since the other side never learned the stream had ended. tokio's
+    /// copy_bidirectional does the same. Records each piece moved in `last`,
+    /// for the idle limit.
+    async fn pump<R, W>(from: &mut R, to: &mut W, last: &std::cell::Cell<std::time::Instant>)
+    where
+        R: AsyncReadRent,
+        W: monoio::io::AsyncWriteRent,
+    {
+        let mut buf: Vec<u8> = Vec::with_capacity(super::TUNNEL_BUF_BYTES);
+        loop {
+            buf.clear();
+            let (read, back) = from.read(buf).await;
+            buf = back;
+            match read {
+                Ok(n) if n > 0 => {}
+                _ => break,
+            }
+            let (written, back) = to.write_all(buf).await;
+            buf = back;
+            if written.is_err() {
+                break;
+            }
+            last.set(std::time::Instant::now());
+        }
+        let _ = to.shutdown().await;
     }
 
     /// Forward-proxy runner (io_uring): per-core monoio runtime + SO_REUSEPORT.
@@ -1999,16 +2781,14 @@ mod monoio_backend {
         cfg: Arc<EngineConfig>,
         threads: usize,
     ) -> std::io::Result<()> {
-        let limiter = Arc::new(Mutex::new(RateLimiter::new(cfg.rate_limit.clone())));
-        super::spawn_rate_limiter_cleanup(Arc::clone(&limiter));
-        let conns = Arc::new(AtomicUsize::new(0));
+        let admission = Admission::new(cfg.rate_limit.clone());
+        super::spawn_admission_cleanup(Arc::clone(&admission));
         let mut handles = Vec::with_capacity(threads);
         for _ in 0..threads {
             let cfg = Arc::clone(&cfg);
-            let limiter = Arc::clone(&limiter);
-            let conns = Arc::clone(&conns);
+            let admission = Arc::clone(&admission);
             handles.push(std::thread::spawn(move || {
-                worker_forward(listen, cfg, limiter, conns, threads)
+                worker_forward(listen, cfg, admission, threads)
             }));
         }
         for h in handles {
@@ -2020,8 +2800,7 @@ mod monoio_backend {
     fn worker_forward(
         listen: SocketAddr,
         cfg: Arc<EngineConfig>,
-        limiter: Arc<Mutex<RateLimiter>>,
-        conns: Arc<AtomicUsize>,
+        admission: Arc<Admission>,
         threads: usize,
     ) {
         let std_listener = reuseport_listener(listen);
@@ -2054,17 +2833,24 @@ mod monoio_backend {
                     Ok((mut client, peer)) => {
                         failures = 0;
                         let peer_ip = peer.ip();
-                        match super::admit(&cfg, &limiter, &conns, peer_ip) {
-                            super::AdmitDecision::Allowed => {}
+                        let guard = match super::admit(&cfg, &admission, peer_ip) {
+                            super::AdmitDecision::Allowed(guard) => guard,
                             super::AdmitDecision::SilentDrop => continue,
                             super::AdmitDecision::Reject(bytes) => {
+                                // Off the accept path, and bounded: a client
+                                // that doesn't read must not hold this loop.
                                 // monoio's write_all takes ownership; the
                                 // to_vec() copy is only paid on reject paths.
-                                let (_res, _buf) = client.write_all(bytes.to_vec()).await;
+                                monoio::spawn(async move {
+                                    let _ = monoio::time::timeout(
+                                        super::REJECT_WRITE_TIMEOUT,
+                                        client.write_all(bytes.to_vec()),
+                                    )
+                                    .await;
+                                });
                                 continue;
                             }
-                        }
-                        let guard = ConnGuard::new(Arc::clone(&conns));
+                        };
                         let _ = client.set_nodelay(true);
                         apply_keepalive(&client, &cfg.tcp_keepalive);
                         let cfg = Arc::clone(&cfg);
@@ -2108,6 +2894,26 @@ pub enum Backend {
     Uring,
 }
 
+/// How often the host's own addresses are re-read for the blocked set.
+const LOCAL_ADDRESS_REFRESH: Duration = Duration::from_secs(60);
+
+/// Load the proxy host's own addresses into the blocked set now, and keep
+/// them current: addresses come and go (DHCP, IPv6 privacy addresses, VPNs).
+fn spawn_local_address_refresh() {
+    match crate::security::refresh_local_addresses() {
+        Ok(held) => debug!(blocks = held, "Blocking the proxy host's own addresses"),
+        Err(e) => warn!(error = %e, "Could not list this host's addresses to block them"),
+    }
+    let _ = std::thread::Builder::new()
+        .name("local-addresses".into())
+        .spawn(|| loop {
+            std::thread::sleep(LOCAL_ADDRESS_REFRESH);
+            if let Err(e) = crate::security::refresh_local_addresses() {
+                debug!(error = %e, "Could not re-read this host's addresses");
+            }
+        });
+}
+
 /// Run the FORWARD proxy (per-request routing + SSRF) with the chosen backend,
 /// selecting per platform exactly like `run`. No fixed upstream — each request's
 /// target is parsed and routed. `security` drives the source-IP allowlist and
@@ -2118,6 +2924,9 @@ pub fn run_forward(
     threads: usize,
     backend: Backend,
 ) -> std::io::Result<()> {
+    if cfg.security.block_private_ips {
+        spawn_local_address_refresh();
+    }
     let resolved = match backend {
         Backend::Auto => {
             if cfg!(all(feature = "engine-uring", target_os = "linux")) {
@@ -2289,7 +3098,7 @@ mod tests {
         async fn connect(&self, _: SocketAddr) -> std::io::Result<MockConn> {
             unreachable!("connect must not be called from resolve_target")
         }
-        async fn tunnel(_: MockConn, _: MockConn) {
+        async fn tunnel(_: MockConn, _: MockConn, _: Option<Duration>) {
             unreachable!()
         }
     }
@@ -2360,6 +3169,11 @@ mod tests {
         stall_writes_after: Option<usize>,
         /// The limit passed with each read that asked for one.
         timed_reads: Vec<Duration>,
+        /// Each read takes this long (a peer that trickles its data).
+        read_delay: Option<Duration>,
+        /// `stale()` reports whether scripted reads are left (data the peer
+        /// sent without being asked).
+        stale_when_unread: bool,
         /// Another connection to observe: at every read on this one, how many
         /// bytes the watched one had been sent so far is appended to `seen`.
         watch: Option<Rc<std::cell::RefCell<MockConn>>>,
@@ -2390,6 +3204,14 @@ mod tests {
             self.opts.borrow_mut().stall_writes_after = Some(bytes);
             self
         }
+        fn stale_when_unread(self) -> Self {
+            self.opts.borrow_mut().stale_when_unread = true;
+            self
+        }
+        fn slow_reads(self, each: Duration) -> Self {
+            self.opts.borrow_mut().read_delay = Some(each);
+            self
+        }
         fn timed_reads(&self) -> Vec<Duration> {
             self.opts.borrow().timed_reads.clone()
         }
@@ -2404,6 +3226,9 @@ mod tests {
     impl ProxyIo for SharedConn {
         async fn read_append(&mut self, acc: &mut bytes::BytesMut) -> std::io::Result<usize> {
             let mut opts = self.opts.borrow_mut();
+            if let Some(delay) = opts.read_delay {
+                std::thread::sleep(delay);
+            }
             if let Some(watched) = opts.watch.clone() {
                 opts.seen.push(watched.borrow().written.len());
             }
@@ -2437,6 +3262,9 @@ mod tests {
         ) -> std::io::Result<usize> {
             self.opts.borrow_mut().timed_reads.push(dur);
             self.read_append(acc).await
+        }
+        fn stale(&self) -> bool {
+            self.opts.borrow().stale_when_unread && !self.conn.borrow().reads.is_empty()
         }
         /// These connections are never "slow": an operation either completes
         /// at once or never does. So one poll decides — pending means the
@@ -2480,7 +3308,7 @@ mod tests {
                 .pop_front()
                 .ok_or_else(|| std::io::Error::other("no scripted upstream left"))
         }
-        async fn tunnel(_: SharedConn, _: SharedConn) {
+        async fn tunnel(_: SharedConn, _: SharedConn, _: Option<Duration>) {
             unreachable!("no CONNECT in these tests")
         }
     }
@@ -2511,11 +3339,13 @@ mod tests {
             header_read_timeout: Duration::ZERO,
             upstream_read_timeout: Duration::ZERO,
             client_idle_timeout: Duration::ZERO,
+            tunnel_idle_timeout: Duration::ZERO,
             tcp_keepalive: crate::config::TcpKeepaliveConfig::default(),
             forwarded_for: true,
             max_request_body_bytes: 0,
             max_requests_per_conn: 0,
             max_connections: 0,
+            max_connections_per_client: 0,
             log_requests: false,
         }
     }
@@ -2547,6 +3377,89 @@ mod tests {
             pool,
         ));
         (client.written(), connector)
+    }
+
+    /// Regression: admission unwrapped the rate limiter's lock, so one panic
+    /// while it was held made every later accept panic, and with it the
+    /// worker thread's accept loop.
+    #[test]
+    fn admit_survives_a_poisoned_rate_limiter_lock() {
+        let cfg = forward_test_engine_config();
+        let adm = Admission::new(cfg.rate_limit.clone());
+        let held = Arc::clone(&adm);
+        let _ = std::thread::spawn(move || {
+            let _guard = held.limiter.lock().unwrap();
+            panic!("poison the lock");
+        })
+        .join();
+        assert!(adm.limiter.is_poisoned());
+        assert!(matches!(
+            admit(&cfg, &adm, "10.0.0.7".parse().unwrap()),
+            AdmitDecision::Allowed(_)
+        ));
+    }
+
+    /// Regression: only the global cap limited connections, so one client
+    /// could hold every slot (e.g. with idle CONNECT tunnels) and lock all
+    /// others out.
+    #[test]
+    fn one_client_cannot_take_every_connection_slot() {
+        let cfg = EngineConfig {
+            max_connections: 10,
+            max_connections_per_client: 3,
+            ..forward_test_engine_config()
+        };
+        let adm = Admission::new(cfg.rate_limit.clone());
+        let greedy: IpAddr = "10.0.0.7".parse().unwrap();
+        // The same client spelled as an IPv4-mapped IPv6 address counts too.
+        let greedy_mapped: IpAddr = "::ffff:10.0.0.7".parse().unwrap();
+        let mut held = Vec::new();
+        for peer in [greedy, greedy_mapped, greedy] {
+            match admit(&cfg, &adm, peer) {
+                AdmitDecision::Allowed(guard) => held.push(guard),
+                _ => panic!("the first three are within the cap"),
+            }
+        }
+        assert!(matches!(
+            admit(&cfg, &adm, greedy_mapped),
+            AdmitDecision::Reject(RESP_429_CLIENT_CONNS)
+        ));
+        // The refusal gave its global slot back, and others still get in.
+        assert_eq!(adm.open(), 3);
+        let other = admit(&cfg, &adm, "10.0.0.8".parse().unwrap());
+        assert!(matches!(other, AdmitDecision::Allowed(_)));
+        drop(other);
+        // A finished connection frees the client's slot.
+        held.pop();
+        assert_eq!(adm.open(), 2);
+        assert!(matches!(
+            admit(&cfg, &adm, greedy),
+            AdmitDecision::Allowed(_)
+        ));
+        drop(held);
+        assert_eq!(adm.open(), 0);
+        assert!(adm.per_client.lock().unwrap().is_empty());
+    }
+
+    /// Regression: every connection from outside the allowlist was logged,
+    /// so a connect loop from any reachable host could fill the disk.
+    #[test]
+    fn drops_from_outside_the_allowlist_are_logged_once_per_interval() {
+        let log = DropLog::default();
+        let a: IpAddr = "203.0.113.5".parse().unwrap();
+        let b: IpAddr = "203.0.113.6".parse().unwrap();
+        let t0 = std::time::Instant::now();
+        assert_eq!(log.should_log(a, t0), Some(0));
+        for _ in 0..5 {
+            assert_eq!(log.should_log(a, t0 + Duration::from_secs(1)), None);
+        }
+        // Another address is reported on its own.
+        assert_eq!(log.should_log(b, t0 + Duration::from_secs(2)), Some(0));
+        // After the interval, the next line carries the count it held back.
+        assert_eq!(log.should_log(a, t0 + DROP_LOG_INTERVAL), Some(5));
+        assert_eq!(log.should_log(a, t0 + DROP_LOG_INTERVAL), None);
+        log.cleanup(t0 + DROP_LOG_INTERVAL * 3);
+        assert!(log.seen.lock().unwrap().is_empty());
     }
 
     const GET: &[u8] = b"GET http://93.184.216.34/a HTTP/1.1\r\nHost: 93.184.216.34\r\n\r\n";
@@ -2593,7 +3506,7 @@ mod tests {
     /// Regression: `100 Continue` was returned as the whole response and the
     /// real one stayed queued on the upstream, to be served to the next request.
     #[test]
-    fn forward_interim_response_is_followed_by_the_final_one() {
+    fn interim_response_is_followed_by_the_final_one() {
         let upstream = SharedConn::new(vec![
             b"HTTP/1.1 100 Continue\r\n\r\n",
             b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfirst",
@@ -2601,8 +3514,9 @@ mod tests {
         ]);
         let (client, connector) = run_forward_test(
             vec![
+                // No Expect: the 100 is the origin's own idea, and relayed.
                 b"PUT http://93.184.216.34/a HTTP/1.1\r\nHost: 93.184.216.34\r\n\
-                  Expect: 100-continue\r\nContent-Length: 1\r\n\r\nx",
+                  Content-Length: 1\r\n\r\nx",
                 GET,
             ],
             &[upstream],
@@ -2618,14 +3532,18 @@ mod tests {
 
     /// An HTTP/1.0 client doesn't know 1xx responses: drop them, keep the final.
     #[test]
-    fn forward_interim_response_is_not_sent_to_http10_clients() {
+    fn interim_response_is_not_sent_to_http10_clients() {
         let upstream = SharedConn::new(vec![b"HTTP/1.1 100 Continue\r\n\r\n", OK_2]);
         let (client, _) = run_forward_test(
             vec![b"GET http://93.184.216.34/a HTTP/1.0\r\nHost: 93.184.216.34\r\n\r\n"],
             &[upstream],
         );
-        assert_eq!(client.as_bytes(), OK_2);
+        assert_eq!(client, OK_2_CLOSING);
     }
+
+    /// `OK_2` as sent to a client whose connection closes after it.
+    const OK_2_CLOSING: &str =
+        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK";
 
     /// Regression: a response with no Content-Length / chunked encoding reached
     /// the client as headers only. The body runs to upstream close; afterwards
@@ -2908,6 +3826,288 @@ mod tests {
         assert_eq!(spare.written(), "");
     }
 
+    /// Regression: the request body read before forwarding had only a
+    /// per-read idle limit, so a client could keep a connection by sending
+    /// one byte just inside it, indefinitely. It now has a total deadline.
+    #[test]
+    fn trickled_request_body_hits_its_total_deadline() {
+        let head: &[u8] = b"POST http://h/ HTTP/1.1\r\nHost: h\r\nContent-Length: 10\r\n\r\n";
+        let mut chunks: Vec<&[u8]> = vec![head];
+        chunks.extend(std::iter::repeat_n(&b"x"[..], 10));
+        let mut conn = SharedConn::new(chunks).slow_reads(Duration::from_millis(10));
+        let mut acc = BytesMut::new();
+        let result = block_on(relay_once_with_metadata(
+            &mut conn,
+            &mut acc,
+            None,
+            Some(Duration::from_millis(40)),
+            0,
+        ));
+        assert!(matches!(result, Err(RelayErr::Closed)), "{result:?}");
+        assert!(conn.unread() > 0, "gave up before the body was in");
+    }
+
+    /// Regression: the response head had only a per-read idle limit, so an
+    /// origin trickling it a byte at a time held the request open forever.
+    #[test]
+    fn trickled_response_head_gets_504() {
+        let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK";
+        let chunks: Vec<&[u8]> = resp.chunks(2).collect();
+        let upstream = SharedConn::new(chunks).slow_reads(Duration::from_millis(10));
+        let cfg = Arc::new(EngineConfig {
+            upstream_read_timeout: Duration::from_millis(40),
+            ..forward_test_engine_config()
+        });
+        let (client, _) = run_forward_cfg(
+            SharedConn::new(vec![GET]),
+            std::slice::from_ref(&upstream),
+            cfg,
+        );
+        assert_eq!(client.as_bytes(), RESP_504);
+        assert!(upstream.unread() > 0);
+    }
+
+    /// Regression: with `Expect: 100-continue` the proxy sent its own 100 and
+    /// then relayed the origin's, so the client saw two.
+    #[test]
+    fn expect_100_continue_gets_a_single_100() {
+        let upstream = SharedConn::new(vec![b"HTTP/1.1 100 Continue\r\n\r\n", OK_2]);
+        let client = SharedConn::new(vec![
+            b"POST http://93.184.216.34/up HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\
+              Expect: 100-continue\r\n\r\n",
+            b"hello",
+        ]);
+        let (received, _) = run_forward_with(client, std::slice::from_ref(&upstream));
+        assert_eq!(received.as_bytes(), [CONTINUE_100, OK_2].concat());
+        // Other interim responses still get through.
+        let upstream = SharedConn::new(vec![
+            b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\n",
+            OK_2,
+        ]);
+        let client = SharedConn::new(vec![
+            b"POST http://93.184.216.34/up HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\
+              Expect: 100-continue\r\n\r\nhello",
+        ]);
+        let (received, _) = run_forward_with(client, std::slice::from_ref(&upstream));
+        assert_eq!(
+            received,
+            format!(
+                "HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\n{}",
+                std::str::from_utf8(OK_2).unwrap()
+            )
+        );
+    }
+
+    /// Regression: a small body sent with CONNECT was read and silently
+    /// dropped, and the tunnel opened anyway.
+    #[test]
+    fn connect_with_a_body_is_refused() {
+        let (client, connector) = run_forward_test(
+            vec![
+                b"CONNECT 93.184.216.34:443 HTTP/1.1\r\nHost: 93.184.216.34:443\r\n\
+                   Content-Length: 5\r\n\r\nhello",
+            ],
+            &[],
+        );
+        assert_eq!(client.as_bytes(), RESP_400);
+        assert_eq!(connector.connects(), 0);
+    }
+
+    /// Regression: an upstream connection was reused without checking it,
+    /// so a response it had sent unasked (planted by a request smuggled in
+    /// the previous body) answered the next request — possibly another
+    /// client's, through the pool.
+    #[test]
+    fn upstream_with_unasked_data_is_not_reused() {
+        let planted: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nPLANTED!";
+        let first = SharedConn::new(vec![OK_2, planted]).stale_when_unread();
+        let second = SharedConn::new(vec![OK_2]);
+        // Same client: the fast path checks too.
+        let (client, connector) = run_forward_test(vec![GET, GET], &[first.clone(), second]);
+        assert_eq!(client.as_bytes(), [OK_2, OK_2].concat());
+        assert_eq!(connector.connects(), 2);
+
+        // Through the pool: a stale idle connection is skipped and closed.
+        let pool = new_pool(4, 16, Duration::ZERO, Duration::ZERO);
+        let stale = SharedConn::new(vec![planted]).stale_when_unread();
+        pool.borrow_mut()
+            .checkin("93.184.216.34".into(), 80, stale, std::time::Instant::now());
+        let fresh = SharedConn::new(vec![OK_2]);
+        let connector = ScriptConnect::new(std::slice::from_ref(&fresh));
+        let client = SharedConn::new(vec![GET]);
+        block_on(proxy_forward(
+            client.clone(),
+            connector.clone(),
+            forward_test_config(),
+            "10.0.0.8".parse().unwrap(),
+            Rc::clone(&pool),
+        ));
+        assert_eq!(client.written().as_bytes(), OK_2);
+        assert_eq!(connector.connects(), 1);
+    }
+
+    /// Regression: after a GET carrying a body, the upstream connection was
+    /// kept. An origin that ignores bodies on GET reads the body as a request
+    /// of its own, whose answer then waits for the next request.
+    #[test]
+    fn upstream_is_not_reused_after_a_body_on_get() {
+        let get_with_body: &[u8] =
+            b"GET http://93.184.216.34/a HTTP/1.1\r\nHost: 93.184.216.34\r\n\
+            Content-Length: 5\r\n\r\nhello";
+        let a = SharedConn::new(vec![OK_2, OK_2]);
+        let b = SharedConn::new(vec![OK_2]);
+        let (client, connector) = run_forward_test(vec![get_with_body, GET], &[a, b]);
+        assert_eq!(client.as_bytes(), [OK_2, OK_2].concat());
+        assert_eq!(connector.connects(), 2);
+
+        // A POST body is ordinary and doesn't stop reuse by this client.
+        let post: &[u8] = b"POST http://93.184.216.34/a HTTP/1.1\r\nHost: 93.184.216.34\r\n\
+            Content-Length: 5\r\n\r\nhello";
+        let a = SharedConn::new(vec![OK_2, OK_2]);
+        let (_, connector) = run_forward_test(vec![post, GET], &[a]);
+        assert_eq!(connector.connects(), 1);
+    }
+
+    /// Regression: an upstream connection on which NTLM or Negotiate was used
+    /// went back to the shared pool, handing the user's authenticated
+    /// connection to the next client. It stays with its own client.
+    #[test]
+    fn connection_authenticated_upstream_is_not_shared() {
+        let pooled_after = |request: &[u8], response: &[u8], again: bool| {
+            let pool = new_pool(4, 16, Duration::ZERO, Duration::ZERO);
+            let mut script = vec![response];
+            let mut requests = vec![request];
+            if again {
+                script.push(OK_2);
+                requests.push(request);
+            }
+            let upstream = SharedConn::new(script);
+            let connector = ScriptConnect::new(&[upstream]);
+            block_on(proxy_forward(
+                SharedConn::new(requests),
+                connector.clone(),
+                forward_test_config(),
+                "10.0.0.7".parse().unwrap(),
+                Rc::clone(&pool),
+            ));
+            let pooled = pool.borrow().total;
+            (pooled, connector.connects())
+        };
+        let ntlm: &[u8] = b"GET http://93.184.216.34/a HTTP/1.1\r\nHost: 93.184.216.34\r\n\
+            Authorization: NTLM TlRMTVNTUAADAAAA\r\n\r\n";
+        let challenge: &[u8] =
+            b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Negotiate\r\nContent-Length: 0\r\n\r\n";
+        // Baseline: an ordinary keep-alive connection is pooled.
+        assert_eq!(pooled_after(GET, OK_2, false), (1, 1));
+        assert_eq!(pooled_after(ntlm, OK_2, false), (0, 1));
+        assert_eq!(pooled_after(GET, challenge, false), (0, 1));
+        // Its own client keeps using it (the handshake needs that).
+        assert_eq!(pooled_after(ntlm, OK_2, true), (0, 1));
+    }
+
+    /// Regression: the origin's hop-by-hop headers (Connection, Keep-Alive,
+    /// Proxy-Authenticate, ones named in Connection, ...) reached the client.
+    #[test]
+    fn hop_by_hop_response_headers_are_not_relayed() {
+        let resp: &[u8] = b"HTTP/1.1 200 OK\r\nConnection: keep-alive, X-Hop\r\n\
+            Keep-Alive: timeout=5\r\nX-Hop: 1\r\nProxy-Authenticate: Basic\r\nX-Kept: 2\r\n\
+            Transfer-Encoding: chunked\r\nUpgrade: h2c\r\n\r\n2\r\nOK\r\n0\r\n\r\n";
+        let upstream = SharedConn::new(vec![resp, OK_2]);
+        let (client, connector) = run_forward_test(vec![GET, GET], &[upstream]);
+        assert_eq!(
+            client,
+            format!(
+                "HTTP/1.1 200 OK\r\nX-Kept: 2\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nOK\r\n0\r\n\r\n{}",
+                std::str::from_utf8(OK_2).unwrap()
+            )
+        );
+        assert_eq!(connector.connects(), 1, "still reused");
+        // An ordinary head goes out as it came.
+        assert_eq!(
+            client_response_head(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n", false),
+            None
+        );
+        assert_eq!(
+            client_response_head(b"HTTP/1.1 204 No Content\r\n\r\n", false),
+            None
+        );
+        assert_eq!(
+            client_response_head(b"HTTP/1.1 204 No Content\r\n\r\n", true).unwrap(),
+            b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"
+        );
+        // A framing header can't be removed by naming it in Connection.
+        assert_eq!(
+            client_response_head(
+                b"HTTP/1.1 200 OK\r\nConnection: Content-Length\r\nContent-Length: 2\r\n\r\n",
+                false
+            )
+            .unwrap(),
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n"
+        );
+    }
+
+    /// Regression: an origin's 407 was relayed, inviting the client to send
+    /// its proxy credentials to whoever runs that origin. It is a 502.
+    #[test]
+    fn upstream_407_becomes_502() {
+        let resp: &[u8] = b"HTTP/1.1 407 Proxy Authentication Required\r\n\
+            Proxy-Authenticate: Basic realm=\"x\"\r\nContent-Length: 0\r\n\r\n";
+        let upstream = SharedConn::new(vec![resp]);
+        let (client, _) = run_forward_test(vec![GET, GET], &[upstream]);
+        assert_eq!(client.as_bytes(), RESP_502);
+    }
+
+    /// Regression: an HTTP/1.0 request went upstream as HTTP/1.1, so the
+    /// origin could answer with chunked encoding the client can't read, and
+    /// the client's connection was kept open although HTTP/1.0 closes it.
+    #[test]
+    fn http10_client_gets_an_http10_request_upstream_and_a_closed_connection() {
+        let get10: &[u8] = b"GET http://93.184.216.34/a HTTP/1.0\r\nHost: 93.184.216.34\r\n\r\n";
+        let upstream = SharedConn::new(vec![OK_2, OK_2]);
+        let (client, connector) =
+            run_forward_test(vec![get10, GET], std::slice::from_ref(&upstream));
+        assert!(upstream.written().starts_with("GET /a HTTP/1.0\r\n"));
+        assert_eq!(client, OK_2_CLOSING);
+        // The second request was never read: the connection was closed.
+        assert_eq!(connector.connects(), 1);
+        assert_eq!(upstream.unread(), 1);
+
+        // HTTP/1.0 has no chunked encoding: such a request is refused.
+        let chunked10: &[u8] = b"POST http://93.184.216.34/a HTTP/1.0\r\nHost: 93.184.216.34\r\n\
+            Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
+        let (client, connector) = run_forward_test(vec![chunked10], &[]);
+        assert_eq!(client.as_bytes(), RESP_400);
+        assert_eq!(connector.connects(), 0);
+    }
+
+    /// Regression: a client's `Connection: close` was ignored, and its
+    /// connection kept open for another request.
+    #[test]
+    fn client_connection_close_is_honoured() {
+        let closing: &[u8] = b"GET http://93.184.216.34/a HTTP/1.1\r\nHost: 93.184.216.34\r\n\
+            Connection: keep-alive, Close\r\n\r\n";
+        let upstream = SharedConn::new(vec![OK_2, OK_2]);
+        let (client, connector) =
+            run_forward_test(vec![closing, GET], std::slice::from_ref(&upstream));
+        assert_eq!(client, OK_2_CLOSING);
+        assert_eq!(connector.connects(), 1);
+        assert_eq!(upstream.unread(), 1);
+    }
+
+    /// Regression: error responses were written with no time limit, so a
+    /// client that stopped reading held its connection forever.
+    #[test]
+    fn error_response_to_a_client_that_does_not_read_is_bounded() {
+        let client = SharedConn::new(vec![
+            b"GET http://127.0.0.1/ HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        ])
+        .stalling_writes_after(0);
+        // Returns (instead of hanging) although the 403 is never taken.
+        let (written, connector) = run_forward_with(client, &[]);
+        assert_eq!(written, "");
+        assert_eq!(connector.connects(), 0);
+    }
+
     /// With the timeouts on, ordinary traffic is unaffected.
     #[test]
     fn forward_with_idle_timeouts_serves_normally() {
@@ -2919,16 +4119,17 @@ mod tests {
         );
         assert_eq!(client.as_bytes(), [OK_2, OK_2].concat());
         assert_eq!(connector.connects(), 1);
-        // Upstream reads carry the upstream limit, not the client one.
+        // Upstream reads carry (what is left of) the upstream limit, not the
+        // client one.
         assert!(upstream
             .timed_reads()
             .iter()
-            .all(|d| *d == Duration::from_secs(7)));
+            .all(|d| *d <= Duration::from_secs(7) && *d > Duration::from_secs(6)));
         assert!(!upstream.timed_reads().is_empty());
     }
 
     /// Regression: once the head had arrived, a request body could trickle in
-    /// (or stop) with no limit at all. Body reads now carry the idle limit;
+    /// (or stop) with no limit at all. Body reads now carry the body limit;
     /// head reads keep the separate head deadline.
     #[test]
     fn stalled_upload_is_dropped_by_the_body_idle_limit() {
@@ -2948,10 +4149,12 @@ mod tests {
         assert!(matches!(result, Err(RelayErr::Closed)), "{result:?}");
         let limits = conn.timed_reads();
         // Two reads for the head (bounded by what is left of its deadline),
-        // then the body reads, each with the full idle limit.
+        // then the body reads, bounded by what is left of the body's.
         assert_eq!(limits.len(), 4, "{limits:?}");
         assert!(limits[..2].iter().all(|d| *d <= head_limit && *d > idle));
-        assert_eq!(limits[2..], [idle, idle]);
+        assert!(limits[2..]
+            .iter()
+            .all(|d| *d <= idle && *d > idle - Duration::from_secs(1)));
 
         // Without the limit the body reads are untimed, as before.
         let mut conn = SharedConn::new(vec![head, b"abc", b"defghij"]);
@@ -2987,13 +4190,14 @@ mod tests {
 
     #[test]
     fn connection_close_replaces_any_existing_connection_header() {
-        let close = |head: &[u8]| String::from_utf8(head_with_connection_close(head)).unwrap();
+        let close =
+            |head: &[u8]| String::from_utf8(client_response_head(head, true).unwrap()).unwrap();
         assert_eq!(
             close(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n"),
             "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n"
         );
         assert_eq!(
-            close(b"HTTP/1.1 200 OK\r\nconnection: keep-alive\r\nX: 1\r\nConnection: x\r\n\r\n"),
+            close(b"HTTP/1.1 200 OK\r\nconnection: keep-alive\r\nX: 1\r\nConnection: y\r\n\r\n"),
             "HTTP/1.1 200 OK\r\nX: 1\r\nConnection: close\r\n\r\n"
         );
         assert_eq!(
@@ -3053,7 +4257,7 @@ mod tests {
                 }
                 Ok(SharedConn::new(vec![]))
             }
-            async fn tunnel(_: SharedConn, _: SharedConn) {}
+            async fn tunnel(_: SharedConn, _: SharedConn, _: Option<Duration>) {}
         }
         let flaky = |failures| Flaky {
             failures: std::cell::Cell::new(failures),
@@ -3232,6 +4436,35 @@ mod tests {
         assert!(upstream.conn.borrow().written.len() < 260_000);
     }
 
+    /// Regression: the last piece of a streamed chunked upload (the one with
+    /// the terminator) was not counted, so it could carry a read's worth of
+    /// data past the limit.
+    #[test]
+    fn last_piece_of_a_streamed_chunked_upload_counts_toward_the_limit() {
+        let chunk = {
+            let mut c = b"7530\r\n".to_vec();
+            c.extend(std::iter::repeat_n(b'y', 30_000));
+            c.extend_from_slice(b"\r\n");
+            c
+        };
+        let last = [&chunk[..], b"0\r\n\r\n"].concat();
+        let client = SharedConn::new(vec![
+            b"POST http://93.184.216.34/up HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n",
+            &chunk,
+            &chunk,
+            &chunk,
+            &last,
+        ]);
+        let upstream = SharedConn::new(vec![OK_2]);
+        let cfg = Arc::new(EngineConfig {
+            max_request_body_bytes: 100_000, // the first three chunks fit
+            ..forward_test_engine_config()
+        });
+        let (received, _) = run_forward_cfg(client, std::slice::from_ref(&upstream), cfg);
+        assert_eq!(received.as_bytes(), RESP_413);
+        assert!(!upstream.written().ends_with("0\r\n\r\n"));
+    }
+
     /// Bad chunk framing in the streamed part of an upload is still refused.
     #[test]
     fn streamed_upload_with_bad_framing_gets_400() {
@@ -3296,7 +4529,8 @@ mod tests {
             let expected: Vec<u8> = if go_ahead {
                 [CONTINUE_100, OK_2].concat()
             } else {
-                OK_2.to_vec()
+                // The HTTP/1.0 client's connection closes after it.
+                OK_2_CLOSING.as_bytes().to_vec()
             };
             assert_eq!(received.as_bytes(), expected);
             assert!(upstream.conn.borrow().written.ends_with(body));
@@ -3343,6 +4577,44 @@ mod tests {
         ]);
         let mut acc = BytesMut::new();
         assert!(block_on(relay_once(&mut ok, &mut acc, None, 100)).is_ok());
+    }
+
+    /// Regression: the head was parsed from its start after every read, so a
+    /// head arriving a byte at a time cost time quadratic in its length. It
+    /// is now parsed once, when its end has arrived.
+    #[test]
+    fn head_arriving_a_byte_at_a_time_is_parsed_once() {
+        let mut head = b"GET http://h/ HTTP/1.1\r\nHost: h\r\n".to_vec();
+        for i in 0..90 {
+            head.extend_from_slice(format!("X-Pad-{i}: {}\r\n", "v".repeat(40)).as_bytes());
+        }
+        head.extend_from_slice(b"\r\n");
+        HEAD_PARSES.with(|n| n.set(0));
+        let mut conn = MockConn::new(head.chunks(1).collect());
+        let mut acc = BytesMut::new();
+        let msg = block_on(relay_once(&mut conn, &mut acc, None, 0)).unwrap();
+        assert_eq!(msg.len(), head.len());
+        assert_eq!(HEAD_PARSES.with(|n| n.get()), 1);
+
+        // A bare LF is still caught however the head is split.
+        let bad = b"GET http://h/ HTTP/1.1\r\nHost: h\nX: y\r\n\r\n";
+        let mut conn = MockConn::new(bad.chunks(1).collect());
+        let mut acc = BytesMut::new();
+        assert!(matches!(
+            block_on(relay_once(&mut conn, &mut acc, None, 0)),
+            Err(RelayErr::Malformed)
+        ));
+    }
+
+    /// Same for responses: a trickled response head is still found, framed
+    /// and relayed correctly, including after an interim response.
+    #[test]
+    fn response_head_arriving_a_byte_at_a_time_is_relayed() {
+        let resp: &[u8] =
+            b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK";
+        let upstream = SharedConn::new(resp.chunks(1).collect());
+        let (client, _) = run_forward_test(vec![GET], std::slice::from_ref(&upstream));
+        assert_eq!(client.as_bytes(), resp);
     }
 
     /// Regression: every read re-scanned the whole request, so an upload sent

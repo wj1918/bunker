@@ -115,6 +115,10 @@ pub enum ForwardError {
     /// text. HTTPS must come through a CONNECT tunnel, which every ordinary
     /// client uses.
     HttpsNotTunnelled,
+    /// A user name or password in the target (`http://user:pass@host/`, or
+    /// `user@host` in Host). Clients don't send these to a proxy, and they
+    /// were misread: the name before `@` was taken as the host to route to.
+    Userinfo,
 }
 
 /// Parse a forward-proxy request (full message bytes: head + body) and produce
@@ -122,9 +126,8 @@ pub enum ForwardError {
 /// request line, hop-by-hop stripped, X-Forwarded-For appended, body preserved).
 ///
 /// Parses the head itself; the engine uses `rewrite_forward_with_metadata`,
-/// which reuses the parse the framing pass already did. Outside tests this
-/// wrapper has no caller.
-#[allow(dead_code)]
+/// which reuses the parse the framing pass already did. Used by tests.
+#[cfg(test)]
 pub fn rewrite_forward(
     req: &Bytes,
     client_ip: IpAddr,
@@ -165,6 +168,7 @@ pub fn rewrite_forward_with_metadata(
             request_target,
             &headers,
             m.head_end,
+            m.version,
             forwarded_for,
         );
     }
@@ -187,6 +191,7 @@ pub fn rewrite_forward_with_metadata(
         request_target,
         &headers,
         head_len,
+        parsed.version.unwrap_or(1),
         forwarded_for,
     )
 }
@@ -199,6 +204,7 @@ fn rewrite(
     request_target: &str,
     headers: &[(&[u8], &[u8])],
     head_len: usize,
+    version: u8,
     forwarded_for: Option<IpAddr>,
 ) -> Result<(Target, Bytes, Bytes), ForwardError> {
     if method.eq_ignore_ascii_case("CONNECT") {
@@ -206,31 +212,46 @@ fn rewrite(
     }
 
     // Determine (host, port, origin-form path) from the request target.
-    let (host, port, origin_path): (&str, u16, &str) = match strip_scheme(request_target) {
-        Some((Scheme::Https, _)) => return Err(ForwardError::HttpsNotTunnelled),
-        Some((Scheme::Http, rest)) => {
-            // absolute-form: http://authority[/path]
-            let slash = rest.find('/').unwrap_or(rest.len());
-            let path = if slash < rest.len() {
-                &rest[slash..]
-            } else {
-                "/"
-            };
-            let (h, p) = split_host_port(&rest[..slash]);
-            (h, p.filter(|&p| p != 0).unwrap_or(80), path)
-        }
-        None if request_target.starts_with('/') => {
-            // origin-form: route via the Host header.
-            let host_hdr = headers
-                .iter()
-                .find(|(name, _)| name.eq_ignore_ascii_case(b"host"))
-                .and_then(|(_, value)| std::str::from_utf8(value).ok())
-                .ok_or(ForwardError::NoTarget)?;
-            let (h, p) = split_host_port(host_hdr.trim());
-            (h, p.filter(|&p| p != 0).unwrap_or(80), request_target)
-        }
-        None => return Err(ForwardError::NoTarget),
-    };
+    let (host, port, origin_path): (&str, u16, std::borrow::Cow<str>) =
+        match strip_scheme(request_target) {
+            Some((Scheme::Https, _)) => return Err(ForwardError::HttpsNotTunnelled),
+            Some((Scheme::Http, rest)) => {
+                // absolute-form: http://authority[/path][?query]. The
+                // authority ends at the first `/`, `?` or `#` (RFC 3986 §3.2).
+                let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+                let (authority, after) = rest.split_at(end);
+                let path = match after.as_bytes().first() {
+                    Some(b'/') => after.into(),
+                    // `http://host?q` asks for `/?q`.
+                    Some(b'?') => format!("/{after}").into(),
+                    // Nothing, or only a fragment (never sent on).
+                    _ => "/".into(),
+                };
+                if authority.contains('@') {
+                    return Err(ForwardError::Userinfo);
+                }
+                let (h, p) = split_host_port(authority);
+                (h, p.filter(|&p| p != 0).unwrap_or(80), path)
+            }
+            None if request_target.starts_with('/') => {
+                // origin-form: route via the Host header.
+                let host_hdr = headers
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case(b"host"))
+                    .and_then(|(_, value)| std::str::from_utf8(value).ok())
+                    .ok_or(ForwardError::NoTarget)?;
+                if host_hdr.contains('@') {
+                    return Err(ForwardError::Userinfo);
+                }
+                let (h, p) = split_host_port(host_hdr.trim());
+                (
+                    h,
+                    p.filter(|&p| p != 0).unwrap_or(80),
+                    request_target.into(),
+                )
+            }
+            None => return Err(ForwardError::NoTarget),
+        };
     if host.is_empty() {
         return Err(ForwardError::NoTarget);
     }
@@ -240,7 +261,13 @@ fn rewrite(
     out.extend_from_slice(method.as_bytes());
     out.push(b' ');
     out.extend_from_slice(origin_path.as_bytes());
-    out.extend_from_slice(b" HTTP/1.1\r\n");
+    // The client's own version: an origin answering an HTTP/1.1 request may
+    // use chunked encoding, which an HTTP/1.0 client can't read.
+    out.extend_from_slice(if version == 0 {
+        b" HTTP/1.0\r\n"
+    } else {
+        b" HTTP/1.1\r\n"
+    });
     push_host_header(&mut out, host, port);
     for (name, value) in headers {
         // httparse only yields token (ASCII) names; anything else is skipped.
@@ -285,7 +312,11 @@ pub fn parse_connect_target(req: &[u8]) -> Option<Target> {
     if !method.eq_ignore_ascii_case("CONNECT") {
         return None;
     }
-    let (host, port) = split_host_port(parsed.path?);
+    let authority = parsed.path?;
+    if authority.contains('@') {
+        return None; // no user name or password here either
+    }
+    let (host, port) = split_host_port(authority);
     let port = port.filter(|&p| p != 0)?; // CONNECT requires an explicit port
     if host.is_empty() {
         return None;
@@ -402,6 +433,44 @@ mod tests {
         }
         // A path that merely contains the text is still plain http.
         assert!(rewrite("GET http://example.com/https://x HTTP/1.1\r\n\r\n").is_ok());
+    }
+
+    /// Regression: `http://user:pass@example.com/` was routed to the host
+    /// `user` (port `pass@example.com` failed to parse, so 80). A user name
+    /// or password in the target is refused on every path, and the
+    /// authority ends at `?` and `#` as well as `/`.
+    #[test]
+    fn userinfo_in_the_target_is_refused() {
+        for raw in [
+            "GET http://user:pass@example.com/ HTTP/1.1\r\n\r\n",
+            "GET http://user@example.com HTTP/1.1\r\n\r\n",
+            "GET http://allowed.example@blocked.example/ HTTP/1.1\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: user@example.com\r\n\r\n",
+        ] {
+            let req = Bytes::from(raw.as_bytes().to_vec());
+            let (_, meta) = crate::proxy::framing::scan_message_with_metadata(&req, true, 0);
+            for meta in [None, meta.as_ref()] {
+                assert_eq!(
+                    rewrite_forward_with_metadata(&req, Some(ip()), meta).unwrap_err(),
+                    ForwardError::Userinfo,
+                    "{raw}"
+                );
+            }
+        }
+        assert_eq!(
+            parse_connect_target(b"CONNECT user@example.com:443 HTTP/1.1\r\n\r\n"),
+            None
+        );
+        // An `@` after the authority is just part of the path or query.
+        let (t, out) = rewrite("GET http://example.com/a@b?c=@d HTTP/1.1\r\n\r\n").unwrap();
+        assert_eq!(t.host, "example.com");
+        assert!(out.starts_with("GET /a@b?c=@d HTTP/1.1\r\n"), "{out}");
+        let (t, out) = rewrite("GET http://example.com?q=@x HTTP/1.1\r\n\r\n").unwrap();
+        assert_eq!((t.host.as_str(), t.port), ("example.com", 80));
+        assert!(out.starts_with("GET /?q=@x HTTP/1.1\r\n"), "{out}");
+        let (t, out) = rewrite("GET http://example.com:8080#frag HTTP/1.1\r\n\r\n").unwrap();
+        assert_eq!((t.host.as_str(), t.port), ("example.com", 8080));
+        assert!(out.starts_with("GET / HTTP/1.1\r\n"), "{out}");
     }
 
     #[test]

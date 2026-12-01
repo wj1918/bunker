@@ -162,15 +162,21 @@ proxy:
       max_requests: 1000
       window_seconds: 60
     max_connections: 1000
+    # Connections one client address may hold at once, so no single client
+    # can take them all. Raise it for an address shared by many machines.
+    max_connections_per_client: 128
     # Raise above 30 if you tunnel over high-latency links
     # and see slowloris-style timeouts on legitimate POSTs.
     header_read_timeout_seconds: 30
     # Longest wait for the origin to send more of a response. An idle limit,
-    # not a total, so long downloads and event streams are unaffected.
+    # not a total, so long downloads and event streams are unaffected
+    # (the response head alone must arrive within it in total).
     upstream_read_timeout_seconds: 120
     # Longest wait for the client to send more of an upload or accept more of
-    # a download. CONNECT tunnels are exempt (see tcp_keepalive).
+    # a download. CONNECT tunnels are exempt; they have their own limit.
     client_idle_timeout_seconds: 120
+    # Close a CONNECT tunnel after this long with no data either way.
+    tunnel_idle_timeout_seconds: 3600
 
   connection_pool:
     enabled: true
@@ -464,17 +470,17 @@ dig @192.168.1.1 google.com
 
 | Feature | Description |
 |---------|-------------|
-| SSRF Protection | Blocks requests to private IPs (127.x, 10.x, 172.16-31.x, 192.168.x, 169.254.x) |
+| SSRF Protection | Blocks requests to private IPs (127.x, 10.x, 172.16-31.x, 192.168.x, 169.254.x) and to the proxy host's own addresses (with the /64 of each global IPv6 one) |
 | DNS Rebinding Protection | Validates all resolved IPs before connecting |
 | Rate Limiting | Per-IP limit on new connections (`rate_limit.max_requests` per `window_seconds`, refilling steadily), with IPv6 /64 subnet support |
-| Connection Limits | Configurable max concurrent connections |
+| Connection Limits | Configurable max concurrent connections, in total and per client address |
 | IP Allowlist | Restrict proxy access to specific IPs/CIDRs |
 | Slowloris Protection | Header read timeout |
 | HTTPS Only via CONNECT | An `https://` URL sent as a plain proxy request is refused (400) instead of being forwarded unencrypted |
 | Request Smuggling Defense | Ambiguous or malformed request framing is rejected (400) |
-| Config Validation | Invalid allowlist entries, listen addresses and DNS upstreams stop startup; an open listener is flagged |
-| Refusal Logging | Blocked targets, rate-limit and capacity rejections, malformed requests and upstream failures are logged at the default level; DNS writes each kind at most once a minute per client, with the number left out (`suppressed`) |
-| Idle Timeouts | Drops origins that stop sending and clients that stop reading or uploading |
+| Config Validation | Invalid allowlist entries, `blocked_hosts` entries that could never match (only a leading `*.` wildcard is supported), listen addresses and DNS upstreams stop startup; an open listener is flagged |
+| Refusal Logging | Blocked targets, rate-limit and capacity rejections, malformed requests and upstream failures are logged at the default level; the proxy logs each refused (non-allowlisted) client, and DNS each kind of problem per client, at most once a minute, with the number left out (`suppressed`) |
+| Idle Timeouts | Drops origins that stop sending, clients that stop reading or uploading, and CONNECT tunnels idle for an hour |
 | Dead Peer Detection | TCP keep-alive closes tunnels whose peer vanished |
 | Request Size Limits | Configurable max request body size (a policy limit: uploads are forwarded as they arrive, not held in memory) |
 
@@ -528,10 +534,11 @@ Check the log. Each refusal is recorded with the client address and the reason:
 
 | Log message | Meaning |
 |---|---|
-| `Connection dropped: source address not in allowed_source_ips` | The client's address is not in the allowlist (the connection is closed without a response) |
+| `Connection dropped: source address not in allowed_source_ips` | The client's address is not in the allowlist (the connection is closed without a response). Logged at most once a minute per address; `suppressed` counts the drops in between |
 | `Request blocked` | The target is a private or special-purpose address, a blocked host, or a port outside `allowed_ports` (403) |
 | `Connection refused: rate limit exceeded` | The client opened too many connections in the window (429) |
 | `Connection refused: max_connections reached` | The proxy is at its connection limit (503) |
+| `Connection refused: max_connections_per_client reached` | This client already holds `max_connections_per_client` connections (429) |
 | `Request rejected` / `Malformed request rejected` | The request was not a valid proxy request (400) |
 | `Upstream request failed` | DNS lookup, connect or the origin's response failed (502), or the origin was silent past `upstream_read_timeout_seconds` (504) |
 

@@ -11,7 +11,6 @@
 //! Rules follow RFC 7230 §3.3.3. The headline defense: Content-Length together
 //! with Transfer-Encoding is rejected (CL.TE / TE.CL smuggling), matching the
 //! behavior bunker advertises today.
-#![allow(dead_code)] // wired into the io_uring proxy spike, not the tokio binary
 
 /// How a message body is framed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -168,7 +167,13 @@ fn parse_u64_strict(b: &[u8]) -> Option<u64> {
     Some(acc)
 }
 
+// The whole-buffer scanners below (`scan_chunked`, `scan_message*`) are kept
+// for tests only: the proxy reads heads with `parse_request_head` /
+// `scan_response_head` and follows bodies with `ChunkedTracker`, and the tests
+// use these simpler one-shot versions as a reference to check those against.
+
 /// Result of scanning a (possibly partial) chunked body for its end.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChunkScan {
     /// A complete chunked body occupies the first N bytes of the buffer.
@@ -185,6 +190,7 @@ pub enum ChunkScan {
 ///
 /// Guards the bug-prone bits: hex chunk sizes, chunk extensions (`;name=val`),
 /// the zero-length terminator, trailer lines, and the mandatory CRLFs.
+#[cfg(test)]
 pub fn scan_chunked(buf: &[u8]) -> ChunkScan {
     let mut pos = 0usize;
     loop {
@@ -231,6 +237,7 @@ pub fn scan_chunked(buf: &[u8]) -> ChunkScan {
 
 /// After the terminating `0\r\n`, consume optional trailer header lines until a
 /// blank line (CRLF). Returns Complete at the byte past the final CRLF.
+#[cfg(test)]
 fn scan_trailers(buf: &[u8], mut pos: usize) -> ChunkScan {
     loop {
         let line_len = match find(&buf[pos..], b"\r\n") {
@@ -305,8 +312,17 @@ enum HeadEnd {
 /// than what is forwarded — and the bytes in between, framed as nothing, would
 /// reach the client as the start of the next response.
 fn find_head_end(buf: &[u8]) -> HeadEnd {
-    let mut from = 0;
-    while let Some(offset) = buf[from..].iter().position(|&b| b == b'\n') {
+    find_head_end_from(buf, 0)
+}
+
+/// `find_head_end`, looking only at line ends from `from` on. Every line end
+/// before `from` must already have been checked (a CRLF that ended no head),
+/// which holds when `from` is the length `buf` had at the previous call.
+fn find_head_end_from(buf: &[u8], mut from: usize) -> HeadEnd {
+    while let Some(offset) = buf
+        .get(from..)
+        .and_then(|rest| rest.iter().position(|&b| b == b'\n'))
+    {
         let lf = from + offset;
         if lf == 0 || buf[lf - 1] != b'\r' {
             return HeadEnd::BareLf;
@@ -319,19 +335,30 @@ fn find_head_end(buf: &[u8]) -> HeadEnd {
     HeadEnd::Incomplete
 }
 
-/// Max header bytes / count we'll parse before rejecting (slowloris / resource
-/// guard). A real proxy tunes these; these are sane defaults for the spike.
+/// Whether the head at the start of `buf` may be complete, judging only by
+/// the bytes from `from` on (see `find_head_end_from` for what `from` must
+/// satisfy). False means more bytes are needed; true means it is worth
+/// parsing the head (`parse_request_head` / `scan_response_head`), which then
+/// decides whether it is complete and well-formed.
+///
+/// Calling this with `from` set to the length the buffer had last time keeps
+/// the work of waiting for a head linear in its size. Parsing from the start
+/// after every read made a head that arrives a byte at a time cost time
+/// quadratic in its length.
+pub fn head_may_be_complete(buf: &[u8], from: usize) -> bool {
+    find_head_end_from(buf, from) != HeadEnd::Incomplete
+}
+
+/// Most headers parsed in one message head; more is rejected.
 pub const MAX_HEADERS: usize = 100;
 
 /// Routing metadata extracted in the *same* httparse pass that
-/// `scan_message_with_metadata` uses for framing. All ranges are byte offsets
-/// into the original buffer, so the caller can later slice `buf[range]` to
-/// recover method / path / header bytes without re-parsing. This is what makes
+/// `parse_request_head` uses for framing. All ranges are byte offsets into the
+/// original buffer, so the caller can later slice `buf[range]` to recover
+/// method / path / header bytes without re-parsing. This is what makes
 /// "parse-once" work: the engine pulls this out of the framing pass and hands
 /// it to `rewrite_forward_with_metadata`, which then skips its own httparse
 /// call.
-///
-/// Only populated for requests (`is_request == true`). Responses get `None`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MessageMetadata {
     pub method: std::ops::Range<usize>,
@@ -362,6 +389,7 @@ fn range_of(buf: &[u8], slice: &[u8]) -> std::ops::Range<usize> {
 }
 
 /// Result of scanning a buffer for one complete HTTP/1 message (head + body).
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MessageScan {
     /// A complete message occupies the first `total` bytes; `head` of those are
@@ -387,12 +415,14 @@ pub enum MessageError {
     /// Framing was rejected (smuggling / unframeable). Carries the reason.
     Framing(FramingError),
     /// A chunked body was malformed.
+    #[cfg(test)]
     BadChunked,
     /// Declared Content-Length exceeds the configured body-size limit.
     BodyTooLarge,
 }
 
 /// Scan `buf` for exactly one complete HTTP/1 message (no body-size limit).
+#[cfg(test)]
 pub fn scan_message(buf: &[u8], is_request: bool) -> MessageScan {
     scan_message_limited(buf, is_request, 0)
 }
@@ -403,17 +433,12 @@ pub fn scan_message(buf: &[u8], is_request: bool) -> MessageScan {
 /// resource-exhaustion guard); for chunked the check fires when the body is
 /// found complete (`scan_chunked` returns the total length without decoding),
 /// so an oversized chunked upload is rejected at message-end rather than
-/// mid-stream. Either way, the engine sees `BodyTooLarge` and returns 413
-/// before relaying upstream.
+/// mid-stream.
 ///
 /// `is_request` selects the request vs response start-line grammar. Pure and
 /// incremental: safe to call repeatedly as bytes arrive (returns `Incomplete`
 /// until a full message — head + body — is present).
-///
-/// Thin wrapper over `scan_message_with_metadata` for callers that don't need
-/// the routing metadata (responses, tests). The engine's request loop uses
-/// the metadata-returning variant directly so `rewrite_forward` can skip a
-/// second httparse pass.
+#[cfg(test)]
 pub fn scan_message_limited(buf: &[u8], is_request: bool, max_body: u64) -> MessageScan {
     scan_message_with_metadata(buf, is_request, max_body).0
 }
@@ -421,8 +446,8 @@ pub fn scan_message_limited(buf: &[u8], is_request: bool, max_body: u64) -> Mess
 /// Like `scan_message_limited`, but additionally returns `MessageMetadata`
 /// (method/path/header byte-ranges + head_end) extracted in the same httparse
 /// pass. Returns `(scan, Some(metadata))` for valid requests and
-/// `(scan, None)` for responses or any error path. The engine threads this
-/// metadata into `rewrite_forward_with_metadata` to avoid parsing the head twice.
+/// `(scan, None)` for responses or any error path.
+#[cfg(test)]
 pub fn scan_message_with_metadata(
     buf: &[u8],
     is_request: bool,
@@ -602,6 +627,14 @@ pub fn parse_request_head(buf: &[u8], max_body: u64) -> RequestHead {
         Ok(f) => f,
         Err(e) => return RequestHead::Error(MessageError::Framing(e)),
     };
+    // Transfer-Encoding is HTTP/1.1; in an HTTP/1.0 message the framing must
+    // be treated as faulty (RFC 7230 §3.3.3). The request is forwarded as
+    // HTTP/1.0, so an origin could well read the chunks as something else.
+    if framing == BodyFraming::Chunked && req.version == Some(0) {
+        return RequestHead::Error(MessageError::Framing(
+            FramingError::UnframeableTransferEncoding,
+        ));
+    }
     if let BodyFraming::ContentLength(n) = framing {
         if max_body > 0 && n > max_body {
             return RequestHead::Error(MessageError::BodyTooLarge);
@@ -665,11 +698,30 @@ pub enum ResponseHead {
         /// with `Connection: keep-alive`). Never true for `UntilClose`.
         keep_alive: bool,
         body: ResponseBody,
+        /// The status code.
+        status: u16,
+        /// A 401 offering NTLM or Negotiate: authentication that, once done,
+        /// belongs to the connection rather than to each request (see
+        /// `is_connection_auth`).
+        connection_auth: bool,
     },
     /// Need more bytes.
     Incomplete,
     /// Malformed head or rejected framing.
     Error(MessageError),
+}
+
+/// True if an `Authorization` value, or one challenge of a `WWW-Authenticate`
+/// value, is for NTLM or Negotiate. Those schemes authenticate the TCP
+/// connection, not the request: after the handshake every later request on
+/// that connection is treated as the user's. So a connection that has seen
+/// one must never be handed to another client.
+pub fn is_connection_auth(value: &[u8]) -> bool {
+    let scheme = trim_ows(value)
+        .split(|&c| c == b' ')
+        .next()
+        .unwrap_or_default();
+    eq_ignore_ascii_case_bytes(scheme, b"ntlm") || eq_ignore_ascii_case_bytes(scheme, b"negotiate")
 }
 
 /// True if any `Connection` header in `pairs` lists `token` (case-insensitive).
@@ -722,11 +774,19 @@ pub fn scan_response_head(buf: &[u8], head_request: bool) -> ResponseHead {
     } else {
         !connection_has_token(&pairs, b"close")
     };
+    let connection_auth = code == 401
+        && pairs
+            .iter()
+            .filter(|(name, _)| eq_ignore_ascii_case_bytes(name, b"www-authenticate"))
+            .flat_map(|(_, value)| value.split(|&c| c == b','))
+            .any(is_connection_auth);
     let complete = |interim: bool, keep_alive: bool, body: ResponseBody| ResponseHead::Complete {
         head: head_end,
         interim,
         keep_alive,
         body,
+        status: code,
+        connection_auth,
     };
 
     // (1) Responses that never carry a body.
@@ -917,6 +977,86 @@ mod tests {
             find_head_end(b"HTTP/1.1 200 OK\r\n\r\na\nb"),
             HeadEnd::At(19)
         );
+    }
+
+    #[test]
+    fn connection_auth_schemes_are_recognised() {
+        for yes in [
+            &b"NTLM TlRMTVNTUAABAAAA"[..],
+            b"Negotiate YIIGhgYGKwYBBQUC",
+            b"ntlm",
+            b"  negotiate",
+        ] {
+            assert!(is_connection_auth(yes), "{yes:?}");
+        }
+        for no in [
+            &b"Basic dXNlcjpwYXNz"[..],
+            b"Bearer x",
+            b"NTLMv2",
+            b"",
+            b"Digest a=NTLM",
+        ] {
+            assert!(!is_connection_auth(no), "{no:?}");
+        }
+        let scan = |raw: &[u8]| match scan_response_head(raw, false) {
+            ResponseHead::Complete {
+                status,
+                connection_auth,
+                ..
+            } => (status, connection_auth),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            scan(b"HTTP/1.1 401 No\r\nWWW-Authenticate: Basic realm=\"x\", NTLM\r\nContent-Length: 0\r\n\r\n"),
+            (401, true)
+        );
+        assert_eq!(
+            scan(b"HTTP/1.1 401 No\r\nWWW-Authenticate: Negotiate\r\nContent-Length: 0\r\n\r\n"),
+            (401, true)
+        );
+        assert_eq!(
+            scan(b"HTTP/1.1 401 No\r\nWWW-Authenticate: Basic realm=\"x\"\r\nContent-Length: 0\r\n\r\n"),
+            (401, false)
+        );
+        // Only a 401 asks for authentication.
+        assert_eq!(
+            scan(b"HTTP/1.1 200 OK\r\nWWW-Authenticate: NTLM\r\nContent-Length: 0\r\n\r\n"),
+            (200, false)
+        );
+    }
+
+    /// Resuming the search where the previous one stopped finds what a
+    /// search from the start finds, wherever the reads split the head.
+    #[test]
+    fn head_end_search_can_resume_where_it_stopped() {
+        for raw in [
+            &b"GET / HTTP/1.1\r\nHost: x\r\n\r\nbody"[..],
+            b"GET / HTTP/1.1\nHost: x\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: x\r\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\n\r\n",
+            b"\r\n\r\n",
+        ] {
+            let full = find_head_end(raw);
+            // Feed it in every pair of pieces, and a byte at a time.
+            for cut in 0..=raw.len() {
+                let first = find_head_end_from(&raw[..cut], 0);
+                let found = if first == HeadEnd::Incomplete {
+                    find_head_end_from(raw, cut)
+                } else {
+                    first
+                };
+                assert_eq!(found, full, "{raw:?} cut at {cut}");
+            }
+            let mut found = HeadEnd::Incomplete;
+            for len in 1..=raw.len() {
+                if !head_may_be_complete(&raw[..len], len - 1) {
+                    continue;
+                }
+                found = find_head_end(&raw[..len]);
+                break;
+            }
+            assert_eq!(found, full, "{raw:?} a byte at a time");
+        }
     }
 
     /// Regression: httparse ends a head at a bare-LF empty line, while the
@@ -1528,6 +1668,7 @@ mod tests {
                 interim,
                 keep_alive,
                 body,
+                ..
             } => (head, interim, keep_alive, body),
         };
         let body_len = match body {
@@ -1866,9 +2007,19 @@ mod tests {
         let requests: [&[u8]; 4] = [
             b"GET http://example.com/a HTTP/1.1\r\nHost: example.com\r\n\r\n",
             b"POST http://h/ HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\nhello",
-            b"POST http://h/ HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+            b"POST http://h/ HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
             b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n",
         ];
+        // Except that HTTP/1.0 has no Transfer-Encoding: refused here.
+        assert_eq!(
+            parse_request_head(
+                b"POST http://h/ HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n",
+                0
+            ),
+            RequestHead::Error(MessageError::Framing(
+                FramingError::UnframeableTransferEncoding
+            ))
+        );
         for raw in requests {
             let (scan, whole_meta) = scan_message_with_metadata(raw, true, 0);
             let MessageScan::Complete { head, framing, .. } = scan else {

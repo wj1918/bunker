@@ -37,11 +37,12 @@ proxy:
     #  - "10.0.0.0/8"
     #  - "2001:db8::/32"
 
-    # Additional hosts to block (supports wildcards). Empty = no extra blocks.
+    # Additional hosts to block. Empty = no extra blocks. An entry blocks
+    # that host and all its subdomains; a leading "*." means the same.
+    # No other wildcards ("metadata.*" is refused at startup).
     blocked_hosts: []
     #  - "*.internal"
     #  - "secret-server.local"
-    #  - "metadata.*"
 
     # If set, only allow CONNECT to these ports (empty = allow all).
     allowed_ports: []
@@ -51,6 +52,8 @@ proxy:
 
     # ---- per-connection limits ----
     max_connections: 1000             # Concurrent connections (0 = unlimited)
+    max_connections_per_client: 128   # Concurrent connections from one address (0 = unlimited);
+                                      # raise for an address shared by many machines (NAT, VMs)
     max_request_body_bytes: 10485760  # Request body cap (10 MB; 0 = unlimited)
     max_requests_per_connection: 100  # Per keep-alive socket (0 = unlimited)
 
@@ -58,6 +61,7 @@ proxy:
     header_read_timeout_seconds: 30   # Slowloris protection (0 = disabled)
     upstream_read_timeout_seconds: 120 # Max wait for the origin to send more (0 = disabled)
     client_idle_timeout_seconds: 120  # Max wait for the client mid-request/response (0 = disabled)
+    tunnel_idle_timeout_seconds: 3600 # Close a CONNECT tunnel idle both ways this long (0 = never)
 
     # ---- rate limiting per source IP ----
     # Counts new connections (not requests: one keep-alive connection carries
@@ -76,7 +80,7 @@ proxy:
     max_total_connections: 1000       # Global cap across all hosts
     idle_timeout_seconds: 60          # Close idle pooled connections after this
     max_lifetime_seconds: 300         # Close regardless of activity after this
-    connect_timeout_seconds: 10       # Establishing new connections
+    connect_timeout_seconds: 10       # Opening a connection, all of a host's addresses together
 
   # ---- OS-level TCP keep-alive (long-lived connections) ----
   tcp_keepalive:

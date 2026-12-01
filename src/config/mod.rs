@@ -229,6 +229,9 @@ impl Config {
                 }
             }
         }
+        for entry in &self.proxy.security.blocked_hosts {
+            crate::security::check_blocked_host_entry(entry)?;
+        }
         if let Some(dns) = self.dns.as_ref().filter(|d| d.enabled) {
             dns.listen
                 .parse::<std::net::SocketAddr>()
@@ -719,6 +722,14 @@ pub struct SecurityConfig {
     pub rate_limit: RateLimitConfig,
     #[serde(default = "default_max_connections")]
     pub max_connections: usize,
+    /// Most connections one client address may hold open at once (0 =
+    /// unlimited, default 128). Without it a single client could take every
+    /// one of `max_connections` (idle CONNECT tunnels cost it nothing) and
+    /// lock all others out. Browsers open at most about 32 at a time to a
+    /// proxy; raise this for an address that stands for many machines (a
+    /// NAT router, a host running VMs).
+    #[serde(default = "default_max_connections_per_client")]
+    pub max_connections_per_client: usize,
     /// Maximum request body size in bytes (0 = unlimited, default 10MB)
     #[serde(default = "default_max_request_body_bytes")]
     pub max_request_body_bytes: u64,
@@ -730,7 +741,9 @@ pub struct SecurityConfig {
     /// (0 = unlimited, default 120s). Applies to each wait, not to the whole
     /// response, so long downloads and event streams that keep sending are
     /// unaffected; an origin that goes silent gets a 504 or a closed
-    /// connection instead of holding one forever. Engine path only.
+    /// connection instead of holding one forever. The response head is the
+    /// exception: it must arrive within this time in total, so an origin
+    /// can't hold a request by trickling it. Engine path only.
     #[serde(default = "default_upstream_read_timeout_seconds")]
     pub upstream_read_timeout_seconds: u64,
     /// Longest wait, in seconds, for the client to send more of a request
@@ -738,11 +751,17 @@ pub struct SecurityConfig {
     /// Applies to each wait, not to the whole transfer, so a slow but moving
     /// upload or download is unaffected; a client that stops altogether is
     /// disconnected instead of holding its connection (and an upstream one)
-    /// forever. Does not apply to CONNECT tunnels, which may legitimately sit
-    /// idle; dead tunnel peers are detected by `tcp_keepalive`. Engine path
-    /// only.
+    /// forever. A body small enough to be read whole before it is forwarded
+    /// (up to 64 KiB) must arrive within this time in total. Does not apply to CONNECT tunnels, which may legitimately sit
+    /// idle; see `tunnel_idle_timeout_seconds`. Engine path only.
     #[serde(default = "default_client_idle_timeout_seconds")]
     pub client_idle_timeout_seconds: u64,
+    /// Close a CONNECT tunnel after this many seconds with no data either
+    /// way (0 = never, default 3600). `tcp_keepalive` only notices a peer
+    /// that has vanished; a live but idle one answers its probes forever,
+    /// so without this a client could hold connections open indefinitely.
+    #[serde(default = "default_tunnel_idle_timeout_seconds")]
+    pub tunnel_idle_timeout_seconds: u64,
     /// Maximum requests per connection (0 = unlimited, default 100).
     /// This caps how many keep-alive requests ride on a single TCP socket
     /// before bunker forces a reconnect — which is where the per-IP rate
@@ -771,12 +790,20 @@ fn default_client_idle_timeout_seconds() -> u64 {
     120
 }
 
+fn default_tunnel_idle_timeout_seconds() -> u64 {
+    3600
+}
+
 fn default_max_requests_per_connection() -> u32 {
     100 // Reduced from 1000 to narrow rate-limit amplification; see field doc.
 }
 
 fn default_max_connections() -> usize {
     1000 // 0 = unlimited
+}
+
+fn default_max_connections_per_client() -> usize {
+    128 // 0 = unlimited
 }
 
 fn default_block_private_ips() -> bool {
@@ -792,10 +819,12 @@ impl Default for SecurityConfig {
             allowed_source_ips: vec![],
             rate_limit: RateLimitConfig::default(),
             max_connections: default_max_connections(),
+            max_connections_per_client: default_max_connections_per_client(),
             max_request_body_bytes: default_max_request_body_bytes(),
             header_read_timeout_seconds: default_header_read_timeout_seconds(),
             upstream_read_timeout_seconds: default_upstream_read_timeout_seconds(),
             client_idle_timeout_seconds: default_client_idle_timeout_seconds(),
+            tunnel_idle_timeout_seconds: default_tunnel_idle_timeout_seconds(),
             max_requests_per_connection: default_max_requests_per_connection(),
         }
     }
@@ -2317,6 +2346,21 @@ app:
             // Irrelevant while rate limiting is off.
             assert!(rate(&format!("enabled: false\n      {name}: 0")).is_ok());
         }
+    }
+
+    /// Regression: `blocked_hosts: ["metadata.*"]` (as the template once
+    /// suggested) loaded fine and blocked nothing.
+    #[test]
+    fn validate_rejects_blocked_hosts_that_can_never_match() {
+        let block = |entries: &str| {
+            config_from(&format!(
+                "proxy:\n  security:\n    blocked_hosts: [{entries}]\n"
+            ))
+            .validate()
+        };
+        assert!(block(r#""*.internal", "evil.com""#).is_ok());
+        let err = block(r#""metadata.*""#).unwrap_err();
+        assert!(err.contains("blocked_hosts"), "{err}");
     }
 
     /// Regression: an empty prefix made log cleanup compress, and later
