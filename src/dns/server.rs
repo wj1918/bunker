@@ -21,8 +21,8 @@ use tracing::{debug, error, info, warn};
 /// Bind the DNS UDP socket. Call this synchronously on the main thread before
 /// spawning the loop, so bind failures (notably EACCES on port 53 when running
 /// non-root on Linux) are reported deterministically rather than fire-and-forget
-/// inside a spawned task â€” the latter caused a UX bug where main printed
-/// "DNS server listening on â€¦" even when the server had failed to start.
+/// inside a spawned task — the latter caused a UX bug where main printed
+/// "DNS server listening on …" even when the server had failed to start.
 pub async fn bind_dns_socket(listen_addr: SocketAddr) -> std::io::Result<Arc<UdpSocket>> {
     let socket = UdpSocket::bind(listen_addr).await?;
     #[cfg(windows)]
@@ -31,7 +31,7 @@ pub async fn bind_dns_socket(listen_addr: SocketAddr) -> std::io::Result<Arc<Udp
 }
 
 /// Run the DNS server with caching and failover support. Thin wrapper that
-/// binds then runs â€” for callers that want the legacy combined behavior. New
+/// binds then runs — for callers that want the legacy combined behavior. New
 /// code should call `bind_dns_socket` + `run_dns_server_on` separately so the
 /// bind error is observable on the main thread.
 #[allow(dead_code)] // kept for external/test callers; the bin uses bind+run_on
@@ -63,7 +63,7 @@ pub async fn run_dns_server(
 
 /// Run the DNS server loop on an already-bound socket.
 ///
-/// `cache` is the shared `Arc<Mutex<DnsCache>>` instance â€” same Arc handed to
+/// `cache` is the shared `Arc<Mutex<DnsCache>>` instance — same Arc handed to
 /// the proxy's `DnsClient` so cache entries warm both sides. The cache config
 /// (`max_entries`, `min/max_ttl_seconds`, `enabled`) was already applied when
 /// the cache was built; `cache_config` is passed in here only for the startup
@@ -106,7 +106,7 @@ pub async fn run_dns_server_on(
     let resolver = Arc::new(UdpDnsResolver::new((*security).clone()).with_breaker(breaker.clone()));
 
     if enable_logging {
-        // Clean human-readable startup banner via println â€” keeps startup
+        // Clean human-readable startup banner via println — keeps startup
         // output consistent with main.rs's other "X started/listening on Y"
         // lines (no timestamp / module-path noise from the tracing format).
         // Drops down to bunker's structured logger at debug! for anyone
@@ -191,7 +191,7 @@ pub async fn run_dns_server_on(
     }
 
     // Room for the largest possible datagram. Real queries are small, but a
-    // smaller buffer lets anyone â€” before the allowlist is even consulted â€”
+    // smaller buffer lets anyone — before the allowlist is even consulted —
     // make every read fail (Windows: WSAEMSGSIZE) by sending big datagrams.
     let mut recv_buf = vec![0u8; MAX_DATAGRAM];
     let mut consecutive_recv_errors: u32 = 0;
@@ -232,7 +232,7 @@ pub async fn run_dns_server_on(
         }
 
         // Only queries get an answer. Responses (QR=1) are dropped before
-        // anything â€” even the rate limiter's REFUSED â€” can reply to them: a
+        // anything — even the rate limiter's REFUSED — can reply to them: a
         // response forged to come from this server's own address would
         // otherwise be answered by the server to itself, forever.
         if !is_answerable(&recv_buf[..len], src) {
@@ -268,7 +268,7 @@ pub async fn run_dns_server_on(
         let cache_clone = Arc::clone(&cache);
 
         if os_resolver_mode {
-            // Mode 2: no upstreams â€” answer each query by calling getaddrinfo
+            // Mode 2: no upstreams — answer each query by calling getaddrinfo
             // and synthesizing a wire response. The server-level cache check +
             // serve-stale logic lives inside handle_dns_query_os so it works
             // exactly like the Upstream path from the operator's perspective.
@@ -378,7 +378,7 @@ async fn serve_tcp(listener: TcpListener, ctx: TcpContext) {
     }
 }
 
-/// Answer the queries on one DNS-over-TCP connection (RFC 1035 Â§4.2.2: every
+/// Answer the queries on one DNS-over-TCP connection (RFC 1035 §4.2.2: every
 /// message is preceded by its length as two bytes).
 async fn serve_tcp_connection(mut stream: TcpStream, peer: SocketAddr, ctx: &TcpContext) {
     for _ in 0..MAX_TCP_QUERIES_PER_CONNECTION {
@@ -602,7 +602,7 @@ pub async fn handle_dns_query<R: DnsResolver>(
     let query_type = query.query_type();
 
     if enable_logging {
-        // Per-query at DEBUG (was INFO) â€” keeps default `logging.level: info`
+        // Per-query at DEBUG (was INFO) — keeps default `logging.level: info`
         // production output quiet. Set `logging.level: debug` (or
         // RUST_LOG=debug) to see every received query.
         debug!(
@@ -779,9 +779,9 @@ pub async fn try_upstreams_with_resolver<R: DnsResolver>(
 /// so an operator switching between Mode 1 and Mode 2 sees the same
 /// behavioral shape (just a different source of records).
 ///
-/// Non-A/AAAA queries get a `NOTIMP` response â€” bunker in this mode is a
+/// Non-A/AAAA queries get a `NOTIMP` response — bunker in this mode is a
 /// thin getaddrinfo wrapper, not a full forwarder, so types the OS resolver
-/// can't satisfy (MX, TXT, PTR, â€¦) get an honest "not implemented" rather
+/// can't satisfy (MX, TXT, PTR, …) get an honest "not implemented" rather
 /// than a fabricated empty answer.
 pub async fn handle_dns_query_os(
     query_buf: &[u8],
@@ -821,17 +821,17 @@ pub async fn handle_dns_query_os(
     }
 
     // Only A and AAAA are answerable by getaddrinfo. Everything else gets
-    // NOTIMP â€” honest rather than silently empty.
+    // NOTIMP — honest rather than silently empty.
     if !matches!(query_type, RecordType::A | RecordType::AAAA) {
         if enable_logging {
             debug!(qtype = %query_type, client = %client,
-                   "DNS qtype not supported in os-resolver mode â†’ NOTIMP");
+                   "DNS qtype not supported in os-resolver mode → NOTIMP");
         }
         return create_dns_error_response(query_buf, ResponseCode::NotImp)
             .ok_or_else(|| "Failed to create NOTIMP response".into());
     }
 
-    // Cache check â€” uses the same shared Arc<Mutex<DnsCache>> the proxy's
+    // Cache check — uses the same shared Arc<Mutex<DnsCache>> the proxy's
     // DnsClient::Os also writes to, so a proxy lookup warms the LAN-side
     // response and vice versa.
     {
@@ -845,14 +845,14 @@ pub async fn handle_dns_query_os(
         }
     }
 
-    // getaddrinfo. Strip the trailing dot DnsQuery::parse adds â€” `lookup_host`
+    // getaddrinfo. Strip the trailing dot DnsQuery::parse adds — `lookup_host`
     // is happy without it and the OS expects bare hostnames.
     let bare_name = query_name.trim_end_matches('.');
     let resolve_result = tokio::net::lookup_host((bare_name, 0)).await;
     let ips: Vec<IpAddr> = match resolve_result {
         Ok(iter) => iter.map(|sa| sa.ip()).collect(),
         Err(e) => {
-            // Resolution failure â†’ NXDOMAIN. Serve-stale takes priority if
+            // Resolution failure → NXDOMAIN. Serve-stale takes priority if
             // the operator has a stale entry from before the failure.
             if enable_logging {
                 warn!(name = %crate::helpers::Escaped(&query_name), client = %client, error = %e,
@@ -883,7 +883,7 @@ pub async fn handle_dns_query_os(
                "DNS os-resolver response built");
     }
 
-    // Cache the response. TTL=0 â†’ DnsCache::put's clamp raises it to
+    // Cache the response. TTL=0 → DnsCache::put's clamp raises it to
     // min_ttl_seconds.
     {
         let mut cache_guard = cache.lock().await;
@@ -1685,7 +1685,7 @@ mod tests {
 
     #[tokio::test]
     async fn os_handler_notimp_for_mx() {
-        // MX queries aren't answerable via getaddrinfo â†’ NOTIMP rather than
+        // MX queries aren't answerable via getaddrinfo → NOTIMP rather than
         // a synthesized empty answer.
         let query = build_dns_query("example.com", RecordType::MX, 0x4003);
         let cache = Arc::new(Mutex::new(DnsCache::new(test_cache_config())));
