@@ -262,6 +262,9 @@ pub enum RuleState {
     Changed,
     /// A rule with this name that Bunker did not create.
     Foreign,
+    /// More than one rule has this name. One of them may be Bunker's, but
+    /// the others can allow anything.
+    Duplicate,
 }
 
 impl RuleState {
@@ -272,6 +275,7 @@ impl RuleState {
             Self::Stale => "other path",
             Self::Changed => "outdated",
             Self::Foreign => "unchecked",
+            Self::Duplicate => "duplicate",
         }
     }
 }
@@ -280,6 +284,10 @@ impl RuleState {
 fn state_from_show(found: bool, output: &str, rule: &RuleSpec) -> RuleState {
     if !found {
         return RuleState::Missing;
+    }
+    // One line of dashes under each rule's name.
+    if output.lines().filter(|l| l.starts_with("----")).count() > 1 {
+        return RuleState::Duplicate;
     }
     if output.contains(&fingerprint(rule)) {
         return RuleState::Ok;
@@ -460,23 +468,58 @@ fn apply_add(rules: &[RuleSpec]) -> Result<(), String> {
     Ok(())
 }
 
-/// Names of rules in a full `netsh ... show rule name=all verbose` dump that
-/// are bound to `program` but are not ones Bunker manages: rules made by hand,
-/// or by Windows' own "Allow access?" prompt.
+/// A rule bound to this executable, as read from a verbose `netsh` dump.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FoundRule {
+    name: String,
+    /// `None` when netsh's output is not in English and the field could not
+    /// be read.
+    enabled: Option<bool>,
+    /// Whether the rule allows traffic rather than blocking it; `None` when
+    /// unreadable, as for `enabled`.
+    allows: Option<bool>,
+}
+
+impl FoundRule {
+    /// Whether the rule may let traffic through. A field that could not be
+    /// read counts as yes: a warning too many beats a missed open door.
+    fn may_allow(&self) -> bool {
+        self.enabled != Some(false) && self.allows != Some(false)
+    }
+
+    /// What the rule does, for `status`.
+    fn describe(&self) -> &'static str {
+        match (self.enabled, self.allows) {
+            (Some(false), _) => "disabled",
+            (_, Some(false)) => "blocks",
+            (_, Some(true)) => "allows",
+            _ => "allows?",
+        }
+    }
+}
+
+/// The value of an English `Label: value` line, if `line` is one.
+fn english_field<'a>(line: &'a str, label: &str) -> Option<&'a str> {
+    line.strip_prefix(label)?.strip_prefix(':').map(str::trim)
+}
+
+/// Rules in a full `netsh ... show rule name=all verbose` dump that are bound
+/// to `program` but are not ones Bunker manages: rules made by hand, or by
+/// Windows' own "Allow access?" prompt.
 ///
 /// The dump is one block per rule, separated by blank lines: the name line, a
 /// line of dashes, then one `Label: value` line per field. Labels are
 /// localized, so the name is taken by position and the program by its value.
-fn other_rules_in(dump: &str, program: &str) -> Vec<String> {
+fn other_rules_in(dump: &str, program: &str) -> Vec<FoundRule> {
     rules_for_program_in(dump, program)
         .into_iter()
-        .filter(|name| !RULE_NAMES.contains(&name.as_str()))
+        .filter(|rule| !RULE_NAMES.contains(&rule.name.as_str()))
         .collect()
 }
 
-/// Names of all rules in a verbose `netsh` rule dump that are bound to
-/// `program`, Bunker's own included.
-fn rules_for_program_in(dump: &str, program: &str) -> Vec<String> {
+/// All rules in a verbose `netsh` rule dump that are bound to `program`,
+/// Bunker's own included.
+fn rules_for_program_in(dump: &str, program: &str) -> Vec<FoundRule> {
     let program = program.to_lowercase();
     let mut found = Vec::new();
     let mut block: Vec<&str> = Vec::new();
@@ -488,7 +531,20 @@ fn rules_for_program_in(dump: &str, program: &str) -> Vec<String> {
                 .iter()
                 .any(|l| *l != name_line && l.to_lowercase().ends_with(&program));
             if bound && !name.is_empty() {
-                found.push(name.to_string());
+                let field = |label: &str| block.iter().find_map(|l| english_field(l, label));
+                found.push(FoundRule {
+                    name: name.to_string(),
+                    enabled: field("Enabled").and_then(|v| match v {
+                        "Yes" => Some(true),
+                        "No" => Some(false),
+                        _ => None,
+                    }),
+                    allows: field("Action").and_then(|v| match v {
+                        "Allow" | "Bypass" => Some(true),
+                        "Block" => Some(false),
+                        _ => None,
+                    }),
+                });
             }
         }
         block.clear();
@@ -504,16 +560,57 @@ fn rules_for_program_in(dump: &str, program: &str) -> Vec<String> {
     found
 }
 
-/// Rules bound to this executable that Bunker does not manage.
-fn other_rules(program: &str) -> Vec<String> {
+/// What is said when other inbound rules may let traffic reach Bunker.
+const OPEN_INBOUND: &str = "Other inbound firewall rules for this bunker.exe, made by hand or \
+     by Windows' \"Allow access\" prompt, may let any host reach it.";
+
+/// Rules bound to this executable that Bunker does not manage, inbound ones
+/// and outbound ones. The direction comes from netsh's own filter, which,
+/// unlike its output, is not localized.
+struct OtherRules {
+    inbound: Vec<FoundRule>,
+    outbound: Vec<FoundRule>,
+}
+
+impl OtherRules {
+    fn is_empty(&self) -> bool {
+        self.inbound.is_empty() && self.outbound.is_empty()
+    }
+
+    fn names(&self) -> Vec<String> {
+        self.inbound
+            .iter()
+            .chain(&self.outbound)
+            .map(|r| r.name.clone())
+            .collect()
+    }
+
+    /// Whether some inbound rule may let traffic in. Such a rule is not
+    /// limited to `allowed_source_ips` the way Bunker's own are: the pair
+    /// Windows creates from its "Allow access" prompt allows any port from
+    /// any address.
+    fn open_inbound(&self) -> bool {
+        self.inbound.iter().any(FoundRule::may_allow)
+    }
+}
+
+fn other_rules(program: &str) -> OtherRules {
+    let mut rules = OtherRules {
+        inbound: Vec::new(),
+        outbound: Vec::new(),
+    };
     // A non-ASCII path may not survive netsh's console code page.
     if !program.is_ascii() {
-        return Vec::new();
+        return rules;
     }
-    match run_netsh("advfirewall firewall show rule name=all verbose") {
-        Ok((true, dump)) => other_rules_in(&dump, program),
-        _ => Vec::new(),
+    for (dir, list) in [("in", &mut rules.inbound), ("out", &mut rules.outbound)] {
+        if let Ok((true, dump)) = run_netsh(&format!(
+            "advfirewall firewall show rule name=all dir={dir} verbose"
+        )) {
+            *list = other_rules_in(&dump, program);
+        }
     }
+    rules
 }
 
 /// What is said when outbound traffic is blocked and nothing lets Bunker out.
@@ -548,7 +645,10 @@ pub fn outbound_blocked(program: &str) -> bool {
         return false;
     }
     match run_netsh("advfirewall firewall show rule name=all dir=out verbose") {
-        Ok((_, dump)) => rules_for_program_in(&dump, program).is_empty(),
+        // A disabled or blocking rule lets nothing out.
+        Ok((_, dump)) => !rules_for_program_in(&dump, program)
+            .iter()
+            .any(FoundRule::may_allow),
         Err(_) => false,
     }
 }
@@ -578,7 +678,7 @@ fn distinct(names: &[String]) -> Vec<&str> {
 
 /// Delete the rules bound to this executable that Bunker does not manage.
 fn delete_others(program: &str) {
-    for name in distinct(&other_rules(program)) {
+    for name in distinct(&other_rules(program).names()) {
         // A quote cannot be passed inside netsh's name="..."; such a rule is
         // left in place and reported by the check that follows.
         if !name.contains('"') {
@@ -597,12 +697,14 @@ fn print_status(rules: &[RuleSpec], program: &str) -> bool {
     let mut other_path = false;
     let mut outdated = false;
     let mut unchecked = false;
+    let mut duplicate = false;
     for rule in rules {
         let state = rule_state(rule);
         all_ok &= state == RuleState::Ok;
         other_path |= state == RuleState::Stale;
         outdated |= state == RuleState::Changed;
         unchecked |= state == RuleState::Foreign;
+        duplicate |= state == RuleState::Duplicate;
         println!(
             "  [{:<10}] {:<24} {}",
             state.label(),
@@ -621,6 +723,10 @@ fn print_status(rules: &[RuleSpec], program: &str) -> bool {
         println!("tell what they allow: made by hand, or by a Bunker build older than the id.");
         println!("`bunker --firewall add` replaces them with checked ones.");
     }
+    if duplicate {
+        println!("Note: more than one rule has a \"duplicate\" rule's name, and Bunker cannot");
+        println!("tell what the extra ones allow. `bunker --firewall add` replaces them all.");
+    }
     for name in RULE_NAMES {
         let planned = rules.iter().any(|r| r.name == name);
         if !planned && rule_exists(name) {
@@ -636,12 +742,18 @@ fn print_status(rules: &[RuleSpec], program: &str) -> bool {
     let others = other_rules(program);
     if !others.is_empty() {
         println!("Other rules for this bunker.exe, not managed by Bunker:");
-        for name in &others {
-            println!("  {name}");
+        for (dir, list) in [("in ", &others.inbound), ("out", &others.outbound)] {
+            for rule in list {
+                println!("  [{:<10}] {dir}  {}", rule.describe(), rule.name);
+            }
         }
-        println!(
-            "They may already allow its traffic. `--firewall add` and `remove` leave them alone."
-        );
+        if others.open_inbound() {
+            println!(
+                "WARNING: {OPEN_INBOUND} They are not limited to allowed_source_ips the way \
+                 Bunker's own rules are."
+            );
+        }
+        println!("`--firewall add` and `remove` leave them alone.");
         println!("To delete them, run `bunker --firewall remove others`.");
     }
     if other_path {
@@ -685,7 +797,7 @@ pub fn run(
             return Ok(());
         }
         println!("Rules for {program}, not managed by Bunker:");
-        for name in &others {
+        for name in distinct(&others.names()) {
             println!("  {name}");
         }
     }
@@ -739,9 +851,12 @@ pub fn run(
             println!("Firewall rules removed.");
         }
         Action::RemoveOthers => {
-            let left = other_rules(&program);
+            let left = other_rules(&program).names();
             if !left.is_empty() {
-                return Err(format!("rules still present: {}", left.join(", ")));
+                return Err(format!(
+                    "rules still present: {}",
+                    distinct(&left).join(", ")
+                ));
             }
             println!("Other rules removed.");
             println!(
@@ -763,12 +878,30 @@ pub fn startup_hint(config: &Config) -> Option<String> {
     let program = resolved_exe_path().ok()?;
     let rules = plan_rules(config, &program);
     let states: Vec<RuleState> = rules.iter().map(rule_state).collect();
-    hint_for(&rules, &states)
+    let listens_beyond_this_machine = rules
+        .iter()
+        .any(|r| matches!(r.scope, Scope::Inbound { .. }));
+    // Only worth the time (two full rule listings) when something listens.
+    let open_inbound = listens_beyond_this_machine && other_rules(&program).open_inbound();
+    hint_for(&rules, &states, open_inbound)
 }
 
-fn hint_for(rules: &[RuleSpec], states: &[RuleState]) -> Option<String> {
+/// `open_inbound`: other rules for this executable may let any host in.
+fn hint_for(rules: &[RuleSpec], states: &[RuleState], open_inbound: bool) -> Option<String> {
     if states.iter().all(|s| *s == RuleState::Ok) {
-        return None;
+        return open_inbound.then(|| {
+            format!(
+                "WARNING: {OPEN_INBOUND} Run `bunker --firewall remove others` to delete them; \
+                 `bunker --firewall status` lists them."
+            )
+        });
+    }
+    if states.contains(&RuleState::Duplicate) {
+        return Some(
+            "WARNING: more than one firewall rule has the name of one of Bunker's. \
+             Run `bunker --firewall add` to replace them."
+                .to_string(),
+        );
     }
     if states.contains(&RuleState::Stale) {
         return Some(
@@ -794,6 +927,13 @@ fn hint_for(rules: &[RuleSpec], states: &[RuleState]) -> Option<String> {
              Run `bunker --firewall add` to repair them."
                 .to_string(),
         );
+    }
+    // None of Bunker's rules exist.
+    if open_inbound {
+        return Some(format!(
+            "WARNING: {OPEN_INBOUND} To limit it to allowed_source_ips, run \
+             `bunker --firewall add`, then `bunker --firewall remove others`."
+        ));
     }
     rules
         .iter()
@@ -1036,7 +1176,76 @@ dns:
         .concat();
         // Bunker's own rule and the rule for another path are left out; the
         // label language does not matter, and a colon in the name survives.
-        assert_eq!(other_rules_in(&dump, EXE), ["bunker.exe", "autre: chose"]);
+        let names: Vec<String> = other_rules_in(&dump, EXE)
+            .into_iter()
+            .map(|r| r.name)
+            .collect();
+        assert_eq!(names, ["bunker.exe", "autre: chose"]);
+    }
+
+    /// Regression: every other rule counted as letting traffic through,
+    /// including the Block rules Windows makes when its prompt is cancelled.
+    #[test]
+    fn other_rules_say_whether_they_allow() {
+        let dashes = "-".repeat(70);
+        let block = |name: &str, enabled: &str, action: &str| {
+            format!(
+                "Rule Name:   {name}\r\n{dashes}\r\nEnabled:     {enabled}\r\n\
+                 Program:     {EXE}\r\nAction:      {action}\r\n\r\n"
+            )
+        };
+        let dump = [
+            block("open", "Yes", "Allow"),
+            block("blocking", "Yes", "Block"),
+            block("off", "No", "Allow"),
+            // A localized listing: the fields cannot be read.
+            format!("Nom:   localis\u{e9}\r\n{dashes}\r\nActiv\u{e9}:  Oui\r\nProgramme:  {EXE}\r\n\r\n"),
+        ]
+        .concat();
+        let found = other_rules_in(&dump, EXE);
+        let view: Vec<(&str, bool, &str)> = found
+            .iter()
+            .map(|r| (r.name.as_str(), r.may_allow(), r.describe()))
+            .collect();
+        assert_eq!(
+            view,
+            [
+                ("open", true, "allows"),
+                ("blocking", false, "blocks"),
+                ("off", false, "disabled"),
+                ("localis\u{e9}", true, "allows?"),
+            ]
+        );
+
+        let open = |inbound: Vec<FoundRule>| OtherRules {
+            inbound,
+            outbound: Vec::new(),
+        };
+        assert!(open(found.clone()).open_inbound());
+        assert!(!open(found[1..3].to_vec()).open_inbound());
+        // Outbound rules do not let anyone in.
+        let outbound_only = OtherRules {
+            inbound: Vec::new(),
+            outbound: found,
+        };
+        assert!(!outbound_only.open_inbound());
+    }
+
+    #[test]
+    fn two_rules_with_one_name_are_reported() {
+        let rule = &plan_rules(&lan_config(), EXE)[0];
+        let dashes = "-".repeat(70);
+        let ours = format!(
+            "Rule Name:  {}\r\n{dashes}\r\nDescription:  {MANAGED_MARK} (id {})\r\n\r\n",
+            rule.name,
+            fingerprint(rule)
+        );
+        assert_eq!(state_from_show(true, &ours, rule), RuleState::Ok);
+        let extra = format!("Rule Name:  {}\r\n{dashes}\r\nDescription:\r\n", rule.name);
+        assert_eq!(
+            state_from_show(true, &format!("{ours}{extra}"), rule),
+            RuleState::Duplicate
+        );
     }
 
     #[test]
@@ -1057,7 +1266,9 @@ dns:
             "Rule Name:   Bunker outbound\r\n{dashes}\r\nProgram:   {EXE}\r\n\r\n\
              Rule Name:   something else\r\n{dashes}\r\nProgram:   C:\\other\\app.exe\r\n"
         );
-        assert_eq!(rules_for_program_in(&dump, EXE), ["Bunker outbound"]);
+        let found = rules_for_program_in(&dump, EXE);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "Bunker outbound");
         assert!(other_rules_in(&dump, EXE).is_empty());
     }
 
@@ -1086,27 +1297,44 @@ dns:
     fn hint_depends_on_what_is_wrong() {
         let rules = plan_rules(&lan_config(), EXE);
         let all = |s: RuleState| vec![s; rules.len()];
-        assert_eq!(hint_for(&rules, &all(RuleState::Ok)), None);
-        assert!(hint_for(&rules, &all(RuleState::Missing))
+        assert_eq!(hint_for(&rules, &all(RuleState::Ok), false), None);
+        assert!(hint_for(&rules, &all(RuleState::Missing), false)
             .unwrap()
             .starts_with("Tip:"));
         let mut stale = all(RuleState::Ok);
         stale[0] = RuleState::Stale;
-        assert!(hint_for(&rules, &stale)
+        assert!(hint_for(&rules, &stale, false)
             .unwrap()
             .contains("different bunker.exe"));
         let mut changed = all(RuleState::Ok);
         changed[0] = RuleState::Changed;
-        assert!(hint_for(&rules, &changed)
+        assert!(hint_for(&rules, &changed, false)
             .unwrap()
             .contains("do not match the config"));
         let mut partial = all(RuleState::Ok);
         partial[1] = RuleState::Missing;
-        assert!(hint_for(&rules, &partial).unwrap().contains("missing"));
+        assert!(hint_for(&rules, &partial, false)
+            .unwrap()
+            .contains("missing"));
+        let mut duplicate = all(RuleState::Ok);
+        duplicate[0] = RuleState::Duplicate;
+        assert!(hint_for(&rules, &duplicate, false)
+            .unwrap()
+            .contains("more than one"));
+
+        // Regression: all four rules "ok" said nothing while Windows' own
+        // "Allow access" rules let anyone in.
+        let open = hint_for(&rules, &all(RuleState::Ok), true).unwrap();
+        assert!(open.contains("remove others"), "{open}");
+        let open = hint_for(&rules, &all(RuleState::Missing), true).unwrap();
+        assert!(
+            open.starts_with("WARNING") && open.contains("--firewall add"),
+            "{open}"
+        );
 
         // Loopback-only config with no rules: nothing worth saying.
         let local = plan_rules(&config("proxy:\n  listen: \"127.0.0.1:8080\"\n"), EXE);
-        assert_eq!(hint_for(&local, &[RuleState::Missing]), None);
+        assert_eq!(hint_for(&local, &[RuleState::Missing], false), None);
     }
 
     #[test]
