@@ -1,8 +1,9 @@
 //! Windows system tray implementation using raw Win32 API.
 //!
-//! Replaces tray-item and winreg crates with direct windows-sys calls.
+//! Hand-written declarations of the few user32 and shell32 calls it needs.
 
 use super::windows_util::to_wide;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc;
 
 /// Tray menu messages
@@ -28,7 +29,6 @@ const NIF_TIP: u32 = 0x00000004;
 const WM_NULL: u32 = 0x0000;
 const WM_USER: u32 = 0x0400;
 const WM_TRAYICON: u32 = WM_USER + 1;
-const WM_COMMAND: u32 = 0x0111;
 const WM_DESTROY: u32 = 0x0002;
 const WM_RBUTTONUP: u32 = 0x0205;
 const WM_LBUTTONDBLCLK: u32 = 0x0203;
@@ -102,6 +102,7 @@ extern "system" {
     fn PostQuitMessage(nexitcode: i32);
     fn DestroyWindow(hwnd: isize) -> i32;
     fn GetModuleHandleW(lpmodulename: *const u16) -> isize;
+    fn RegisterWindowMessageW(lpstring: *const u16) -> u32;
     fn ShowWindow(hwnd: isize, ncmdshow: i32) -> i32;
 }
 
@@ -165,13 +166,11 @@ struct NotifyIconDataW {
     hballoonicon: isize,
 }
 
-static TRAY_STATE: std::sync::Mutex<Option<TrayState>> = std::sync::Mutex::new(None);
 static TRAY_TX: std::sync::Mutex<Option<mpsc::Sender<TrayMessage>>> = std::sync::Mutex::new(None);
 
-struct TrayState {
-    hwnd: isize,
-    _thread: std::thread::JoinHandle<()>,
-}
+/// The message Explorer broadcasts when the taskbar is (re)created, as after
+/// Explorer restarts. Every tray icon has to be added again then.
+static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
 fn show_context_menu(hwnd: isize) {
     unsafe {
@@ -221,26 +220,28 @@ fn show_context_menu(hwnd: isize) {
         DestroyMenu(hmenu);
 
         if cmd > 0 {
-            handle_menu_command(cmd as u16);
+            handle_menu_command(hwnd, cmd as u16);
         }
     }
 }
 
-fn handle_menu_command(cmd: u16) {
-    let tx_guard = TRAY_TX.lock().unwrap();
-    if let Some(ref tx) = *tx_guard {
-        match cmd {
-            ID_BRING_TO_FRONT => {
-                let _ = tx.send(TrayMessage::BringToFront);
-            }
-            ID_MINIMIZE => {
-                let _ = tx.send(TrayMessage::Minimize);
-            }
-            ID_QUIT => {
-                let _ = tx.send(TrayMessage::Quit);
-            }
-            _ => {}
+/// Act on a menu choice. Only `show_context_menu` calls this, with what
+/// `TrackPopupMenu` returned: the choice is never read from a window
+/// message, which any program of the same user could post to the window.
+fn handle_menu_command(hwnd: isize, cmd: u16) {
+    let message = match cmd {
+        ID_BRING_TO_FRONT => TrayMessage::BringToFront,
+        ID_MINIMIZE => TrayMessage::Minimize,
+        ID_QUIT => {
+            // The process exits on Quit without returning here, and an icon
+            // left behind stays in the tray until the mouse passes over it.
+            remove_tray_icon(hwnd);
+            TrayMessage::Quit
         }
+        _ => return,
+    };
+    if let Some(tx) = TRAY_TX.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        let _ = tx.send(message);
     }
 }
 
@@ -258,8 +259,7 @@ unsafe extern "system" fn window_proc(
                     show_context_menu(hwnd);
                 }
                 WM_LBUTTONDBLCLK => {
-                    let tx_guard = TRAY_TX.lock().unwrap();
-                    if let Some(ref tx) = *tx_guard {
+                    if let Some(tx) = TRAY_TX.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                         let _ = tx.send(TrayMessage::BringToFront);
                     }
                 }
@@ -267,13 +267,14 @@ unsafe extern "system" fn window_proc(
             }
             0
         }
-        WM_COMMAND => {
-            let cmd = (wparam & 0xFFFF) as u16;
-            handle_menu_command(cmd);
-            0
-        }
         WM_DESTROY => {
             PostQuitMessage(0);
+            0
+        }
+        // Explorer restarted: the icon it had is gone. Not a constant, so
+        // it cannot be a match arm of its own.
+        _ if msg != 0 && msg == TASKBAR_CREATED.load(Ordering::Relaxed) => {
+            create_tray_icon(hwnd);
             0
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -366,10 +367,15 @@ pub fn setup_tray(tx: mpsc::Sender<TrayMessage>) -> Result<(), Box<dyn std::erro
     }
 
     // Spawn the tray thread
-    let thread = std::thread::spawn(|| {
+    std::thread::spawn(|| {
         unsafe {
             let hinstance = GetModuleHandleW(std::ptr::null());
             let class_name = to_wide("BunkerTrayClass");
+            let taskbar_created = to_wide("TaskbarCreated");
+            TASKBAR_CREATED.store(
+                RegisterWindowMessageW(taskbar_created.as_ptr()),
+                Ordering::Relaxed,
+            );
 
             let wc = WndClassExW {
                 cbsize: std::mem::size_of::<WndClassExW>() as u32,
@@ -388,6 +394,11 @@ pub fn setup_tray(tx: mpsc::Sender<TrayMessage>) -> Result<(), Box<dyn std::erro
 
             RegisterClassExW(&wc);
 
+            // A hidden top-level window rather than a message-only one
+            // (HWND_MESSAGE): only top-level windows get the TaskbarCreated
+            // broadcast. Menu choices are not taken from its messages (see
+            // `handle_menu_command`), so other programs posting to it cannot
+            // make Bunker quit.
             let hwnd = CreateWindowExW(
                 0,
                 class_name.as_ptr(),
@@ -408,18 +419,10 @@ pub fn setup_tray(tx: mpsc::Sender<TrayMessage>) -> Result<(), Box<dyn std::erro
                 return;
             }
 
+            // At login the taskbar may not exist yet. Keep the window: the
+            // icon is added when Explorer broadcasts TaskbarCreated.
             if !create_tray_icon(hwnd) {
-                eprintln!("Failed to create tray icon");
-                DestroyWindow(hwnd);
-                return;
-            }
-
-            // Store hwnd in state
-            {
-                let mut state_guard = TRAY_STATE.lock().unwrap();
-                if let Some(ref mut state) = *state_guard {
-                    state.hwnd = hwnd;
-                }
+                eprintln!("Tray icon not added yet; waiting for the taskbar");
             }
 
             // Message loop
@@ -440,13 +443,6 @@ pub fn setup_tray(tx: mpsc::Sender<TrayMessage>) -> Result<(), Box<dyn std::erro
             remove_tray_icon(hwnd);
             DestroyWindow(hwnd);
         }
-    });
-
-    // Store the thread handle
-    let mut state = TRAY_STATE.lock().unwrap();
-    *state = Some(TrayState {
-        hwnd: 0, // Will be set by the thread
-        _thread: thread,
     });
 
     Ok(())
