@@ -464,6 +464,35 @@ async fn test_dns_over_tcp_answers_queries() {
     assert_eq!(rcode(&reply), REFUSED);
 }
 
+/// Regression: one client could take every DNS-over-TCP connection slot by
+/// opening connections and sending nothing.
+#[tokio::test]
+async fn test_dns_over_tcp_limits_connections_per_client() {
+    let upstream = FakeUpstream::start().await;
+    let (dns_addr, _handle) = start_test_dns_server_with(upstream.addr).await;
+
+    // Idle connections, up to the per-client limit (8).
+    let mut idle = Vec::new();
+    for _ in 0..8 {
+        idle.push(tokio::net::TcpStream::connect(dns_addr).await.unwrap());
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // One more is accepted and closed at once.
+    let mut extra = tokio::net::TcpStream::connect(dns_addr).await.unwrap();
+    let mut buf = [0u8; 2];
+    let read = tokio::time::timeout(Duration::from_secs(3), extra.read(&mut buf))
+        .await
+        .expect("the extra connection must be closed, not left waiting");
+    assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
+
+    // Once one of the idle ones is closed, a query gets through.
+    drop(idle.pop());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let reply = dns_reply_tcp(dns_addr, &build_dns_query("example.com", 0x7004)).await;
+    assert_eq!(rcode(&reply), NOERROR);
+}
+
 /// An answer too big for a plain UDP client comes back truncated (TC bit, no
 /// records), and the retry over TCP that this invites returns all of it.
 #[tokio::test]

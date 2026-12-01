@@ -342,10 +342,67 @@ const MAX_TCP_CONNECTIONS: usize = 64;
 const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Queries answered on one TCP connection before it is closed.
 const MAX_TCP_QUERIES_PER_CONNECTION: usize = 100;
+/// TCP connections one client may hold at once, so that no client can take
+/// all `MAX_TCP_CONNECTIONS` (by opening them and sending nothing, say).
+const MAX_TCP_CONNECTIONS_PER_CLIENT: usize = 8;
+
+/// Open TCP connections per client. An IPv6 client counts by its /64, the
+/// block one host can pick addresses from at will.
+#[derive(Default)]
+struct TcpClients {
+    open: std::sync::Mutex<std::collections::HashMap<IpAddr, usize>>,
+}
+
+/// One client's claim on a connection, given back when dropped.
+struct TcpClientSlot {
+    clients: Arc<TcpClients>,
+    key: IpAddr,
+}
+
+impl TcpClients {
+    fn key(ip: IpAddr) -> IpAddr {
+        match ip.to_canonical() {
+            IpAddr::V6(v6) => {
+                let mut octets = v6.octets();
+                octets[8..].fill(0);
+                IpAddr::from(octets)
+            }
+            v4 => v4,
+        }
+    }
+
+    /// A connection for `ip`, unless it already holds the most it may.
+    fn claim(self: &Arc<Self>, ip: IpAddr) -> Option<TcpClientSlot> {
+        let key = Self::key(ip);
+        let mut open = self.open.lock().unwrap_or_else(|p| p.into_inner());
+        let count = open.entry(key).or_insert(0);
+        if *count >= MAX_TCP_CONNECTIONS_PER_CLIENT {
+            return None;
+        }
+        *count += 1;
+        Some(TcpClientSlot {
+            clients: Arc::clone(self),
+            key,
+        })
+    }
+}
+
+impl Drop for TcpClientSlot {
+    fn drop(&mut self) {
+        let mut open = self.clients.open.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(count) = open.get_mut(&self.key) {
+            *count -= 1;
+            if *count == 0 {
+                open.remove(&self.key);
+            }
+        }
+    }
+}
 
 /// Accept loop for DNS over TCP.
 async fn serve_tcp(listener: TcpListener, ctx: TcpContext) {
     let slots = Arc::new(tokio::sync::Semaphore::new(MAX_TCP_CONNECTIONS));
+    let clients = Arc::new(TcpClients::default());
     let mut failures = 0u32;
     loop {
         let (stream, peer) = match listener.accept().await {
@@ -368,13 +425,16 @@ async fn serve_tcp(listener: TcpListener, ctx: TcpContext) {
         {
             continue;
         }
-        // At the limit the connection is simply closed.
+        // At either limit the connection is simply closed.
+        let Some(client_slot) = clients.claim(peer.ip()) else {
+            continue;
+        };
         let Ok(slot) = Arc::clone(&slots).try_acquire_owned() else {
             continue;
         };
         let ctx = ctx.clone();
         tokio::spawn(async move {
-            let _slot = slot;
+            let _slots = (slot, client_slot);
             serve_tcp_connection(stream, peer, &ctx).await;
         });
     }
@@ -976,6 +1036,35 @@ mod tests {
         // ...and is capped, including at the saturated counter value.
         assert_eq!(recv_error_backoff(10_000), Duration::from_secs(1));
         assert_eq!(recv_error_backoff(u32::MAX), Duration::from_secs(1));
+    }
+
+    /// Regression: one client could hold all 64 DNS-over-TCP connections.
+    #[test]
+    fn tcp_connections_are_limited_per_client() {
+        let clients = Arc::new(TcpClients::default());
+        let a: IpAddr = "192.0.2.1".parse().unwrap();
+        let mut held: Vec<_> = (0..MAX_TCP_CONNECTIONS_PER_CLIENT)
+            .map(|_| clients.claim(a).expect("within the limit"))
+            .collect();
+        assert!(clients.claim(a).is_none());
+        // The IPv4-mapped form is the same client.
+        assert!(clients.claim("::ffff:192.0.2.1".parse().unwrap()).is_none());
+        assert!(clients.claim("192.0.2.2".parse().unwrap()).is_some());
+        held.pop();
+        assert!(
+            clients.claim(a).is_some(),
+            "a closed connection frees its place"
+        );
+
+        // IPv6 addresses count by /64.
+        let v6: Vec<_> = (0..MAX_TCP_CONNECTIONS_PER_CLIENT)
+            .map(|i| clients.claim(format!("2001:db8::{i:x}").parse().unwrap()))
+            .collect();
+        assert!(v6.iter().all(Option::is_some));
+        assert!(clients.claim("2001:db8::ffff".parse().unwrap()).is_none());
+        assert!(clients.claim("2001:db8:0:1::1".parse().unwrap()).is_some());
+        drop((held, v6));
+        assert!(clients.open.lock().unwrap().is_empty());
     }
 
     #[test]
