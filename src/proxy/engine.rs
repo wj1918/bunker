@@ -433,9 +433,11 @@ async fn connect_first_reachable<K: Connect>(
 ) -> Result<(K::Conn, std::time::Instant), AcquireErr> {
     for addr in addrs.into_iter().take(MAX_CONNECT_ATTEMPTS) {
         if let Ok(conn) = connector.connect(addr).await {
+            crate::platform::outbound_block::upstream_succeeded();
             return Ok((conn, std::time::Instant::now()));
         }
     }
+    crate::platform::outbound_block::upstream_failed();
     Err(AcquireErr::Failed("connect failed"))
 }
 
@@ -1048,6 +1050,9 @@ fn log_blocked(client: IpAddr, target: &Target, reason: &str) {
 
 /// A request that was allowed but could not be served by the upstream.
 fn log_upstream_failure(client: IpAddr, target: &Target, reason: &str) {
+    // Covers failures that never reach a connect, such as a lookup that
+    // could not get out either.
+    crate::platform::outbound_block::upstream_failed();
     warn!(
         client = %client,
         target = %format_args!("{}:{}", target.host, target.port),

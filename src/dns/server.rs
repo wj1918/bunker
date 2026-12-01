@@ -570,6 +570,7 @@ pub async fn handle_dns_query<R: DnsResolver>(
     .await
     {
         Ok(response_buf) => {
+            crate::platform::outbound_block::upstream_succeeded();
             // Success! Cache the response
             if let Ok(response) = DnsResponse::parse(&response_buf) {
                 let answer_count = response.answer_count();
@@ -631,6 +632,7 @@ pub async fn handle_dns_query<R: DnsResolver>(
                     "DNS all upstreams failed"
                 );
             }
+            crate::platform::outbound_block::upstream_failed();
             Err("All upstreams failed".into())
         }
     }

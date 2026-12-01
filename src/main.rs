@@ -264,7 +264,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     {
         let config = config.clone();
         std::thread::spawn(move || {
-            if let Some(hint) = windows_firewall::startup_hint(&config) {
+            // Outbound blocked with no way out is an outage, not a tip. It is
+            // also remembered, and repeated beside the failures it causes.
+            let blocked = windows_firewall::outbound_block_warning();
+            if let Some(message) = blocked {
+                eprintln!("WARNING: {message}");
+                warn!("{message}");
+                platform::outbound_block::suspect(message.to_string());
+            }
+            // The milder "Tip" adds nothing once that has been said.
+            let hint = windows_firewall::startup_hint(&config)
+                .filter(|hint| blocked.is_none() || !hint.starts_with("Tip:"));
+            if let Some(hint) = hint {
                 eprintln!("{hint}");
                 warn!("{hint}");
             }
@@ -934,7 +945,7 @@ fn print_firewall_help() {
     println!("prompt). status does not.");
     println!();
     println!("Run add again after changing listen addresses, ports or");
-    println!("allowed_source_ips, or after bunker.exe moves (a Scoop update moves it).");
+    println!("allowed_source_ips, or after bunker.exe moves.");
     println!("Bunker warns at startup when the rules no longer match.");
     println!();
     println!("Examples:");

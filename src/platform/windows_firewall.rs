@@ -468,6 +468,15 @@ fn apply_add(rules: &[RuleSpec]) -> Result<(), String> {
 /// line of dashes, then one `Label: value` line per field. Labels are
 /// localized, so the name is taken by position and the program by its value.
 fn other_rules_in(dump: &str, program: &str) -> Vec<String> {
+    rules_for_program_in(dump, program)
+        .into_iter()
+        .filter(|name| !RULE_NAMES.contains(&name.as_str()))
+        .collect()
+}
+
+/// Names of all rules in a verbose `netsh` rule dump that are bound to
+/// `program`, Bunker's own included.
+fn rules_for_program_in(dump: &str, program: &str) -> Vec<String> {
     let program = program.to_lowercase();
     let mut found = Vec::new();
     let mut block: Vec<&str> = Vec::new();
@@ -478,7 +487,7 @@ fn other_rules_in(dump: &str, program: &str) -> Vec<String> {
             let bound = block
                 .iter()
                 .any(|l| *l != name_line && l.to_lowercase().ends_with(&program));
-            if bound && !name.is_empty() && !RULE_NAMES.contains(&name) {
+            if bound && !name.is_empty() {
                 found.push(name.to_string());
             }
         }
@@ -505,6 +514,49 @@ fn other_rules(program: &str) -> Vec<String> {
         Ok((true, dump)) => other_rules_in(&dump, program),
         _ => Vec::new(),
     }
+}
+
+/// What is said when outbound traffic is blocked and nothing lets Bunker out.
+pub const OUTBOUND_BLOCKED: &str = "Windows Firewall blocks outbound traffic by default and no \
+     outbound rule for this bunker.exe was found. Upstream connections and DNS queries will \
+     fail. Run `bunker --firewall add`.";
+
+/// Whether the active firewall profile blocks outbound traffic that no rule
+/// allows. Read from `netsh ... show currentprofile firewallpolicy`, whose
+/// value is the keyword pair `BlockInbound,BlockOutbound`, not localized text.
+fn policy_blocks_outbound(policy_output: &str) -> bool {
+    policy_output.contains("BlockOutbound")
+}
+
+/// Whether Bunker is probably cut off from the network: the firewall blocks
+/// outbound traffic by default and no outbound rule is bound to `program`.
+///
+/// "Probably", because a rule that is not bound to a program (say, one that
+/// lets any program reach port 443) cannot be seen this way. The reminders
+/// this feeds stop at the first upstream success, so a wrong guess is brief.
+pub fn outbound_blocked(program: &str) -> bool {
+    // A non-ASCII path may not survive netsh's console code page; without a
+    // reliable match, say nothing.
+    if !program.is_ascii() {
+        return false;
+    }
+    let blocked = matches!(
+        run_netsh("advfirewall show currentprofile firewallpolicy"),
+        Ok((true, out)) if policy_blocks_outbound(&out)
+    );
+    if !blocked {
+        return false;
+    }
+    match run_netsh("advfirewall firewall show rule name=all dir=out verbose") {
+        Ok((_, dump)) => rules_for_program_in(&dump, program).is_empty(),
+        Err(_) => false,
+    }
+}
+
+/// `OUTBOUND_BLOCKED` when it applies to the running executable.
+pub fn outbound_block_warning() -> Option<&'static str> {
+    let program = resolved_exe_path().ok()?;
+    outbound_blocked(&program).then_some(OUTBOUND_BLOCKED)
 }
 
 /// The `netsh` command that deletes the rules called `name` that are bound
@@ -538,6 +590,9 @@ fn delete_others(program: &str) {
 /// Print each rule's state. Returns true when every planned rule is in place.
 fn print_status(rules: &[RuleSpec], program: &str) -> bool {
     println!("Firewall rules for {program}");
+    if outbound_blocked(program) {
+        println!("WARNING: {OUTBOUND_BLOCKED}");
+    }
     let mut all_ok = true;
     let mut other_path = false;
     let mut outdated = false;
@@ -982,6 +1037,28 @@ dns:
         // Bunker's own rule and the rule for another path are left out; the
         // label language does not matter, and a colon in the name survives.
         assert_eq!(other_rules_in(&dump, EXE), ["bunker.exe", "autre: chose"]);
+    }
+
+    #[test]
+    fn outbound_policy_is_read_from_the_keyword() {
+        let blocking = "\r\nPublic Profile Settings: \r\n------\r\n\
+                        Firewall Policy                       BlockInbound,BlockOutbound\r\nOk.\r\n";
+        let allowing = "\r\nPublic Profile Settings: \r\n------\r\n\
+                        Firewall Policy                       BlockInbound,AllowOutbound\r\nOk.\r\n";
+        assert!(policy_blocks_outbound(blocking));
+        assert!(!policy_blocks_outbound(allowing));
+        assert!(!policy_blocks_outbound(""));
+    }
+
+    #[test]
+    fn rules_for_program_include_bunkers_own() {
+        let dashes = "-".repeat(70);
+        let dump = format!(
+            "Rule Name:   Bunker outbound\r\n{dashes}\r\nProgram:   {EXE}\r\n\r\n\
+             Rule Name:   something else\r\n{dashes}\r\nProgram:   C:\\other\\app.exe\r\n"
+        );
+        assert_eq!(rules_for_program_in(&dump, EXE), ["Bunker outbound"]);
+        assert!(other_rules_in(&dump, EXE).is_empty());
     }
 
     #[test]

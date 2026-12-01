@@ -243,7 +243,9 @@ Run `bunker --firewall add` again after you:
 - change `listen` addresses, ports or `allowed_source_ips` in the config — the rules are a snapshot of it;
 - move `bunker.exe`, or update it with **Scoop**, which puts each version in a new folder. (winget keeps the same path across upgrades.)
 
-Bunker checks its rules at startup and tells you when they are missing or point at a different `bunker.exe`.
+Bunker checks its rules at startup and tells you when they are missing, no longer match the config, or point at a different `bunker.exe`.
+
+If Windows Firewall blocks outbound traffic by default and no outbound rule covers `bunker.exe`, nothing Bunker sends can leave the machine. Bunker warns about that at startup, and repeats the warning next to the resulting failures (at most once a minute) until an upstream connection succeeds, so the cause stays visible in a log full of errors.
 
 `--firewall` and `--startup` are new after 0.1.5. On 0.1.5, create the rules by hand in **PowerShell as Administrator**, and use `--install` / `--uninstall` for startup:
 
