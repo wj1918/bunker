@@ -2,7 +2,7 @@
 
 use serde::Deserialize;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Default config.yaml embedded at compile time
 pub const DEFAULT_CONFIG_YAML: &str = include_str!("../../config.yaml");
@@ -243,6 +243,51 @@ impl Config {
         }
         if let Some(file) = &self.logging.file {
             check_log_file_prefix(&file.file_prefix)?;
+        }
+        Ok(())
+    }
+
+    /// Settle the settings that depend on where the config file is.
+    ///
+    /// A relative `logging.file.log_dir` is taken relative to the folder
+    /// holding the config file. It used to be relative to the working
+    /// folder, which differs between a run from a terminal and one from the
+    /// Windows startup entry, so the logs landed in different places, or in
+    /// a folder that could not be created.
+    ///
+    /// A `log_dir` that is the config file's own folder is refused: log
+    /// cleanup compresses and deletes old files there, and the folder is
+    /// meant for the config.
+    pub fn anchor_to_config_file(&mut self, config_file: &Path) -> Result<(), String> {
+        let Some(file) = self.logging.file.as_mut() else {
+            return Ok(());
+        };
+        let config_file = std::path::absolute(config_file)
+            .map_err(|e| format!("cannot resolve {}: {e}", config_file.display()))?;
+        let Some(config_dir) = config_file.parent() else {
+            return Ok(());
+        };
+        let written = file.log_dir.clone();
+        let log_dir = Path::new(&written);
+        if log_dir.is_relative() {
+            file.log_dir = config_dir.join(log_dir).to_string_lossy().into_owned();
+        }
+        // Compare real folders, so `logs/..`, a different spelling or a link
+        // to the config folder is caught too. A log folder that does not
+        // exist yet cannot be the config folder, which does.
+        let same = match (
+            fs::canonicalize(&file.log_dir),
+            fs::canonicalize(config_dir),
+        ) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        };
+        if same {
+            return Err(format!(
+                "logging.file.log_dir {written:?} is the folder that holds the config file \
+                 ({}); use a folder of its own, such as \"logs\"",
+                config_dir.display()
+            ));
         }
         Ok(())
     }
@@ -2148,6 +2193,43 @@ app:
                 .is_ok()
         );
         assert!(Config::default_for_tests().validate().is_ok());
+    }
+
+    /// Regression: a relative log_dir followed the working folder, which
+    /// differs for a startup-entry run; and log_dir could be the config
+    /// file's folder, where log cleanup would work among the config files.
+    #[test]
+    fn log_dir_is_anchored_to_the_config_file_folder() {
+        let dir = std::env::temp_dir().join(format!("bunker-cfg-anchor-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("logs")).unwrap();
+        let config_file = dir.join("config.yaml");
+        fs::write(&config_file, "").unwrap();
+        let anchored = |log_dir: &str| {
+            let mut config = config_from(&format!("logging:\n  file:\n    log_dir: {log_dir:?}\n"));
+            config
+                .anchor_to_config_file(&config_file)
+                .map(|()| PathBuf::from(&config.logging.file.unwrap().log_dir))
+        };
+
+        assert_eq!(anchored("logs").unwrap(), dir.join("logs"));
+        assert_eq!(anchored("sub/logs").unwrap(), dir.join("sub/logs"));
+        let elsewhere = std::env::temp_dir().join("bunker-elsewhere-logs");
+        assert_eq!(
+            anchored(&elsewhere.to_string_lossy()).unwrap(),
+            elsewhere,
+            "an absolute log_dir is kept"
+        );
+        for same in [".", "", "logs/..", &dir.to_string_lossy()] {
+            let err = anchored(same).unwrap_err();
+            assert!(err.contains("logging.file.log_dir"), "{same:?}: {err}");
+        }
+
+        // Without a file block there is nothing to anchor.
+        assert!(Config::default_for_tests()
+            .anchor_to_config_file(&config_file)
+            .is_ok());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// Regression: zeros were accepted. `max_requests: 0` refused every

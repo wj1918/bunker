@@ -219,7 +219,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Load config from file. With no overrides at runtime, the YAML file is
     // the sole source of truth — so we refuse to start without one, rather
     // than silently using built-in defaults that might surprise the user.
-    let config = match load_config(config_path)? {
+    let mut config = match load_config(config_path)? {
         Some(c) => c,
         None => {
             eprintln!("Error: no config file found.");
@@ -236,7 +236,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
     };
 
-    if let Err(problem) = config.validate() {
+    // The file `load_config` read: the `-c` path, or else the per-user one.
+    let config_file = config_path
+        .map(std::path::PathBuf::from)
+        .or_else(user_config_path);
+    let anchored = match &config_file {
+        Some(file) => config.anchor_to_config_file(file),
+        None => Ok(()),
+    };
+    if let Err(problem) = anchored.and_then(|()| config.validate()) {
         eprintln!("Error: invalid configuration: {problem}");
         std::process::exit(1);
     }

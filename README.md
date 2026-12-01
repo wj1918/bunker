@@ -201,10 +201,10 @@ logging:
   # them. Use "debug" to record every request.
   level: info
   format: text
-  # Create the log_dir before first run:
-  #   New-Item -ItemType Directory "$env:USERPROFILE\.bunker\logs" -Force
+  # A relative log_dir is taken from the config file's folder, so "logs"
+  # here means %USERPROFILE%\.bunker\logs. Bunker creates the folder.
   file:
-    log_dir: "C:\\Users\\you\\.bunker\\logs"
+    log_dir: "logs"
     rotation: daily
     max_age_days: 7
     compress: true
@@ -218,6 +218,8 @@ app:
 **When the DNS upstreams stop answering.** If no upstream answers several lookups in a row, and does not answer Bunker's own test query either, Bunker stops waiting on them: lookups are answered at once, from the cache when it has the name and with an error otherwise. With `serve_stale: true`, that includes entries that expired up to a day ago, answered with a 30-second TTL. It then tests the upstreams by itself every 10 to 60 seconds and resumes normal lookups as soon as one answers. The log says `DNS upstreams are not answering` when this starts and `DNS upstreams are answering again` when it ends.
 
 Each such test also makes Bunker reopen its connections to the upstreams (at most once every 10 seconds). A network change, such as Wi-Fi dropping and reconnecting, can leave the old ones unusable even though the network is back; this way Bunker recovers after a few failed lookups instead of needing a restart.
+
+**Log folder.** A relative `log_dir` is resolved against the folder that holds the config file, not the folder Bunker was started from, so a run from a terminal and one from the startup entry write to the same place. (Up to 0.1.5 it followed the working folder.) `log_dir` must not be the config file's own folder: Bunker refuses to start with that setting, because log cleanup compresses and deletes old log files there. If the folder cannot be created or written, Bunker starts anyway, logs to the console only, and says why.
 
 **Log format.** `logging.format` (`text` or `json`) applies to the console and to the log file. To use a different format for the file only, set `format` inside the `file:` block. Up to 0.1.5 the log file was always JSON, whatever `logging.format` said; if something reads your log file as JSON and your config has `format: text`, add `format: json` under `file:`.
 
