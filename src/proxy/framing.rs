@@ -11,7 +11,6 @@
 //! Rules follow RFC 7230 §3.3.3. The headline defense: Content-Length together
 //! with Transfer-Encoding is rejected (CL.TE / TE.CL smuggling), matching the
 //! behavior bunker advertises today.
-#![allow(dead_code)] // wired into the io_uring proxy spike, not the tokio binary
 
 /// How a message body is framed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -168,7 +167,13 @@ fn parse_u64_strict(b: &[u8]) -> Option<u64> {
     Some(acc)
 }
 
+// The whole-buffer scanners below (`scan_chunked`, `scan_message*`) are kept
+// for tests only: the proxy reads heads with `parse_request_head` /
+// `scan_response_head` and follows bodies with `ChunkedTracker`, and the tests
+// use these simpler one-shot versions as a reference to check those against.
+
 /// Result of scanning a (possibly partial) chunked body for its end.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChunkScan {
     /// A complete chunked body occupies the first N bytes of the buffer.
@@ -185,6 +190,7 @@ pub enum ChunkScan {
 ///
 /// Guards the bug-prone bits: hex chunk sizes, chunk extensions (`;name=val`),
 /// the zero-length terminator, trailer lines, and the mandatory CRLFs.
+#[cfg(test)]
 pub fn scan_chunked(buf: &[u8]) -> ChunkScan {
     let mut pos = 0usize;
     loop {
@@ -231,6 +237,7 @@ pub fn scan_chunked(buf: &[u8]) -> ChunkScan {
 
 /// After the terminating `0\r\n`, consume optional trailer header lines until a
 /// blank line (CRLF). Returns Complete at the byte past the final CRLF.
+#[cfg(test)]
 fn scan_trailers(buf: &[u8], mut pos: usize) -> ChunkScan {
     loop {
         let line_len = match find(&buf[pos..], b"\r\n") {
@@ -319,19 +326,16 @@ fn find_head_end(buf: &[u8]) -> HeadEnd {
     HeadEnd::Incomplete
 }
 
-/// Max header bytes / count we'll parse before rejecting (slowloris / resource
-/// guard). A real proxy tunes these; these are sane defaults for the spike.
+/// Most headers parsed in one message head; more is rejected.
 pub const MAX_HEADERS: usize = 100;
 
 /// Routing metadata extracted in the *same* httparse pass that
-/// `scan_message_with_metadata` uses for framing. All ranges are byte offsets
-/// into the original buffer, so the caller can later slice `buf[range]` to
-/// recover method / path / header bytes without re-parsing. This is what makes
+/// `parse_request_head` uses for framing. All ranges are byte offsets into the
+/// original buffer, so the caller can later slice `buf[range]` to recover
+/// method / path / header bytes without re-parsing. This is what makes
 /// "parse-once" work: the engine pulls this out of the framing pass and hands
 /// it to `rewrite_forward_with_metadata`, which then skips its own httparse
 /// call.
-///
-/// Only populated for requests (`is_request == true`). Responses get `None`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MessageMetadata {
     pub method: std::ops::Range<usize>,
@@ -362,6 +366,7 @@ fn range_of(buf: &[u8], slice: &[u8]) -> std::ops::Range<usize> {
 }
 
 /// Result of scanning a buffer for one complete HTTP/1 message (head + body).
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MessageScan {
     /// A complete message occupies the first `total` bytes; `head` of those are
@@ -387,12 +392,14 @@ pub enum MessageError {
     /// Framing was rejected (smuggling / unframeable). Carries the reason.
     Framing(FramingError),
     /// A chunked body was malformed.
+    #[cfg(test)]
     BadChunked,
     /// Declared Content-Length exceeds the configured body-size limit.
     BodyTooLarge,
 }
 
 /// Scan `buf` for exactly one complete HTTP/1 message (no body-size limit).
+#[cfg(test)]
 pub fn scan_message(buf: &[u8], is_request: bool) -> MessageScan {
     scan_message_limited(buf, is_request, 0)
 }
@@ -403,17 +410,12 @@ pub fn scan_message(buf: &[u8], is_request: bool) -> MessageScan {
 /// resource-exhaustion guard); for chunked the check fires when the body is
 /// found complete (`scan_chunked` returns the total length without decoding),
 /// so an oversized chunked upload is rejected at message-end rather than
-/// mid-stream. Either way, the engine sees `BodyTooLarge` and returns 413
-/// before relaying upstream.
+/// mid-stream.
 ///
 /// `is_request` selects the request vs response start-line grammar. Pure and
 /// incremental: safe to call repeatedly as bytes arrive (returns `Incomplete`
 /// until a full message — head + body — is present).
-///
-/// Thin wrapper over `scan_message_with_metadata` for callers that don't need
-/// the routing metadata (responses, tests). The engine's request loop uses
-/// the metadata-returning variant directly so `rewrite_forward` can skip a
-/// second httparse pass.
+#[cfg(test)]
 pub fn scan_message_limited(buf: &[u8], is_request: bool, max_body: u64) -> MessageScan {
     scan_message_with_metadata(buf, is_request, max_body).0
 }
@@ -421,8 +423,8 @@ pub fn scan_message_limited(buf: &[u8], is_request: bool, max_body: u64) -> Mess
 /// Like `scan_message_limited`, but additionally returns `MessageMetadata`
 /// (method/path/header byte-ranges + head_end) extracted in the same httparse
 /// pass. Returns `(scan, Some(metadata))` for valid requests and
-/// `(scan, None)` for responses or any error path. The engine threads this
-/// metadata into `rewrite_forward_with_metadata` to avoid parsing the head twice.
+/// `(scan, None)` for responses or any error path.
+#[cfg(test)]
 pub fn scan_message_with_metadata(
     buf: &[u8],
     is_request: bool,

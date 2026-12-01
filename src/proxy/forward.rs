@@ -122,9 +122,8 @@ pub enum ForwardError {
 /// request line, hop-by-hop stripped, X-Forwarded-For appended, body preserved).
 ///
 /// Parses the head itself; the engine uses `rewrite_forward_with_metadata`,
-/// which reuses the parse the framing pass already did. Outside tests this
-/// wrapper has no caller.
-#[allow(dead_code)]
+/// which reuses the parse the framing pass already did. Used by tests.
+#[cfg(test)]
 pub fn rewrite_forward(
     req: &Bytes,
     client_ip: IpAddr,

@@ -1,15 +1,13 @@
-//! Runtime-agnostic proxy engine: a common I/O interface (`ProxyIo`) plus the
-//! generic relay core written once against it. The two async runtimes bunker
-//! cares about — tokio (portable, incl. Windows) and monoio (Linux/io_uring) —
-//! unify only under a **thread-per-core, `!Send`** model: monoio is inherently
-//! that, and tokio matches it with a `current_thread` runtime + `LocalSet`. So
-//! the trait's futures need not be `Send`, the proxy core is written exactly
-//! once, and each runtime supplies a backend (a `ProxyIo` impl + a runner).
+//! The forward proxy: a common I/O interface (`ProxyIo`) plus the relay core
+//! written once against it. The two async runtimes bunker uses — tokio
+//! (portable, incl. Windows) and monoio (Linux/io_uring) — unify only under a
+//! **thread-per-core, `!Send`** model: monoio is inherently that, and tokio
+//! matches it with a `current_thread` runtime + `LocalSet`. So the trait's
+//! futures need not be `Send`, the proxy core is written exactly once, and
+//! each runtime supplies a backend (a `ProxyIo` impl + a runner).
 //!
-//! This module owns the portable pieces: the trait, the relay loop, the tokio
-//! backend, and a portable thread-per-core runner. The monoio backend lives in
-//! the Linux-only example (it can't compile on Windows).
-#![allow(dead_code)] // spike engine; not yet wired into the shipped binary
+//! This module holds the trait, the relay loop and both backends: tokio
+//! everywhere, and monoio on Linux when the `engine-uring` feature is built.
 
 use crate::config::{RateLimitConfig, SecurityConfig};
 use crate::proxy::forward::{
@@ -616,7 +614,7 @@ pub enum AdmitDecision {
 
 /// Admission control for a new client connection, shared by both runners:
 /// source-IP allowlist, global connection cap, per-IP rate limit (checked once
-/// per connection — for the per-request semantics gap see CODE_ANALYSIS_2 #5).
+/// per connection, not per request).
 fn admit(
     cfg: &EngineConfig,
     limiter: &Mutex<RateLimiter>,
@@ -795,7 +793,8 @@ pub async fn proxy_forward<K: Connect>(
                         break;
                     }
                     if cfg.log_requests {
-                        // Per-request at DEBUG (was INFO) — see proxy/connect.rs.
+                        // Per-request lines are DEBUG so the default INFO
+                        // level stays quiet under normal traffic.
                         debug!(
                             client = %client_ip,
                             target = %format_args!("{}:{}", target.host, target.port),
@@ -852,7 +851,7 @@ pub async fn proxy_forward<K: Connect>(
             break;
         }
         if cfg.log_requests {
-            // Per-request at DEBUG (was INFO) — see proxy/connect.rs.
+            // DEBUG, like the CONNECT line above.
             debug!(
                 client = %client_ip,
                 host = %target.host,
