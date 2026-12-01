@@ -33,6 +33,8 @@ impl Tracker {
         }
     }
 
+    // Only the Windows firewall check makes a diagnosis.
+    #[cfg_attr(not(windows), allow(dead_code))]
     fn suspect(&self) {
         self.last_reminder.store(0, Ordering::Relaxed);
         self.suspected.store(true, Ordering::Relaxed);
@@ -68,7 +70,9 @@ fn now_secs() -> u64 {
 }
 
 /// Record that outbound traffic looks blocked. `message` is what the
-/// reminders will say.
+/// reminders will say. Called by the Windows firewall check; elsewhere
+/// nothing makes this diagnosis, and the other calls here do nothing.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn suspect(message: String) {
     let _ = MESSAGE.set(message);
     TRACKER.suspect();
