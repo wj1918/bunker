@@ -56,6 +56,10 @@ pub struct EngineConfig {
     /// Longest wait for the client to send more of a request body or accept
     /// more of a response; zero = no limit. Idle limit, like the one above.
     pub client_idle_timeout: Duration,
+    /// Close a CONNECT tunnel once nothing has moved either way for this
+    /// long; zero = never. TCP keep-alive can't do this: a live but idle
+    /// peer answers its probes forever.
+    pub tunnel_idle_timeout: Duration,
     /// TCP keep-alive for client and upstream sockets. This is what notices a
     /// peer that vanished without closing on an idle CONNECT tunnel.
     pub tcp_keepalive: crate::config::TcpKeepaliveConfig,
@@ -351,8 +355,19 @@ pub trait Connect {
     /// resolution — avoids a rebinding TOCTOU between validation and connect).
     async fn connect(&self, addr: SocketAddr) -> std::io::Result<Self::Conn>;
     /// Pump bytes both ways between an established client and upstream until
-    /// either side closes (the CONNECT tunnel). Consumes both connections.
-    async fn tunnel(client: Self::Conn, upstream: Self::Conn);
+    /// both sides have closed (the CONNECT tunnel), or until nothing has
+    /// moved either way for `idle`. Consumes both connections.
+    async fn tunnel(client: Self::Conn, upstream: Self::Conn, idle: Option<Duration>);
+}
+
+/// Buffer size for each direction of a CONNECT tunnel.
+const TUNNEL_BUF_BYTES: usize = 16 * 1024;
+
+/// How long a tunnel last active at `last` may still stay idle, or `None` if
+/// its `idle` limit has passed.
+fn tunnel_idle_left(last: std::time::Instant, idle: Duration) -> Option<Duration> {
+    idle.checked_sub(last.elapsed())
+        .filter(|left| !left.is_zero())
 }
 
 /// Outcome of resolving + validating a target before connecting.
@@ -870,6 +885,7 @@ pub async fn proxy_forward<K: Connect>(
     let max_body = cfg.max_request_body_bytes;
     let read_timeout = (!cfg.upstream_read_timeout.is_zero()).then_some(cfg.upstream_read_timeout);
     let client_timeout = (!cfg.client_idle_timeout.is_zero()).then_some(cfg.client_idle_timeout);
+    let tunnel_idle = (!cfg.tunnel_idle_timeout.is_zero()).then_some(cfg.tunnel_idle_timeout);
 
     loop {
         // Read the head and — unless the body is large — the whole request.
@@ -968,7 +984,7 @@ pub async fn proxy_forward<K: Connect>(
                     if !req_acc.is_empty() && upstream.write_all(&req_acc).await.is_err() {
                         break;
                     }
-                    K::tunnel(client, upstream).await; // consumes both; runs to close
+                    K::tunnel(client, upstream, tunnel_idle).await; // consumes both
                     return;
                 }
                 Err(e) => {
@@ -1780,9 +1796,56 @@ mod tokio_backend {
             let _ = crate::helpers::apply_tcp_keepalive(&stream, &self.tcp_keepalive);
             Ok(TokioConn(stream))
         }
-        async fn tunnel(mut client: TokioConn, mut upstream: TokioConn) {
-            // tokio's built-in bidirectional copy (32 KiB buffers each way).
-            let _ = tokio::io::copy_bidirectional(&mut client.0, &mut upstream.0).await;
+        async fn tunnel(
+            mut client: TokioConn,
+            mut upstream: TokioConn,
+            idle: Option<std::time::Duration>,
+        ) {
+            let Some(idle) = idle else {
+                // tokio's built-in bidirectional copy.
+                let _ = tokio::io::copy_bidirectional(&mut client.0, &mut upstream.0).await;
+                return;
+            };
+            let last = std::cell::Cell::new(std::time::Instant::now());
+            let (mut cr, mut cw) = client.0.split();
+            let (mut ur, mut uw) = upstream.0.split();
+            // Both directions until both have ended; the first error ends
+            // the tunnel (as copy_bidirectional does).
+            let pumps = async {
+                tokio::try_join!(pump(&mut cr, &mut uw, &last), pump(&mut ur, &mut cw, &last))
+            };
+            let watchdog = async {
+                while let Some(left) = super::tunnel_idle_left(last.get(), idle) {
+                    tokio::time::sleep(left).await;
+                }
+            };
+            tokio::select! {
+                _ = pumps => {}
+                _ = watchdog => {}
+            }
+        }
+    }
+
+    /// Copy one direction of a tunnel until the reader ends, then pass the
+    /// end on by shutting down the writer. Records each piece moved in
+    /// `last`, for the idle limit.
+    async fn pump<R, W>(
+        from: &mut R,
+        to: &mut W,
+        last: &std::cell::Cell<std::time::Instant>,
+    ) -> std::io::Result<()>
+    where
+        R: tokio::io::AsyncRead + Unpin,
+        W: tokio::io::AsyncWrite + Unpin,
+    {
+        let mut buf = vec![0u8; super::TUNNEL_BUF_BYTES];
+        loop {
+            let n = from.read(&mut buf).await?;
+            if n == 0 {
+                return to.shutdown().await;
+            }
+            to.write_all(&buf[..n]).await?;
+            last.set(std::time::Instant::now());
         }
     }
 
@@ -2038,6 +2101,86 @@ mod tokio_backend {
             assert!(!socket2::SockRef::from(&conn.0).keepalive().unwrap());
         }
 
+        /// A connected pair of tokio sockets: (the proxy's end, the peer's).
+        async fn socket_pair() -> (tokio::net::TcpStream, tokio::net::TcpStream) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let peer = tokio::net::TcpStream::connect(listener.local_addr().unwrap());
+            let (peer, accepted) = tokio::join!(peer, listener.accept());
+            (accepted.unwrap().0, peer.unwrap())
+        }
+
+        /// Regression: a CONNECT tunnel had no idle limit, and TCP keep-alive
+        /// is answered by a live but idle peer, so idle tunnels stayed open
+        /// for good — enough of them used up every connection slot.
+        #[tokio::test]
+        async fn tunnel_closes_once_idle_but_not_while_in_use() {
+            use std::time::{Duration, Instant};
+            let (proxy_client, mut client) = socket_pair().await;
+            let (proxy_upstream, mut server) = socket_pair().await;
+            let idle = Duration::from_millis(300);
+            let tunnel = <TokioConnector as Connect>::tunnel(
+                TokioConn(proxy_client),
+                TokioConn(proxy_upstream),
+                Some(idle),
+            );
+            let peers = async {
+                let started = Instant::now();
+                let mut buf = [0u8; 8];
+                // Traffic every 100 ms, in alternating directions, for
+                // well past the limit.
+                for round in 0..8 {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    if round % 2 == 0 {
+                        client.write_all(b"ping").await.unwrap();
+                        server.read_exact(&mut buf[..4]).await.unwrap();
+                    } else {
+                        server.write_all(b"pong").await.unwrap();
+                        client.read_exact(&mut buf[..4]).await.unwrap();
+                    }
+                }
+                assert!(started.elapsed() > idle * 2);
+                // Then silence: both ends see the tunnel close.
+                let quiet = Instant::now();
+                assert_eq!(client.read(&mut buf).await.unwrap(), 0);
+                assert_eq!(server.read(&mut buf).await.unwrap(), 0);
+                assert!(quiet.elapsed() >= idle - Duration::from_millis(50));
+            };
+            tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(tunnel, peers)
+            })
+            .await
+            .expect("the idle tunnel was not closed");
+        }
+
+        /// A half-close is passed on, and the other direction keeps working.
+        #[tokio::test]
+        async fn tunnel_passes_on_a_half_close() {
+            let (proxy_client, mut client) = socket_pair().await;
+            let (proxy_upstream, mut server) = socket_pair().await;
+            let tunnel = <TokioConnector as Connect>::tunnel(
+                TokioConn(proxy_client),
+                TokioConn(proxy_upstream),
+                Some(std::time::Duration::from_secs(60)),
+            );
+            let peers = async {
+                client.write_all(b"request").await.unwrap();
+                client.shutdown().await.unwrap();
+                let mut got = Vec::new();
+                server.read_to_end(&mut got).await.unwrap();
+                assert_eq!(got, b"request");
+                server.write_all(b"response").await.unwrap();
+                drop(server);
+                let mut got = Vec::new();
+                client.read_to_end(&mut got).await.unwrap();
+                assert_eq!(got, b"response");
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                tokio::join!(tunnel, peers)
+            })
+            .await
+            .expect("tunnel did not finish");
+        }
+
         /// Regression: the accept loop stopped for good as soon as one worker
         /// had died, while the process kept running.
         #[test]
@@ -2219,29 +2362,63 @@ mod monoio_backend {
             apply_keepalive(&stream, &self.tcp_keepalive);
             Ok(MonoConn::new(stream))
         }
-        async fn tunnel(client: MonoConn, upstream: MonoConn) {
+        async fn tunnel(client: MonoConn, upstream: MonoConn, idle: Option<std::time::Duration>) {
             // monoio has no copy_bidirectional: split each stream and run both
             // unidirectional copies concurrently on this thread via join!.
             use monoio::io::Splitable;
             let (mut cr, mut cw) = client.stream.into_split();
             let (mut ur, mut uw) = upstream.stream.into_split();
-            // When one direction reaches end-of-stream, pass that on by
-            // shutting down the write side it was feeding. Without it a peer
-            // that finishes sending and waits for the other to close (an
-            // ordinary half-close) left the tunnel open for good, since the
-            // other side never learned the stream had ended. tokio's
-            // copy_bidirectional does the same.
-            use monoio::io::AsyncWriteRent;
-            let client_to_upstream = async {
-                let _ = monoio::io::copy(&mut cr, &mut uw).await;
-                let _ = uw.shutdown().await;
+            let last = std::cell::Cell::new(std::time::Instant::now());
+            let pumps = async {
+                monoio::join!(pump(&mut cr, &mut uw, &last), pump(&mut ur, &mut cw, &last));
             };
-            let upstream_to_client = async {
-                let _ = monoio::io::copy(&mut ur, &mut cw).await;
-                let _ = cw.shutdown().await;
+            let watchdog = async {
+                match idle {
+                    Some(idle) => {
+                        while let Some(left) = super::tunnel_idle_left(last.get(), idle) {
+                            monoio::time::sleep(left).await;
+                        }
+                    }
+                    None => std::future::pending::<()>().await,
+                }
             };
-            monoio::join!(client_to_upstream, upstream_to_client);
+            monoio::select! {
+                _ = pumps => {}
+                _ = watchdog => {}
+            }
         }
+    }
+
+    /// Copy one direction of a tunnel until the reader ends or fails.
+    ///
+    /// When it ends, pass that on by shutting down the write side it was
+    /// feeding. Without it a peer that finishes sending and waits for the
+    /// other to close (an ordinary half-close) left the tunnel open for good,
+    /// since the other side never learned the stream had ended. tokio's
+    /// copy_bidirectional does the same. Records each piece moved in `last`,
+    /// for the idle limit.
+    async fn pump<R, W>(from: &mut R, to: &mut W, last: &std::cell::Cell<std::time::Instant>)
+    where
+        R: AsyncReadRent,
+        W: monoio::io::AsyncWriteRent,
+    {
+        let mut buf: Vec<u8> = Vec::with_capacity(super::TUNNEL_BUF_BYTES);
+        loop {
+            buf.clear();
+            let (read, back) = from.read(buf).await;
+            buf = back;
+            match read {
+                Ok(n) if n > 0 => {}
+                _ => break,
+            }
+            let (written, back) = to.write_all(buf).await;
+            buf = back;
+            if written.is_err() {
+                break;
+            }
+            last.set(std::time::Instant::now());
+        }
+        let _ = to.shutdown().await;
     }
 
     /// Forward-proxy runner (io_uring): per-core monoio runtime + SO_REUSEPORT.
@@ -2547,7 +2724,7 @@ mod tests {
         async fn connect(&self, _: SocketAddr) -> std::io::Result<MockConn> {
             unreachable!("connect must not be called from resolve_target")
         }
-        async fn tunnel(_: MockConn, _: MockConn) {
+        async fn tunnel(_: MockConn, _: MockConn, _: Option<Duration>) {
             unreachable!()
         }
     }
@@ -2738,7 +2915,7 @@ mod tests {
                 .pop_front()
                 .ok_or_else(|| std::io::Error::other("no scripted upstream left"))
         }
-        async fn tunnel(_: SharedConn, _: SharedConn) {
+        async fn tunnel(_: SharedConn, _: SharedConn, _: Option<Duration>) {
             unreachable!("no CONNECT in these tests")
         }
     }
@@ -2769,6 +2946,7 @@ mod tests {
             header_read_timeout: Duration::ZERO,
             upstream_read_timeout: Duration::ZERO,
             client_idle_timeout: Duration::ZERO,
+            tunnel_idle_timeout: Duration::ZERO,
             tcp_keepalive: crate::config::TcpKeepaliveConfig::default(),
             forwarded_for: true,
             max_request_body_bytes: 0,
@@ -3395,7 +3573,7 @@ mod tests {
                 }
                 Ok(SharedConn::new(vec![]))
             }
-            async fn tunnel(_: SharedConn, _: SharedConn) {}
+            async fn tunnel(_: SharedConn, _: SharedConn, _: Option<Duration>) {}
         }
         let flaky = |failures| Flaky {
             failures: std::cell::Cell::new(failures),

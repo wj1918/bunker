@@ -226,6 +226,7 @@ impl Proxy {
             header_read_timeout: Duration::from_secs(10),
             upstream_read_timeout: self.upstream_read_timeout,
             client_idle_timeout: Duration::from_secs(10),
+            tunnel_idle_timeout: Duration::ZERO,
             tcp_keepalive: TcpKeepaliveConfig::default(),
             forwarded_for: self.forwarded_for,
             max_request_body_bytes: 64 * 1024 * 1024,

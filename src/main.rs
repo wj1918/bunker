@@ -536,6 +536,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         header_read_timeout: std::time::Duration::from_secs(sec.header_read_timeout_seconds),
         upstream_read_timeout: std::time::Duration::from_secs(sec.upstream_read_timeout_seconds),
         client_idle_timeout: std::time::Duration::from_secs(sec.client_idle_timeout_seconds),
+        tunnel_idle_timeout: std::time::Duration::from_secs(sec.tunnel_idle_timeout_seconds),
         tcp_keepalive: config.proxy.tcp_keepalive.clone(),
         forwarded_for: config.proxy.forwarded_for,
         max_request_body_bytes: sec.max_request_body_bytes,

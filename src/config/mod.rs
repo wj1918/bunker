@@ -638,10 +638,15 @@ pub struct SecurityConfig {
     /// upload or download is unaffected; a client that stops altogether is
     /// disconnected instead of holding its connection (and an upstream one)
     /// forever. Does not apply to CONNECT tunnels, which may legitimately sit
-    /// idle; dead tunnel peers are detected by `tcp_keepalive`. Engine path
-    /// only.
+    /// idle; see `tunnel_idle_timeout_seconds`. Engine path only.
     #[serde(default = "default_client_idle_timeout_seconds")]
     pub client_idle_timeout_seconds: u64,
+    /// Close a CONNECT tunnel after this many seconds with no data either
+    /// way (0 = never, default 3600). `tcp_keepalive` only notices a peer
+    /// that has vanished; a live but idle one answers its probes forever,
+    /// so without this a client could hold connections open indefinitely.
+    #[serde(default = "default_tunnel_idle_timeout_seconds")]
+    pub tunnel_idle_timeout_seconds: u64,
     /// Maximum requests per connection (0 = unlimited, default 100).
     /// This caps how many keep-alive requests ride on a single TCP socket
     /// before bunker forces a reconnect — which is where the per-IP rate
@@ -668,6 +673,10 @@ fn default_upstream_read_timeout_seconds() -> u64 {
 
 fn default_client_idle_timeout_seconds() -> u64 {
     120
+}
+
+fn default_tunnel_idle_timeout_seconds() -> u64 {
+    3600
 }
 
 fn default_max_requests_per_connection() -> u32 {
@@ -700,6 +709,7 @@ impl Default for SecurityConfig {
             header_read_timeout_seconds: default_header_read_timeout_seconds(),
             upstream_read_timeout_seconds: default_upstream_read_timeout_seconds(),
             client_idle_timeout_seconds: default_client_idle_timeout_seconds(),
+            tunnel_idle_timeout_seconds: default_tunnel_idle_timeout_seconds(),
             max_requests_per_connection: default_max_requests_per_connection(),
         }
     }

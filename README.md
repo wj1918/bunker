@@ -172,8 +172,10 @@ proxy:
     # not a total, so long downloads and event streams are unaffected.
     upstream_read_timeout_seconds: 120
     # Longest wait for the client to send more of an upload or accept more of
-    # a download. CONNECT tunnels are exempt (see tcp_keepalive).
+    # a download. CONNECT tunnels are exempt; they have their own limit.
     client_idle_timeout_seconds: 120
+    # Close a CONNECT tunnel after this long with no data either way.
+    tunnel_idle_timeout_seconds: 3600
 
   connection_pool:
     enabled: true
@@ -447,7 +449,7 @@ dig @192.168.1.1 google.com
 | Request Smuggling Defense | Ambiguous or malformed request framing is rejected (400) |
 | Config Validation | Invalid allowlist entries, listen addresses and DNS upstreams stop startup; an open listener is flagged |
 | Refusal Logging | Blocked targets, rate-limit and capacity rejections, malformed requests and upstream failures are logged at the default level |
-| Idle Timeouts | Drops origins that stop sending and clients that stop reading or uploading |
+| Idle Timeouts | Drops origins that stop sending, clients that stop reading or uploading, and CONNECT tunnels idle for an hour |
 | Dead Peer Detection | TCP keep-alive closes tunnels whose peer vanished |
 | Request Size Limits | Configurable max request body size (a policy limit: uploads are forwarded as they arrive, not held in memory) |
 

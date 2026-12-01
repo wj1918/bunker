@@ -315,6 +315,7 @@ mod tests {
             header_read_timeout_seconds: 0,
             upstream_read_timeout_seconds: 0,
             client_idle_timeout_seconds: 0,
+            tunnel_idle_timeout_seconds: 0,
             max_requests_per_connection: 0,
         }
     }
@@ -563,6 +564,7 @@ mod tests {
             header_read_timeout_seconds: 0,
             upstream_read_timeout_seconds: 0,
             client_idle_timeout_seconds: 0,
+            tunnel_idle_timeout_seconds: 0,
             max_requests_per_connection: 0,
         };
 
@@ -586,6 +588,7 @@ mod tests {
             header_read_timeout_seconds: 0,
             upstream_read_timeout_seconds: 0,
             client_idle_timeout_seconds: 0,
+            tunnel_idle_timeout_seconds: 0,
             max_requests_per_connection: 0,
         };
 
@@ -609,6 +612,7 @@ mod tests {
             header_read_timeout_seconds: 0,
             upstream_read_timeout_seconds: 0,
             client_idle_timeout_seconds: 0,
+            tunnel_idle_timeout_seconds: 0,
             max_requests_per_connection: 0,
         };
 
@@ -809,6 +813,7 @@ mod tests {
             header_read_timeout_seconds: 0,
             upstream_read_timeout_seconds: 0,
             client_idle_timeout_seconds: 0,
+            tunnel_idle_timeout_seconds: 0,
             max_requests_per_connection: 0,
         };
         // Should block subdomain patterns
@@ -832,6 +837,7 @@ mod tests {
             header_read_timeout_seconds: 0,
             upstream_read_timeout_seconds: 0,
             client_idle_timeout_seconds: 0,
+            tunnel_idle_timeout_seconds: 0,
             max_requests_per_connection: 0,
         };
         // Exact match
