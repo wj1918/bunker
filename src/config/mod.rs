@@ -250,6 +250,15 @@ impl Config {
     /// open DNS resolver (usable for traffic amplification).
     pub fn warnings(&self) -> Vec<String> {
         let mut out = Vec::new();
+        if cfg!(not(any(target_os = "linux", target_os = "macos")))
+            && self.proxy.tcp_keepalive.retries.is_some()
+        {
+            out.push(
+                "proxy.tcp_keepalive.retries is ignored on this platform \
+                 (the operating system's own probe count is used)"
+                    .to_string(),
+            );
+        }
         if !self.proxy.security.allowed_source_ips.is_empty() {
             return out;
         }
@@ -438,9 +447,21 @@ pub struct TcpKeepaliveConfig {
     pub time_seconds: u64,
     #[serde(default = "default_tcp_keepalive_interval")]
     pub interval_seconds: u64,
+    /// Failed probes before the connection is dropped. Applied on Linux and
+    /// macOS (default 3 there); elsewhere the operating system's own count is
+    /// used. Accepted on every platform so one config file works on all of
+    /// them — it used to be a parse error on Windows.
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+    #[serde(default)]
+    pub retries: Option<u32>,
+}
+
+impl TcpKeepaliveConfig {
+    /// The probe count applied to sockets.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    #[serde(default = "default_tcp_keepalive_retries")]
-    pub retries: u32,
+    pub fn retries_or_default(&self) -> u32 {
+        self.retries.unwrap_or_else(default_tcp_keepalive_retries)
+    }
 }
 
 fn default_tcp_keepalive_enabled() -> bool {
@@ -466,8 +487,7 @@ impl Default for TcpKeepaliveConfig {
             enabled: default_tcp_keepalive_enabled(),
             time_seconds: default_tcp_keepalive_time(),
             interval_seconds: default_tcp_keepalive_interval(),
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            retries: default_tcp_keepalive_retries(),
+            retries: None,
         }
     }
 }
@@ -1585,11 +1605,14 @@ proxy:
         assert_eq!(config.proxy.connection_pool.connect_timeout_seconds, 30);
     }
 
+    /// Regression: `retries` existed only in Linux and macOS builds, so a
+    /// config file copied from Linux failed to load on Windows.
     #[test]
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn test_tcp_keepalive_retries() {
         let config = TcpKeepaliveConfig::default();
-        assert_eq!(config.retries, 3); // default
+        assert_eq!(config.retries, None);
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        assert_eq!(config.retries_or_default(), 3);
 
         let yaml = r#"
 proxy:
@@ -1597,7 +1620,16 @@ proxy:
     retries: 5
 "#;
         let config: Config = serde_yaml_ng::from_str(yaml).unwrap();
-        assert_eq!(config.proxy.tcp_keepalive.retries, 5);
+        assert_eq!(config.proxy.tcp_keepalive.retries, Some(5));
+        assert!(config.validate().is_ok());
+        let ignored = config
+            .warnings()
+            .iter()
+            .any(|w| w.contains("tcp_keepalive.retries"));
+        assert_eq!(
+            ignored,
+            !cfg!(any(target_os = "linux", target_os = "macos"))
+        );
     }
 
     #[test]

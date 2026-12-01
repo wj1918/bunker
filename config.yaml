@@ -79,7 +79,8 @@ proxy:
     enabled: true
     time_seconds: 60                  # Start probes after this many seconds of idle
     interval_seconds: 10              # Probe interval
-    # retries: 3                      # Linux/macOS only: failed probes before close
+    # retries: 3                      # Failed probes before close. Applied on
+    #                                 # Linux/macOS; accepted but ignored elsewhere
 
 # ============================================================
 # DNS server (optional - set `enabled: false` to keep the config
