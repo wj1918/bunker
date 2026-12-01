@@ -72,6 +72,30 @@ impl DnsClient {
         }
     }
 
+    /// Share `breaker` with the DNS server, so that both stop asking the
+    /// upstreams together when they stop answering. No effect on the OS
+    /// backend, which has no upstreams of its own.
+    pub fn with_breaker(self, breaker: Option<Arc<crate::dns::Breaker>>) -> Self {
+        match self {
+            DnsClient::Upstream {
+                cache,
+                upstreams,
+                failover,
+                security,
+                resolver,
+                enable_logging,
+            } => DnsClient::Upstream {
+                cache,
+                upstreams,
+                failover,
+                security,
+                resolver: resolver.with_breaker(breaker),
+                enable_logging,
+            },
+            os @ DnsClient::Os { .. } => os,
+        }
+    }
+
     /// Construct an Os-backed client. `cache` is the shared cache (Mode 2)
     /// or a proxy-only cache (Mode 3), or `None` when caching is disabled.
     pub fn new_os(cache: Option<Arc<Mutex<DnsCache>>>) -> Self {

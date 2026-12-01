@@ -202,6 +202,10 @@ app:
   tray_enabled: true
 ```
 
+**When the DNS upstreams stop answering.** If no upstream answers several lookups in a row, and does not answer Bunker's own test query either, Bunker stops waiting on them: lookups are answered at once, from the cache when it has the name (an expired entry included, with `serve_stale: true`) and with an error otherwise. It then tests the upstreams by itself every 10 to 60 seconds and resumes normal lookups as soon as one answers. The log says `DNS upstreams are not answering` when this starts and `DNS upstreams are answering again` when it ends.
+
+Each such test also makes Bunker reopen its connections to the upstreams (at most once every 10 seconds). A network change, such as Wi-Fi dropping and reconnecting, can leave the old ones unusable even though the network is back; this way Bunker recovers after a few failed lookups instead of needing a restart.
+
 **Log format.** `logging.format` (`text` or `json`) applies to the console and to the log file. To use a different format for the file only, set `format` inside the `file:` block. Up to 0.1.5 the log file was always JSON, whatever `logging.format` said; if something reads your log file as JSON and your config has `format: text`, add `format: json` under `file:`.
 
 **Config is checked at startup.** Bunker refuses to start, with a message naming the problem, if `allowed_source_ips` contains an entry that is not an IP address or CIDR block, or if `listen` or a DNS upstream is not `ip:port` (hostnames are not accepted there). It prints a warning, but still starts, if a listener is reachable from other machines while `allowed_source_ips` is empty — that combination is an open proxy and an open DNS resolver.

@@ -352,6 +352,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Engine workers that are not tokio threads (the io_uring backend) hand
     // hostname lookups to this runtime.
     dns::set_resolver_runtime(tokio::runtime::Handle::current());
+    // One breaker for everything that asks the upstreams — the DNS server
+    // and the proxy's own lookups — so they stop asking together when the
+    // upstreams stop answering, and resume together.
+    let mut dns_breaker: Option<Arc<dns::Breaker>> = None;
     let dns_client: Arc<DnsClient> = Arc::new(if bunker_dns_active {
         let dns_config = config.dns.as_ref().unwrap();
         let upstream_strs = dns_config.get_upstreams();
@@ -359,6 +363,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             .iter()
             .filter_map(|s| s.parse().ok())
             .collect();
+        dns_breaker = Some(dns::Breaker::new(
+            upstream_addrs.clone(),
+            dns_config.security.clone(),
+        ));
         DnsClient::new_upstream(
             Arc::clone(&bunker_cache),
             Arc::new(upstream_addrs),
@@ -366,6 +374,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             Arc::new(dns_config.security.clone()),
             config.logging.log_requests,
         )
+        .with_breaker(dns_breaker.clone())
     } else {
         DnsClient::new_os(Some(Arc::clone(&bunker_cache)))
     });
@@ -404,6 +413,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         match bind_dns_socket(dns_listen_addr).await {
             Ok(socket) => {
                 let server_cache = Arc::clone(&bunker_cache);
+                let server_breaker = dns_breaker.clone();
                 tokio::spawn(async move {
                     if let Err(e) = run_dns_server_on(
                         socket,
@@ -414,6 +424,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                         dns_logging,
                         dns_allowed_ips,
                         server_cache,
+                        server_breaker,
                     )
                     .await
                     {

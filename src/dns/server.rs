@@ -1,12 +1,14 @@
 //! DNS server implementation with caching, rate limiting, and failover.
 
 use crate::config::{DnsCacheConfig, DnsFailoverConfig, DnsSecurityConfig, LoggingConfig};
+use crate::dns::breaker::Breaker;
 use crate::dns::cache::DnsCache;
 use crate::dns::resolver::{DnsResolver, UdpDnsResolver};
 use crate::dns::validation::{create_dns_error_response, validate_dns_query};
 use crate::dns::wire::{
     builder, fit_for_udp, is_truncated, DnsQuery, DnsResponse, RecordType, ResponseCode,
 };
+use crate::error::DnsError;
 use crate::security::{is_source_ip_allowed, DnsRateLimiter};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -51,6 +53,7 @@ pub async fn run_dns_server(
         logging,
         allowed_source_ips,
         cache,
+        None,
     )
     .await
 }
@@ -72,6 +75,7 @@ pub async fn run_dns_server_on(
     logging: LoggingConfig,
     allowed_source_ips: Vec<String>,
     cache: Arc<Mutex<DnsCache>>,
+    breaker: Option<Arc<Breaker>>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let enable_logging = logging.log_requests;
     let has_ip_allowlist = !allowed_source_ips.is_empty();
@@ -96,7 +100,7 @@ pub async fn run_dns_server_on(
     // Create the resolver with generics (zero-cost abstraction).
     // Only used in Upstream mode; kept around so the spawn-loop can reuse
     // the same Arc.
-    let resolver = Arc::new(UdpDnsResolver::new((*security).clone()));
+    let resolver = Arc::new(UdpDnsResolver::new((*security).clone()).with_breaker(breaker.clone()));
 
     if enable_logging {
         // Clean human-readable startup banner via println — keeps startup
@@ -163,7 +167,11 @@ pub async fn run_dns_server_on(
                 failover: Arc::clone(&failover_config),
                 // Over TCP the whole answer is wanted, so a truncated upstream
                 // answer is followed up over TCP as well.
-                resolver: Arc::new(UdpDnsResolver::new((*security).clone()).with_tcp_fallback()),
+                resolver: Arc::new(
+                    UdpDnsResolver::new((*security).clone())
+                        .with_tcp_fallback()
+                        .with_breaker(breaker.clone()),
+                ),
                 rate_limiter: Arc::clone(&rate_limiter),
                 allowed_source_ips: Arc::new(allowed_source_ips.clone()),
                 min_ttl_seconds,
@@ -461,7 +469,13 @@ async fn send_or_servfail(
             }
         }
         Err(e) => {
-            if enable_logging {
+            let not_asked = matches!(
+                e.downcast_ref::<DnsError>(),
+                Some(DnsError::UpstreamsNotAnswering)
+            );
+            if enable_logging && not_asked {
+                debug!(client = %src, "DNS lookup answered SERVFAIL: upstreams not answering");
+            } else if enable_logging {
                 error!(client = %src, error = %e, "DNS query handling failed");
             }
             if let Some(response) = create_dns_error_response(query_buf, ResponseCode::ServFail) {
@@ -551,11 +565,9 @@ pub async fn handle_dns_query<R: DnsResolver>(
     let timeout_duration = Duration::from_millis(failover.timeout_ms);
 
     if enable_logging {
-        debug!(
-            upstreams = upstreams.len(),
-            retries = failover.max_retries,
-            "DNS cache miss, trying upstreams"
-        );
+        // What happens next is logged by whoever does it: "DNS trying
+        // upstream" per upstream asked, or "failed fast" when none is.
+        debug!(name = %query_name, qtype = %query_type, "DNS cache miss");
     }
 
     // Use the generic resolver for failover
@@ -609,12 +621,23 @@ pub async fn handle_dns_query<R: DnsResolver>(
             }
             Ok(response_buf)
         }
-        Err(_) => {
+        Err(e) => {
+            // The upstreams were not even asked: they are known not to be
+            // answering, which has been said once already. Saying it again at
+            // warning level for every lookup would bury everything else.
+            let not_asked = matches!(e, DnsError::UpstreamsNotAnswering);
+
             // All upstreams failed - try serve stale if enabled
             if failover.serve_stale {
                 let cache_guard = cache.lock().await;
                 if let Some(stale_response) = cache_guard.get_stale(&query_name, query_type, id) {
-                    if enable_logging {
+                    if enable_logging && not_asked {
+                        debug!(
+                            name = %query_name,
+                            qtype = %query_type,
+                            "DNS serving stale cache (upstreams not answering)"
+                        );
+                    } else if enable_logging {
                         warn!(
                             name = %query_name,
                             qtype = %query_type,
@@ -625,6 +648,9 @@ pub async fn handle_dns_query<R: DnsResolver>(
                 }
             }
 
+            if not_asked {
+                return Err(Box::new(e));
+            }
             if enable_logging {
                 error!(
                     upstreams = upstreams.len(),
@@ -651,7 +677,7 @@ pub async fn try_upstreams_with_resolver<R: DnsResolver>(
     timeout: Duration,
     max_retries: u32,
     enable_logging: bool,
-) -> Result<Vec<u8>, ()> {
+) -> Result<Vec<u8>, DnsError> {
     crate::dns::resolver::handle_dns_query_with_resolver(
         resolver,
         query_buf,
@@ -661,7 +687,6 @@ pub async fn try_upstreams_with_resolver<R: DnsResolver>(
         enable_logging,
     )
     .await
-    .map_err(|_| ())
 }
 
 /// Handle a DNS query in OS-resolver mode: parse the query, call getaddrinfo

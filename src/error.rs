@@ -114,6 +114,9 @@ pub enum DnsError {
     QueryTypeBlocked(String),
     /// All upstream servers failed
     UpstreamFailed,
+    /// The upstreams were not asked: they have stopped answering, and
+    /// lookups fail at once until they answer again.
+    UpstreamsNotAnswering,
     /// DNS response spoofing detected
     SpoofingDetected,
     /// Timeout waiting for response
@@ -130,6 +133,9 @@ impl fmt::Display for DnsError {
                 write!(f, "DNS query type blocked: {}", qtype)
             }
             DnsError::UpstreamFailed => write!(f, "All upstream DNS servers failed"),
+            DnsError::UpstreamsNotAnswering => {
+                write!(f, "Upstream DNS servers are not answering")
+            }
             DnsError::SpoofingDetected => write!(f, "DNS response spoofing detected"),
             DnsError::Timeout => write!(f, "DNS query timeout"),
             DnsError::RateLimitExceeded => write!(f, "DNS rate limit exceeded"),

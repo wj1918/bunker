@@ -1,11 +1,13 @@
 //! DNS resolver trait with generics for zero-cost abstraction.
 
 use crate::config::DnsSecurityConfig;
+use crate::dns::breaker::{Breaker, Permit};
 use crate::dns::wire::{is_truncated, DnsQuery};
 use crate::error::DnsError;
 use std::collections::HashMap;
 use std::future::Future;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -74,6 +76,12 @@ pub trait DnsResolver: Send + Sync {
 
     /// Record whether `upstream` answered (`true`) or timed out / errored.
     fn report(&self, _upstream: SocketAddr, _answered: bool) {}
+
+    /// The breaker that decides whether the upstreams are asked at all, if
+    /// this resolver has one. See `crate::dns::breaker`.
+    fn breaker(&self) -> Option<&Arc<Breaker>> {
+        None
+    }
 }
 
 /// Largest payload a UDP datagram can carry (65535 minus IP and UDP headers
@@ -105,13 +113,18 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 /// The one socket all queries to an upstream share.
 ///
-/// It is bound on the first query and then kept for as long as the resolver
-/// lives, whatever happens on it. Opening and closing a socket per query is
-/// what this replaces: at a few thousand lookups a second on Windows that
-/// crashes the machine (a use-after-free in `afd.sys`, seen as bugchecks
-/// 0xD1, 0xA and 0xC5). So nothing here may close the socket in response to
-/// load or errors — a failing upstream would turn that back into the same
-/// churn.
+/// It is bound on the first query and then kept, whatever happens on it.
+/// Opening and closing a socket per query is what this replaces: at a few
+/// thousand lookups a second on Windows that crashes the machine (a
+/// use-after-free in `afd.sys`, seen as bugchecks 0xD1, 0xA and 0xC5). So
+/// nothing here may close the socket in response to load or errors — a
+/// failing upstream would turn that back into the same churn.
+///
+/// One thing does replace it: the breaker, when it checks whether the
+/// upstreams are reachable (see "Sockets" in `crate::dns::breaker`). A
+/// network change can leave a socket dead for good, and without that a
+/// resolver would never recover from one. The breaker allows it at most once
+/// in several seconds, which is nowhere near churn.
 struct UpstreamSocket {
     socket: Arc<UdpSocket>,
     /// Connected to the upstream, so the OS drops datagrams from anyone else.
@@ -251,6 +264,10 @@ pub struct UdpDnsResolver {
     down: Mutex<HashMap<SocketAddr, std::time::Instant>>,
     /// The socket for each upstream asked so far.
     sockets: Mutex<HashMap<SocketAddr, Arc<UpstreamSocket>>>,
+    /// Shared with the other resolvers that ask the same upstreams.
+    breaker: Option<Arc<Breaker>>,
+    /// The breaker's socket generation these sockets were opened under.
+    socket_generation: AtomicU64,
 }
 
 impl UdpDnsResolver {
@@ -260,10 +277,32 @@ impl UdpDnsResolver {
             tcp_fallback: false,
             down: Default::default(),
             sockets: Default::default(),
+            breaker: None,
+            socket_generation: AtomicU64::new(0),
         }
     }
 
+    /// Forget the sockets, so that the next query to each upstream opens a
+    /// new one. A query in flight keeps the socket it is using; the socket
+    /// closes when the last such query ends.
+    pub(crate) fn drop_sockets(&self) {
+        lock(&self.sockets).clear();
+    }
+
+    /// Fail lookups fast while `breaker` says the upstreams are not answering.
+    pub fn with_breaker(mut self, breaker: Option<Arc<Breaker>>) -> Self {
+        self.breaker = breaker;
+        self
+    }
+
     async fn socket_for(&self, upstream: SocketAddr) -> std::io::Result<Arc<UpstreamSocket>> {
+        // The breaker has asked for new sockets since these were opened.
+        if let Some(breaker) = &self.breaker {
+            let current = breaker.socket_generation();
+            if self.socket_generation.swap(current, Ordering::Relaxed) != current {
+                self.drop_sockets();
+            }
+        }
         if let Some(existing) = lock(&self.sockets).get(&upstream) {
             return Ok(Arc::clone(existing));
         }
@@ -415,6 +454,10 @@ impl DnsResolver for UdpDnsResolver {
             down.insert(upstream, std::time::Instant::now());
         }
     }
+
+    fn breaker(&self) -> Option<&Arc<Breaker>> {
+        self.breaker.as_ref()
+    }
 }
 
 /// An answer that says this upstream could not or would not resolve the name,
@@ -436,8 +479,68 @@ fn is_upstream_refusal(response: &[u8]) -> bool {
 /// upstream that answers SERVFAIL / REFUSED / NOTIMP counts as failed for this
 /// query and the next is asked; if none does better, that answer is returned
 /// so the client still sees the real response code.
+///
+/// If the resolver has a breaker and it is open, the upstreams are not asked
+/// at all and the lookup fails at once. Otherwise the breaker is told how the
+/// lookup went: any reply from an upstream, or none from any of them.
 #[allow(dead_code)]
 pub async fn handle_dns_query_with_resolver<R: DnsResolver>(
+    resolver: &R,
+    query_buf: &[u8],
+    upstreams: &[SocketAddr],
+    timeout: Duration,
+    max_retries: u32,
+    enable_logging: bool,
+) -> Result<Vec<u8>, DnsError> {
+    let Some(breaker) = resolver.breaker() else {
+        return ask_upstreams(
+            resolver,
+            query_buf,
+            upstreams,
+            timeout,
+            max_retries,
+            enable_logging,
+        )
+        .await;
+    };
+
+    let permit = breaker.before_lookup();
+    if permit == Permit::FailFast {
+        if enable_logging {
+            debug!("DNS lookup failed fast: upstreams not answering");
+        }
+        crate::platform::outbound_block::upstream_failed();
+        return Err(DnsError::UpstreamsNotAnswering);
+    }
+
+    // If the caller goes away mid-lookup this future is dropped without a
+    // result; a probe's slot must be given back all the same.
+    struct Unreported<'a>(&'a Breaker, Permit, bool);
+    impl Drop for Unreported<'_> {
+        fn drop(&mut self) {
+            if !self.2 {
+                self.0.lookup_abandoned(self.1);
+            }
+        }
+    }
+    let mut unreported = Unreported(breaker.as_ref(), permit, false);
+
+    let result = ask_upstreams(
+        resolver,
+        query_buf,
+        upstreams,
+        timeout,
+        max_retries,
+        enable_logging,
+    )
+    .await;
+    unreported.2 = true;
+    breaker.after_lookup(permit, result.is_ok());
+    result
+}
+
+/// Ask the upstreams, with failover. See `handle_dns_query_with_resolver`.
+async fn ask_upstreams<R: DnsResolver>(
     resolver: &R,
     query_buf: &[u8],
     upstreams: &[SocketAddr],

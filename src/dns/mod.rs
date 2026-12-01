@@ -1,5 +1,6 @@
 //! DNS server module with caching and query validation.
 
+mod breaker;
 mod cache;
 mod client;
 mod resolver;
@@ -8,6 +9,7 @@ mod validation;
 pub mod wire;
 
 #[allow(unused_imports)] // run_dns_server is the legacy wrapper for external callers
+pub use breaker::Breaker;
 pub use cache::DnsCache;
 pub use client::{set_resolver_runtime, DnsClient};
 #[allow(unused_imports)]
