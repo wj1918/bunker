@@ -448,7 +448,7 @@ dig @192.168.1.1 google.com
 | Slowloris Protection | Header read timeout |
 | HTTPS Only via CONNECT | An `https://` URL sent as a plain proxy request is refused (400) instead of being forwarded unencrypted |
 | Request Smuggling Defense | Ambiguous or malformed request framing is rejected (400) |
-| Config Validation | Invalid allowlist entries, listen addresses and DNS upstreams stop startup; an open listener is flagged |
+| Config Validation | Invalid allowlist entries, `blocked_hosts` entries that could never match (only a leading `*.` wildcard is supported), listen addresses and DNS upstreams stop startup; an open listener is flagged |
 | Refusal Logging | Blocked targets, rate-limit and capacity rejections, malformed requests and upstream failures are logged at the default level |
 | Idle Timeouts | Drops origins that stop sending, clients that stop reading or uploading, and CONNECT tunnels idle for an hour |
 | Dead Peer Detection | TCP keep-alive closes tunnels whose peer vanished |

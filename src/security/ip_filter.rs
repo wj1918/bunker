@@ -301,6 +301,32 @@ pub fn split_host_port(authority: &str) -> (&str, Option<u16>) {
     }
 }
 
+/// Check one `blocked_hosts` entry. An entry is a host name (or IP address),
+/// which blocks that host and everything under it, optionally written with a
+/// leading `*.` (same meaning). Nothing else is a pattern: `metadata.*` or
+/// `*internal` used to be accepted and then never matched anything, leaving
+/// the operator believing a host was blocked when it was not.
+pub fn check_blocked_host_entry(entry: &str) -> Result<(), String> {
+    let bad = |why: &str| Err(format!("blocked_hosts entry {entry:?} {why}"));
+    let name = entry.strip_prefix("*.").unwrap_or(entry);
+    if name.contains('*') {
+        return bad("has a wildcard other than a leading \"*.\", which is not supported");
+    }
+    if name.trim_end_matches('.').is_empty() {
+        return bad("names no host");
+    }
+    if name
+        .chars()
+        .any(|c| c.is_whitespace() || matches!(c, '/' | '@' | '[' | ']'))
+    {
+        return bad("is not a host name (no scheme, path, port or brackets)");
+    }
+    if name.contains(':') && name.parse::<std::net::Ipv6Addr>().is_err() {
+        return bad("is not a host name (no scheme, path, port or brackets)");
+    }
+    Ok(())
+}
+
 /// True if `host` is `domain` itself or a subdomain of it (`a.b.domain`),
 /// compared ASCII case-insensitively. An empty `domain` matches nothing.
 fn host_is_or_under(host: &str, domain: &str) -> bool {
@@ -336,12 +362,14 @@ pub fn is_blocked_target(
     // Hostnames are case-insensitive and may be written with a trailing dot
     // (the fully-qualified form). Both spellings resolve to the same host, so
     // match on the canonical form: `WWW.EVIL.COM` and `www.evil.com.` must hit
-    // a `*.evil.com` pattern exactly like `www.evil.com` does.
-    let host = host.strip_suffix('.').unwrap_or(host);
+    // a `*.evil.com` pattern exactly like `www.evil.com` does. Every trailing
+    // dot goes: stripping only one let `evil.com..` (which can still reach
+    // the host) past an `evil.com` entry.
+    let host = host.trim_end_matches('.');
 
     // Check blocked hosts patterns
     for pattern in &security.blocked_hosts {
-        let pattern = pattern.strip_suffix('.').unwrap_or(pattern);
+        let pattern = pattern.trim_end_matches('.');
         if let Some(domain) = pattern.strip_prefix("*.") {
             // Wildcard pattern like "*.internal": the domain and its subdomains.
             if host_is_or_under(host, domain) {
@@ -1044,6 +1072,65 @@ mod tests {
         sec.blocked_hosts = vec![String::new(), "*.".to_string(), ".".to_string()];
         assert!(is_blocked_target("example.com", Some(80), &sec).is_none());
         assert!(is_blocked_target("example.com.", Some(80), &sec).is_none());
+    }
+
+    /// Regression: only one trailing dot was stripped, so `evil.com..` got
+    /// past an `evil.com` entry.
+    #[test]
+    fn blocked_hosts_match_whatever_the_trailing_dots() {
+        let mut sec = default_security();
+        sec.blocked_hosts = vec!["evil.com".to_string(), "*.bad.example..".to_string()];
+        for host in [
+            "evil.com",
+            "evil.com.",
+            "evil.com..",
+            "EVIL.COM...",
+            "a.evil.com..",
+            "bad.example",
+            "x.bad.example...",
+        ] {
+            assert!(
+                is_blocked_target(host, Some(80), &sec).is_some(),
+                "{host} should be blocked"
+            );
+        }
+        assert!(is_blocked_target("notevil.com..", Some(80), &sec).is_none());
+    }
+
+    /// Regression: entries such as `metadata.*` (suggested by the config
+    /// template) were accepted but matched nothing. Only a leading `*.` is a
+    /// wildcard; anything else that can never match is refused at startup.
+    #[test]
+    fn blocked_host_entries_that_can_never_match_are_refused() {
+        for ok in [
+            "evil.com",
+            "*.internal",
+            "secret-server.local",
+            "evil.com.",
+            "10.1.2.3",
+            "::1",
+            "fd00::1",
+        ] {
+            assert!(check_blocked_host_entry(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "metadata.*",
+            "*internal",
+            "*.*.internal",
+            "ev*l.com",
+            "*",
+            "*.",
+            "",
+            ".",
+            "http://evil.com",
+            "evil.com/path",
+            "evil.com:8080",
+            "[::1]",
+            "user@evil.com",
+            "evil .com",
+        ] {
+            assert!(check_blocked_host_entry(bad).is_err(), "{bad:?}");
+        }
     }
 
     /// Regression: only the best-known private ranges were blocked. Requests

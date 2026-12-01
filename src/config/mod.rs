@@ -224,6 +224,9 @@ impl Config {
         for entry in &self.proxy.security.allowed_source_ips {
             check_allowlist_entry(entry)?;
         }
+        for entry in &self.proxy.security.blocked_hosts {
+            crate::security::check_blocked_host_entry(entry)?;
+        }
         if let Some(dns) = self.dns.as_ref().filter(|d| d.enabled) {
             dns.listen
                 .parse::<std::net::SocketAddr>()
@@ -2098,6 +2101,21 @@ app:
                 .is_ok()
         );
         assert!(Config::default_for_tests().validate().is_ok());
+    }
+
+    /// Regression: `blocked_hosts: ["metadata.*"]` (as the template once
+    /// suggested) loaded fine and blocked nothing.
+    #[test]
+    fn validate_rejects_blocked_hosts_that_can_never_match() {
+        let block = |entries: &str| {
+            config_from(&format!(
+                "proxy:\n  security:\n    blocked_hosts: [{entries}]\n"
+            ))
+            .validate()
+        };
+        assert!(block(r#""*.internal", "evil.com""#).is_ok());
+        let err = block(r#""metadata.*""#).unwrap_err();
+        assert!(err.contains("blocked_hosts"), "{err}");
     }
 
     /// Regression: an empty prefix made log cleanup compress, and later

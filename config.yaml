@@ -35,11 +35,12 @@ proxy:
     #  - "10.0.0.0/8"
     #  - "2001:db8::/32"
 
-    # Additional hosts to block (supports wildcards). Empty = no extra blocks.
+    # Additional hosts to block. Empty = no extra blocks. An entry blocks
+    # that host and all its subdomains; a leading "*." means the same.
+    # No other wildcards ("metadata.*" is refused at startup).
     blocked_hosts: []
     #  - "*.internal"
     #  - "secret-server.local"
-    #  - "metadata.*"
 
     # If set, only allow CONNECT to these ports (empty = allow all).
     allowed_ports: []
