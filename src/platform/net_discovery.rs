@@ -51,7 +51,7 @@ impl std::fmt::Display for DiscoveryError {
                 }
                 write!(
                     f,
-                    "re-run with an explicit address, e.g.:\n  bunker --init custom --listen <ip>:8080 --dns <ip>:53 --dns-upstream 9.9.9.9:53"
+                    "re-run with an explicit address, e.g.:\n  bunker --init custom --listen <ip>:8080 --dns <ip>:53 --dns-upstream 8.8.8.8:53"
                 )
             }
         }

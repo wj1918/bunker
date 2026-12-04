@@ -127,7 +127,7 @@ Run `bunker --init [mode]` once to create `%USERPROFILE%\.bunker\config.yaml` fr
 **When to pick each:**
 - **`loopback`** — only this machine connects to the proxy (CLI tools, local dev). Safest default.
 - **`lan`** — other LAN clients connect. Requires exactly one RFC 1918 Ethernet interface; errors out on multi-NIC or Wi-Fi-only hosts. Use `custom` instead.
-- **`custom`** — any non-trivial deployment: Wi-Fi-only host, multiple NICs, Tailscale/VPN clients, or wildcard bind (`0.0.0.0`). All three flags are required.
+- **`custom`** — any non-trivial deployment: Wi-Fi-only host, multiple NICs, Tailscale/VPN clients, or wildcard bind (`0.0.0.0`). All three flags are required. Repeat `--dns-upstream` to list several upstreams; they are written to `dns.upstreams` in order and tried in that order for failover (e.g. `--dns-upstream 8.8.8.8:53 --dns-upstream 1.1.1.1:53`).
 
 **Allowlist derivation for `--init custom`:**
 - `--listen 0.0.0.0:8080` → union of every detected LAN subnet (loopback excluded).

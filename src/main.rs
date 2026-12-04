@@ -40,7 +40,17 @@ use platform::windows_firewall::{self, Action as FirewallAction};
 use platform::windows_tray::{hide_window, setup_tray, show_window, TrayMessage};
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+async fn main() {
+    // Print a startup error in its readable (Display) form. Returning it from
+    // main would print its Debug form instead: a quoted string with literal
+    // "\n"s, or a wrapper like `Error("...", line: 2, column: 3)`.
+    if let Err(e) = run().await {
+        eprintln!("Error: {e}");
+        std::process::exit(1);
+    }
+}
+
+async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let args: Vec<String> = env::args().collect();
 
     // Parse command line arguments.
@@ -62,7 +72,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut config_path: Option<&str> = None;
     let mut cli_listen_addr: Option<String> = None;
     let mut cli_dns_addr: Option<String> = None;
-    let mut cli_dns_upstream: Option<String> = None;
+    // Repeatable: each `--dns-upstream` adds one entry to `dns.upstreams`.
+    let mut cli_dns_upstreams: Vec<String> = Vec::new();
     let mut do_init = false;
     let mut init_mode = InitMode::Loopback;
 
@@ -81,7 +92,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 cli_dns_addr = Some(value_of(&mut i).to_string());
             }
             "--dns-upstream" => {
-                cli_dns_upstream = Some(value_of(&mut i).to_string());
+                cli_dns_upstreams.push(value_of(&mut i).to_string());
             }
             "-h" | "--help" => {
                 // After `--startup` or `--firewall`, help is about that command.
@@ -201,7 +212,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             config_path,
             cli_listen_addr.as_deref(),
             cli_dns_addr.as_deref(),
-            cli_dns_upstream.as_deref(),
+            &cli_dns_upstreams,
         );
     }
 
@@ -216,7 +227,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if cli_dns_addr.is_some() {
         init_only_flags.push("--dns");
     }
-    if cli_dns_upstream.is_some() {
+    if !cli_dns_upstreams.is_empty() {
         init_only_flags.push("--dns-upstream");
     }
     if !init_only_flags.is_empty() {
@@ -733,7 +744,8 @@ impl InitMode {
 struct InitPlan {
     proxy_listen: Option<String>,
     dns_listen: Option<String>,
-    dns_upstream: Option<String>,
+    /// Empty = keep the template's `dns.upstreams` list.
+    dns_upstreams: Vec<String>,
     allowed_source_ips: Option<Vec<String>>,
     allowlist_annotation: Option<String>,
 }
@@ -742,7 +754,7 @@ impl InitPlan {
     fn has_overrides(&self) -> bool {
         self.proxy_listen.is_some()
             || self.dns_listen.is_some()
-            || self.dns_upstream.is_some()
+            || !self.dns_upstreams.is_empty()
             || self.allowed_source_ips.is_some()
     }
 }
@@ -756,22 +768,24 @@ fn init_config(
     target: Option<&str>,
     proxy_listen: Option<&str>,
     dns_listen: Option<&str>,
-    dns_upstream: Option<&str>,
+    dns_upstreams: &[String],
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Validate any overrides as SocketAddrs *before* touching disk, so a typo
     // surfaces immediately instead of producing a broken config.
-    for (flag, value) in [
-        ("--listen", proxy_listen),
-        ("--dns", dns_listen),
-        ("--dns-upstream", dns_upstream),
-    ] {
+    let upstreams = dns_upstreams
+        .iter()
+        .map(|v| ("--dns-upstream", Some(v.as_str())));
+    for (flag, value) in [("--listen", proxy_listen), ("--dns", dns_listen)]
+        .into_iter()
+        .chain(upstreams)
+    {
         if let Some(v) = value {
             v.parse::<SocketAddr>()
                 .map_err(|e| format!("Invalid value for {}: {} ({})", flag, v, e))?;
         }
     }
 
-    let plan = build_init_plan(mode, proxy_listen, dns_listen, dns_upstream)?;
+    let plan = build_init_plan(mode, proxy_listen, dns_listen, dns_upstreams)?;
 
     // `-c` used to be ignored here, so the file went to the default place
     // while the user expected it at the path they gave.
@@ -800,7 +814,7 @@ fn init_config(
     let yaml = customize_default_config(
         plan.proxy_listen.as_deref(),
         plan.dns_listen.as_deref(),
-        plan.dns_upstream.as_deref(),
+        &plan.dns_upstreams,
         allowlist_override.as_ref(),
     );
 
@@ -820,8 +834,11 @@ fn init_config(
         if let Some(v) = plan.dns_listen.as_ref() {
             eprintln!("  dns.listen          = {}", v);
         }
-        if let Some(v) = plan.dns_upstream.as_ref() {
-            eprintln!("  dns.upstreams       = [{}]", v);
+        if !plan.dns_upstreams.is_empty() {
+            eprintln!(
+                "  dns.upstreams       = [{}]",
+                plan.dns_upstreams.join(", ")
+            );
         }
         if let Some(entries) = plan.allowed_source_ips.as_ref() {
             eprintln!("  allowed_source_ips  = {:?}", entries);
@@ -839,13 +856,13 @@ fn build_init_plan(
     mode: InitMode,
     cli_proxy_listen: Option<&str>,
     cli_dns_listen: Option<&str>,
-    cli_dns_upstream: Option<&str>,
+    cli_dns_upstreams: &[String],
 ) -> Result<InitPlan, Box<dyn std::error::Error + Send + Sync>> {
     match mode {
         InitMode::Loopback => Ok(InitPlan {
             proxy_listen: cli_proxy_listen.map(String::from),
             dns_listen: cli_dns_listen.map(String::from),
-            dns_upstream: cli_dns_upstream.map(String::from),
+            dns_upstreams: cli_dns_upstreams.to_vec(),
             allowed_source_ips: None,
             allowlist_annotation: None,
         }),
@@ -862,7 +879,7 @@ fn build_init_plan(
             Ok(InitPlan {
                 proxy_listen: Some(cli_proxy_listen.map(String::from).unwrap_or(bind_proxy)),
                 dns_listen: Some(cli_dns_listen.map(String::from).unwrap_or(bind_dns)),
-                dns_upstream: cli_dns_upstream.map(String::from),
+                dns_upstreams: cli_dns_upstreams.to_vec(),
                 allowed_source_ips: Some(vec![iface.cidr]),
                 allowlist_annotation: Some(annotation),
             })
@@ -872,15 +889,18 @@ fn build_init_plan(
                 .ok_or("custom mode requires --listen <addr> (e.g. --listen 192.168.5.42:8080)")?;
             let dns = cli_dns_listen
                 .ok_or("custom mode requires --dns <addr> (e.g. --dns 192.168.5.42:53)")?;
-            let upstream = cli_dns_upstream.ok_or(
-                "custom mode requires --dns-upstream <addr> (e.g. --dns-upstream 9.9.9.9:53)",
-            )?;
+            if cli_dns_upstreams.is_empty() {
+                return Err(
+                    "custom mode requires --dns-upstream <addr> (e.g. --dns-upstream 8.8.8.8:53)"
+                        .into(),
+                );
+            }
             let listen_sa: SocketAddr = listen.parse().expect("validated upstream");
             let (entries, annotation) = derive_custom_allowlist(listen_sa);
             Ok(InitPlan {
                 proxy_listen: Some(listen.to_string()),
                 dns_listen: Some(dns.to_string()),
-                dns_upstream: Some(upstream.to_string()),
+                dns_upstreams: cli_dns_upstreams.to_vec(),
                 allowed_source_ips: Some(entries),
                 allowlist_annotation: Some(annotation),
             })
@@ -1003,7 +1023,8 @@ fn print_usage() {
     println!("                                                from --listen address");
     println!("  --listen <addr>         Proxy listen address (with --init only)");
     println!("  --dns <addr>            DNS server listen address (with --init only)");
-    println!("  --dns-upstream <addr>   Upstream DNS server (with --init only)");
+    println!("  --dns-upstream <addr>   Upstream DNS server (with --init only); repeat for");
+    println!("                          failover, tried in order");
     println!();
     println!("Examples:");
     println!("  bunker                                       # run with config file");
@@ -1011,7 +1032,7 @@ fn print_usage() {
     println!("  bunker --init                                # write loopback default config");
     println!("  bunker --init lan                            # auto-discover LAN interface");
     println!(
-        "  bunker --init custom --listen 192.168.1.5:8080 --dns 192.168.1.5:53 --dns-upstream 9.9.9.9:53"
+        "  bunker --init custom --listen 192.168.1.5:8080 --dns 192.168.1.5:53 --dns-upstream 8.8.8.8:53 --dns-upstream 1.1.1.1:53"
     );
     println!();
     println!("Client usage:");

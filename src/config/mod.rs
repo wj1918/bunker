@@ -24,9 +24,10 @@ pub struct AllowlistOverride<'a> {
 ///
 /// * `proxy_listen` — replaces `proxy.listen`.
 /// * `dns_listen` — replaces `dns.listen`.
-/// * `dns_upstream` — replaces the entire `dns.upstreams` list with a single
-///   entry. Commented-out backup entries inside the block are discarded; the
-///   singular `# upstream:` line outside the block is left alone.
+/// * `dns_upstreams` — when non-empty, replaces the entire `dns.upstreams`
+///   list with these entries, in order. Commented-out backup entries inside
+///   the block are discarded; the singular `# upstream:` line outside the
+///   block is left alone. Empty keeps the template's list.
 /// * `allowed_source_ips` — replaces the entire
 ///   `proxy.security.allowed_source_ips` list. Example comment lines that
 ///   ship inside the block are discarded; surrounding comments are preserved.
@@ -36,7 +37,7 @@ pub struct AllowlistOverride<'a> {
 pub fn customize_default_config(
     proxy_listen: Option<&str>,
     dns_listen: Option<&str>,
-    dns_upstream: Option<&str>,
+    dns_upstreams: &[String],
     allowed_source_ips: Option<&AllowlistOverride>,
 ) -> String {
     let mut out = String::with_capacity(DEFAULT_CONFIG_YAML.len() + 64);
@@ -116,14 +117,16 @@ pub fn customize_default_config(
                     continue;
                 }
             }
-            if let Some(new_value) = dns_upstream {
+            if !dns_upstreams.is_empty() {
                 let trimmed = line.trim_start();
                 let indent = line.len() - trimmed.len();
                 if indent == 2 && trimmed.starts_with("upstreams:") {
                     out.push_str("  upstreams:\n");
-                    out.push_str("    - \"");
-                    out.push_str(new_value);
-                    out.push_str("\"\n");
+                    for upstream in dns_upstreams {
+                        out.push_str("    - \"");
+                        out.push_str(upstream);
+                        out.push_str("\"\n");
+                    }
                     suppressing_upstreams = true;
                     continue;
                 }
@@ -2088,7 +2091,7 @@ app:
 
     #[test]
     fn test_customize_default_config_no_overrides_is_passthrough() {
-        let out = customize_default_config(None, None, None, None);
+        let out = customize_default_config(None, None, &[], None);
         // The rewriter always emits `\n` line separators, but the embedded
         // template (via `include_str!`) preserves whatever line endings the
         // file had on disk at compile time — which is `\r\n` when the repo
@@ -2102,7 +2105,7 @@ app:
 
     #[test]
     fn test_customize_default_config_proxy_listen() {
-        let out = customize_default_config(Some("[::]:8080"), None, None, None);
+        let out = customize_default_config(Some("[::]:8080"), None, &[], None);
         let cfg: Config = serde_yaml_ng::from_str(&out).expect("customized config must parse");
         assert_eq!(cfg.proxy.listen, "[::]:8080");
         // The DNS section should be untouched.
@@ -2112,7 +2115,7 @@ app:
 
     #[test]
     fn test_customize_default_config_dns_listen() {
-        let out = customize_default_config(None, Some("0.0.0.0:53"), None, None);
+        let out = customize_default_config(None, Some("0.0.0.0:53"), &[], None);
         let cfg: Config = serde_yaml_ng::from_str(&out).expect("customized config must parse");
         // The proxy section should not have been touched.
         assert_eq!(cfg.proxy.listen, "127.0.0.1:8080");
@@ -2120,9 +2123,30 @@ app:
         assert_eq!(dns.listen, "0.0.0.0:53");
     }
 
+    /// Owned upstream list for `customize_default_config` in tests.
+    fn up(addrs: &[&str]) -> Vec<String> {
+        addrs.iter().map(|a| a.to_string()).collect()
+    }
+
+    #[test]
+    fn test_customize_default_config_multiple_dns_upstreams_in_order() {
+        let out = customize_default_config(
+            None,
+            None,
+            &up(&["8.8.8.8:53", "1.1.1.1:53", "[2001:4860:4860::8888]:53"]),
+            None,
+        );
+        let cfg: Config = serde_yaml_ng::from_str(&out).expect("customized config must parse");
+        let dns = cfg.dns.expect("dns section preserved");
+        assert_eq!(
+            dns.upstreams,
+            vec!["8.8.8.8:53", "1.1.1.1:53", "[2001:4860:4860::8888]:53"]
+        );
+    }
+
     #[test]
     fn test_customize_default_config_dns_upstream_replaces_block() {
-        let out = customize_default_config(None, None, Some("9.9.9.9:53"), None);
+        let out = customize_default_config(None, None, &up(&["9.9.9.9:53"]), None);
         let cfg: Config = serde_yaml_ng::from_str(&out).expect("customized config must parse");
         let dns = cfg.dns.expect("dns section preserved");
         assert_eq!(dns.upstreams, vec!["9.9.9.9:53".to_string()]);
@@ -2140,7 +2164,7 @@ app:
         let out = customize_default_config(
             Some("[::]:8443"),
             Some("[::]:5353"),
-            Some("[2001:4860:4860::8888]:53"),
+            &up(&["[2001:4860:4860::8888]:53"]),
             None,
         );
         let cfg: Config = serde_yaml_ng::from_str(&out).expect("customized config must parse");
@@ -2154,8 +2178,12 @@ app:
     fn test_customize_default_config_preserves_comments() {
         // Pick a recognizable comment fragment from each top-level section and
         // confirm overrides don't accidentally strip it.
-        let out =
-            customize_default_config(Some("[::]:8080"), Some("[::]:53"), Some("9.9.9.9:53"), None);
+        let out = customize_default_config(
+            Some("[::]:8080"),
+            Some("[::]:53"),
+            &up(&["9.9.9.9:53"]),
+            None,
+        );
         assert!(out.contains("# ---- access control & SSRF protection ----"));
         assert!(out.contains("# Bind address."));
         assert!(out.contains("# Single upstream (kept for backward compatibility"));
@@ -2169,7 +2197,7 @@ app:
             entries: &entries,
             annotation: Some("Set by `bunker --init lan` from interface eth0."),
         };
-        let out = customize_default_config(None, None, None, Some(&override_));
+        let out = customize_default_config(None, None, &[], Some(&override_));
         let cfg: Config = serde_yaml_ng::from_str(&out).expect("customized config must parse");
         assert_eq!(
             cfg.proxy.security.allowed_source_ips,
@@ -2196,7 +2224,7 @@ app:
             entries: &entries,
             annotation: None,
         };
-        let out = customize_default_config(None, None, None, Some(&override_));
+        let out = customize_default_config(None, None, &[], Some(&override_));
         let cfg: Config = serde_yaml_ng::from_str(&out).expect("customized config must parse");
         assert_eq!(
             cfg.proxy.security.allowed_source_ips,
@@ -2214,7 +2242,7 @@ app:
         let out = customize_default_config(
             Some("192.168.5.42:8080"),
             Some("192.168.5.42:53"),
-            Some("9.9.9.9:53"),
+            &up(&["9.9.9.9:53"]),
             Some(&override_),
         );
         let cfg: Config = serde_yaml_ng::from_str(&out).expect("customized config must parse");
