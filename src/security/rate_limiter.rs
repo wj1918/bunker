@@ -383,15 +383,17 @@ mod tests {
     fn the_allowance_refills_over_the_window() {
         let mut config = test_config();
         config.max_requests = 10;
-        config.window_seconds = 1;
+        config.window_seconds = 10;
         let mut limiter = RateLimiter::new(config);
         let ip: IpAddr = "192.168.1.100".parse().unwrap();
         for _ in 0..10 {
             assert!(limiter.is_allowed(ip));
         }
         assert!(!limiter.is_allowed(ip));
-        // 10 per second: a token is back after a tenth of a second.
-        std::thread::sleep(Duration::from_millis(150));
+        // 10 per 10 seconds: a token comes back every second. Move the
+        // bucket's clock back 1.5 s rather than sleeping: a sleep can run
+        // long on a busy machine (it did on macOS CI) and refill two.
+        limiter.buckets.get_mut(&ip).unwrap().updated -= Duration::from_millis(1500);
         assert!(limiter.is_allowed(ip));
         assert!(!limiter.is_allowed(ip));
     }
