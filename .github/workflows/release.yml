@@ -51,10 +51,21 @@ jobs:
           fi
           echo "No existing release for $GITHUB_REF_NAME"
 
+  # The full CI (tests on Linux, Windows and macOS, clippy, fmt, audit) on
+  # the tagged commit. If any of it fails, nothing is built, signed or
+  # published.
+  ci:
+    name: CI
+    if: ${{ github.event_name == 'push' }}
+    needs: guard
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+
   build:
     name: Build Windows
     if: ${{ github.event_name == 'push' }}
-    needs: guard
+    needs: [guard, ci]
     runs-on: windows-latest
     permissions:
       contents: read

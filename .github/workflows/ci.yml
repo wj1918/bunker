@@ -3,6 +3,9 @@ name: CI
 on:
   push:
     branches: [main]
+  # The release workflow runs this whole workflow first and builds nothing
+  # unless every job here passes.
+  workflow_call:
 
 # Nothing here writes to the repository.
 permissions:
