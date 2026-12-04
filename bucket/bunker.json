@@ -1,5 +1,5 @@
 {
-  "version": "0.1.6",
+  "version": "0.1.7",
   "description": "A lightweight HTTP/HTTPS and DNS proxy",
   "homepage": "https://github.com/wj1918/bunker",
   "license": "Apache-2.0",
@@ -12,8 +12,8 @@
   ],
   "architecture": {
     "64bit": {
-      "url": "https://github.com/wj1918/bunker/releases/download/v0.1.6/bunker-v0.1.6-x86_64-pc-windows-msvc.zip",
-      "hash": "2964dffbe5b06af9beaebff0c0d98a3aea108cbb10d7f08b567dd7983591fb52"
+      "url": "https://github.com/wj1918/bunker/releases/download/v0.1.7/bunker-v0.1.7-x86_64-pc-windows-msvc.zip",
+      "hash": "139824c3a7ab4ec1923fda1f7abd46d87ba52d141682df529c1e95904eda3e7e"
     }
   },
   "bin": "bunker.exe",
