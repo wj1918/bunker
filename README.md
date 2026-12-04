@@ -67,7 +67,7 @@ New-Item -ItemType Directory $dir -Force
 cd $dir
 
 # Download the latest release
-$VERSION = "v0.1.5"
+$VERSION = "v0.1.6"
 Invoke-WebRequest -Uri "https://github.com/wj1918/bunker/releases/download/$VERSION/bunker-$VERSION-x86_64-pc-windows-msvc.zip" -OutFile bunker.zip
 ```
 
