@@ -20,6 +20,10 @@ proxy:
   # false to keep clients' internal addresses from the sites they visit.
   forwarded_for: true
 
+  # Proxy worker threads (1-256). Left out = one per CPU. 2-4 is plenty for
+  # a home or small office and uses less memory.
+  # worker_threads: 4
+
   # ---- access control & SSRF protection ----
   security:
     # Block CONNECT to private/internal IPs (127.x, 10.x, 172.16-31.x, 192.168.x, 169.254.x)

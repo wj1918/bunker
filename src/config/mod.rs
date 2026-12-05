@@ -211,6 +211,14 @@ impl Config {
                 .parse::<std::net::SocketAddr>()
                 .map_err(|_| format!("proxy.listen {:?} is not ip:port", self.proxy.listen))?;
         }
+        if let Some(n) = self.proxy.worker_threads {
+            if !(1..=WORKER_THREADS_LIMIT).contains(&n) {
+                return Err(format!(
+                    "proxy.worker_threads {n} must be from 1 to {WORKER_THREADS_LIMIT}; \
+                     leave it out for one per CPU"
+                ));
+            }
+        }
         for entry in &self.proxy.security.allowed_source_ips {
             check_allowlist_entry(entry)?;
         }
@@ -402,6 +410,11 @@ pub struct ProxyConfig {
     /// `X-Forwarded-For` is never passed on. Engine path only.
     #[serde(default = "default_forwarded_for")]
     pub forwarded_for: bool,
+    /// Proxy worker threads. Left out = one per CPU. A home or small-office
+    /// proxy needs few, and each one costs a thread and a runtime whether it
+    /// is busy or not.
+    #[serde(default)]
+    pub worker_threads: Option<usize>,
     /// Accepted so existing config files keep loading; it no longer selects
     /// anything. `false` used to switch to an older proxy implementation,
     /// which has been removed — it now only produces a startup warning.
@@ -439,8 +452,24 @@ impl Default for ProxyConfig {
             tcp_keepalive: TcpKeepaliveConfig::default(),
             preserve_header_case: default_preserve_header_case(),
             forwarded_for: default_forwarded_for(),
+            worker_threads: None,
             engine: default_engine(),
         }
+    }
+}
+
+/// The most `worker_threads` may ask for.
+pub const WORKER_THREADS_LIMIT: usize = 256;
+
+impl ProxyConfig {
+    /// The number of proxy worker threads to start: `worker_threads` when
+    /// set, else one per CPU (4 if the CPU count cannot be read).
+    pub fn effective_worker_threads(&self) -> usize {
+        self.worker_threads.unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+        })
     }
 }
 
@@ -2355,6 +2384,27 @@ app:
             .anchor_to_config_file(&config_file)
             .is_ok());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn worker_threads_defaults_to_one_per_cpu_and_is_bounded() {
+        let unset = config_from("proxy:\n  listen: \"127.0.0.1:8080\"\n");
+        assert_eq!(unset.proxy.worker_threads, None);
+        let cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        assert_eq!(unset.proxy.effective_worker_threads(), cpus);
+
+        let set = config_from("proxy:\n  worker_threads: 2\n");
+        assert_eq!(set.proxy.effective_worker_threads(), 2);
+        assert!(set.validate().is_ok());
+
+        for bad in [0, WORKER_THREADS_LIMIT + 1] {
+            let err = config_from(&format!("proxy:\n  worker_threads: {bad}\n"))
+                .validate()
+                .unwrap_err();
+            assert!(err.contains("proxy.worker_threads"), "{err}");
+        }
     }
 
     /// Regression: zeros were accepted. `max_requests: 0` refused every

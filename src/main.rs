@@ -39,7 +39,10 @@ use platform::windows_firewall::{self, Action as FirewallAction};
 #[cfg(windows)]
 use platform::windows_tray::{hide_window, setup_tray, show_window, TrayMessage};
 
-#[tokio::main]
+// Two workers: this runtime carries the DNS server and housekeeping, not
+// proxy traffic, which runs on the proxy's own worker threads. The default
+// (one per CPU) added a second full set of idle threads.
+#[tokio::main(worker_threads = 2)]
 async fn main() {
     // Print a startup error in its readable (Display) form. Returning it from
     // main would print its Debug form instead: a quoted string with literal
@@ -558,9 +561,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     } else {
         "tokio"
     };
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4);
+    let threads = config.proxy.effective_worker_threads();
     let pool = &config.proxy.connection_pool;
     let sec = &config.proxy.security;
     let engine_cfg = Arc::new(proxy::engine::EngineConfig {

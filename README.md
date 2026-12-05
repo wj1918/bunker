@@ -149,6 +149,9 @@ proxy:
   # Adds "X-Forwarded-For: <client address>" to forwarded HTTP requests.
   # Set to false to keep clients' LAN addresses from the sites they visit.
   forwarded_for: true
+  # Proxy worker threads (1-256). Left out = one per CPU. 2-4 is plenty
+  # for a home or small office and uses less memory.
+  # worker_threads: 4
 
   security:
     block_private_ips: true
