@@ -2084,19 +2084,34 @@ mod tests {
         assert_eq!(rcode_of(&reply), ResponseCode::NxDomain);
     }
 
+    /// The real OS-resolver path, end to end, for a name that cannot exist
+    /// (RFC 2606 reserves .invalid). What the machine's resolver says depends
+    /// on its network: with a reachable DNS server it is "no such name"
+    /// (NXDOMAIN); offline, Windows cannot get an answer within the lookup
+    /// time limit, and that is SERVFAIL by design. Either way it must be a
+    /// reply, with no address in it. Which error means which reply is tested
+    /// without a network in `os_handler_answers_servfail_when_a_lookup_fails`
+    /// and `os::tests::only_a_definite_not_found_is_nxdomain`.
+    ///
+    /// Regression: this asserted NXDOMAIN only, and failed on a PC with no
+    /// network.
     #[tokio::test]
-    async fn os_handler_nxdomain_for_invalid() {
-        // RFC 2606 reserves .invalid for guaranteed non-resolution.
+    async fn os_handler_answers_an_invalid_name_with_no_address() {
         let query = build_dns_query("nope.invalid", RecordType::A, 0x4002);
         let cache = Arc::new(Mutex::new(DnsCache::new(test_cache_config())));
         let security = test_security_config();
         let client: SocketAddr = "127.0.0.1:1234".parse().unwrap();
 
         let result = handle_dns_query_os(&query, client, &security, cache, 60, false).await;
-        assert!(result.is_ok(), "should return NXDOMAIN response, not error");
+        assert!(result.is_ok(), "should return a DNS reply, not an error");
         let resp_bytes = result.unwrap();
         let resp = DnsResponse::parse(&resp_bytes).unwrap();
-        assert_eq!(resp.response_code(), ResponseCode::NxDomain);
+        let rcode = resp.response_code();
+        assert!(
+            matches!(rcode, ResponseCode::NxDomain | ResponseCode::ServFail),
+            "expected NXDOMAIN (resolver reachable) or SERVFAIL (no network), got {rcode:?}"
+        );
+        assert!(crate::dns::wire::extract_ips(&resp_bytes, RecordType::A).is_empty());
     }
 
     #[tokio::test]
