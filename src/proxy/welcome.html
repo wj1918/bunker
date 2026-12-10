@@ -1,0 +1,351 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Bunker proxy setup</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --bg: #f6f6f3; --fg: #1c1c1a; --muted: #5d5d57; --card: #ffffff; --line: #dcdbd4;
+  --accent: #2c5a86; --on-accent: #ffffff; --ok: #24723a; --bad: #b3261e; --code: #efeee8;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #161615; --fg: #ebeae4; --muted: #a4a39b; --card: #1f1f1d; --line: #383833;
+    --accent: #8fb6de; --on-accent: #111111; --ok: #7fc78f; --bad: #f2948c; --code: #292926;
+  }
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; background: var(--bg); color: var(--fg); }
+body { font: 15px/1.55 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+main { max-width: 860px; margin: 0 auto; padding: 24px 16px 48px; }
+h1 { font-size: 1.55rem; margin: 0 0 4px; }
+h2 { font-size: 1.15rem; margin: 28px 0 8px; }
+h3 { font-size: 0.98rem; margin: 20px 0 6px; }
+p { margin: 6px 0; }
+ol, ul { margin: 6px 0; padding-left: 22px; }
+[hidden] { display: none !important; }
+.muted { color: var(--muted); }
+.ok { color: var(--ok); }
+.bad { color: var(--bad); }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 12px 16px; margin: 14px 0; }
+.card h2 { margin-top: 4px; }
+code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; }
+p code, li code { background: var(--code); padding: 1px 4px; border-radius: 4px; overflow-wrap: anywhere; }
+.snip { position: relative; margin: 6px 0 12px; }
+.snip pre { margin: 0; padding: 10px 76px 10px 12px; background: var(--code); border: 1px solid var(--line); border-radius: 6px; overflow-x: auto; white-space: pre; }
+.snip button { position: absolute; top: 6px; right: 6px; }
+button { font: inherit; font-size: 13px; padding: 3px 10px; border-radius: 5px; border: 1px solid var(--line); background: var(--card); color: var(--fg); cursor: pointer; }
+button:hover { border-color: var(--accent); }
+button:disabled { opacity: 0.6; cursor: default; }
+.tabs { display: flex; flex-wrap: wrap; gap: 4px; border-bottom: 1px solid var(--line); margin: 10px 0 0; }
+.tabs button { border-radius: 6px 6px 0 0; border-bottom: none; padding: 5px 14px; font-size: 14px; }
+.tabs button[aria-selected="true"] { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+.js .panel { display: none; }
+.js .panel.active { display: block; }
+.js .panel > h2.os-name { display: none; }
+footer { margin-top: 36px; font-size: 13px; }
+</style>
+</head>
+<body data-os="{{OS}}">
+<main>
+<h1>Bunker proxy</h1>
+<p class="muted">Settings for this device, with this Bunker's own address: <code>{{PROXY_URL}}</code></p>
+
+<div class="card">
+  <p>You are connected as <strong>{{CLIENT_IP}}</strong>, allowed.</p>
+  <p id="proxied" {{SHOW_IF_PROXIED}} class="ok">This browser already uses the proxy. Other programs on this device may still need the settings below.</p>
+  <p id="direct" {{SHOW_IF_DIRECT}}>This browser does not use the proxy yet: it opened this page directly. The settings for your system are below.</p>
+</div>
+
+<div class="card">
+  <h2>Check</h2>
+  <p>Can Bunker reach the internet? <button id="check-button" type="button" hidden>Run the check</button></p>
+  <p id="check-out" class="muted">Bunker connects to {{CHECK_TARGET}} the way it would for you, and says what happened.</p>
+  <noscript><p>Open <a href="/check">/check</a> to run it.</p></noscript>
+  <div {{SHOW_IF_DNS}}>
+    <p>Does this device use Bunker's DNS server? <span id="dns-out" class="muted">Testing needs JavaScript.</span></p>
+  </div>
+</div>
+
+<h2>Set up this device</h2>
+<p class="muted">Pick your system. Each box has a copy button.</p>
+<div class="tabs" id="tabs" role="tablist" hidden>
+  <button type="button" role="tab" data-tab="windows">Windows</button>
+  <button type="button" role="tab" data-tab="macos">macOS</button>
+  <button type="button" role="tab" data-tab="linux">Linux</button>
+  <button type="button" role="tab" data-tab="android">Android</button>
+  <button type="button" role="tab" data-tab="ios">iOS</button>
+</div>
+
+<section class="panel" data-panel="windows">
+  <h2 class="os-name">Windows</h2>
+  <h3>Browsers and most apps</h3>
+  <ol>
+    <li>Open Settings &gt; Network &amp; internet &gt; Proxy.</li>
+    <li>Next to "Use a proxy server", select Set up. Turn it on, and enter address <code>{{PROXY_IP}}</code> and port <code>{{PROXY_PORT}}</code>. Save.</li>
+  </ol>
+  <p>Or, under "Use setup script", enter this script address:</p>
+  <div class="snip"><pre>{{PAC_URL}}</pre></div>
+
+  <h3>PowerShell, this window</h3>
+  <div class="snip"><pre>$env:HTTP_PROXY = "{{PROXY_URL}}"; $env:HTTPS_PROXY = "{{PROXY_URL}}"; $env:NO_PROXY = "localhost,127.0.0.1"</pre></div>
+  <h3>Every new terminal (your account)</h3>
+  <div class="snip"><pre>setx HTTP_PROXY {{PROXY_URL}}
+setx HTTPS_PROXY {{PROXY_URL}}
+setx NO_PROXY localhost,127.0.0.1</pre></div>
+  <h3>Windows services and winget (as administrator)</h3>
+  <div class="snip"><pre>netsh winhttp set proxy proxy-server="{{PROXY_HOST_PORT}}" bypass-list="&lt;local&gt;"</pre></div>
+  <h3>Docker Desktop</h3>
+  <p>Settings &gt; Resources &gt; Proxies: turn on manual configuration and enter <code>{{PROXY_URL}}</code> for both HTTP and HTTPS.</p>
+  <div {{SHOW_IF_DNS}}>
+    <h3>DNS (as administrator)</h3>
+    <p>Find your connection's name with <code>Get-NetAdapter</code>, then:</p>
+    <div class="snip"><pre>Set-DnsClientServerAddress -InterfaceAlias "Wi-Fi" -ServerAddresses {{DNS_IP}}</pre></div>
+  </div>
+  <h3>Check your terminal's proxy settings</h3>
+  <div class="snip"><pre>Get-ChildItem env: | Where-Object Name -match '_proxy$'</pre></div>
+  <p class="muted">In cmd.exe: <code>set | findstr /i _proxy</code></p>
+</section>
+
+<section class="panel" data-panel="macos">
+  <h2 class="os-name">macOS</h2>
+  <h3>Browsers and most apps</h3>
+  <ol>
+    <li>Open System Settings &gt; Network, select your connection, then Details &gt; Proxies.</li>
+    <li>Turn on "Web proxy (HTTP)" and "Secure web proxy (HTTPS)". For each, enter server <code>{{PROXY_IP}}</code> and port <code>{{PROXY_PORT}}</code>. Select OK.</li>
+  </ol>
+  <p>Or turn on "Automatic proxy configuration" with this URL:</p>
+  <div class="snip"><pre>{{PAC_URL}}</pre></div>
+  <p>The same from Terminal (for Wi-Fi):</p>
+  <div class="snip"><pre>networksetup -setwebproxy "Wi-Fi" {{PROXY_IP}} {{PROXY_PORT}}
+networksetup -setsecurewebproxy "Wi-Fi" {{PROXY_IP}} {{PROXY_PORT}}</pre></div>
+  <h3>Terminal (add to ~/.zshrc for every new terminal)</h3>
+  <div class="snip"><pre>export http_proxy={{PROXY_URL}} https_proxy={{PROXY_URL}} HTTP_PROXY={{PROXY_URL}} HTTPS_PROXY={{PROXY_URL}} no_proxy=localhost,127.0.0.1</pre></div>
+  <h3>Docker Desktop</h3>
+  <p>Settings &gt; Resources &gt; Proxies: turn on manual configuration and enter <code>{{PROXY_URL}}</code> for both HTTP and HTTPS.</p>
+  <div {{SHOW_IF_DNS}}>
+    <h3>DNS</h3>
+    <div class="snip"><pre>sudo networksetup -setdnsservers "Wi-Fi" {{DNS_IP}}</pre></div>
+  </div>
+  <h3>Check your terminal's proxy settings</h3>
+  <div class="snip"><pre>env | grep -i '_proxy=' || echo "No proxy variables set"</pre></div>
+</section>
+
+<section class="panel" data-panel="linux">
+  <h2 class="os-name">Linux</h2>
+  <h3>Terminal (add to ~/.bashrc for every new terminal)</h3>
+  <div class="snip"><pre>export http_proxy={{PROXY_URL}} https_proxy={{PROXY_URL}} HTTP_PROXY={{PROXY_URL}} HTTPS_PROXY={{PROXY_URL}} no_proxy=localhost,127.0.0.1</pre></div>
+  <h3>Desktop (GNOME)</h3>
+  <div class="snip"><pre>gsettings set org.gnome.system.proxy mode 'manual'
+gsettings set org.gnome.system.proxy.http host '{{PROXY_IP}}'
+gsettings set org.gnome.system.proxy.http port {{PROXY_PORT}}
+gsettings set org.gnome.system.proxy.https host '{{PROXY_IP}}'
+gsettings set org.gnome.system.proxy.https port {{PROXY_PORT}}</pre></div>
+  <p class="muted">Or use the setup script <code>{{PAC_URL}}</code> under Settings &gt; Network &gt; Proxy &gt; Automatic.</p>
+  <h3>apt</h3>
+  <div class="snip"><pre>echo 'Acquire::http::Proxy "{{PROXY_URL}}"; Acquire::https::Proxy "{{PROXY_URL}}";' | sudo tee /etc/apt/apt.conf.d/95bunker-proxy</pre></div>
+  <h3>Docker: image pulls (the daemon)</h3>
+  <div class="snip"><pre>sudo mkdir -p /etc/systemd/system/docker.service.d
+printf '[Service]\nEnvironment="HTTP_PROXY={{PROXY_URL}}" "HTTPS_PROXY={{PROXY_URL}}" "NO_PROXY=localhost,127.0.0.1"\n' | sudo tee /etc/systemd/system/docker.service.d/http-proxy.conf
+sudo systemctl daemon-reload &amp;&amp; sudo systemctl restart docker</pre></div>
+  <h3>Docker: builds and containers (~/.docker/config.json)</h3>
+  <div class="snip"><pre>{ "proxies": { "default": { "httpProxy": "{{PROXY_URL}}", "httpsProxy": "{{PROXY_URL}}", "noProxy": "localhost,127.0.0.1" } } }</pre></div>
+  <div {{SHOW_IF_DNS}}>
+    <h3>DNS (systemd-resolved)</h3>
+    <div class="snip"><pre>sudo mkdir -p /etc/systemd/resolved.conf.d
+printf '[Resolve]\nDNS={{DNS_IP}}\nDomains=~.\n' | sudo tee /etc/systemd/resolved.conf.d/bunker.conf
+sudo systemctl restart systemd-resolved</pre></div>
+    <p class="muted">Without systemd-resolved: put <code>nameserver {{DNS_IP}}</code> in /etc/resolv.conf.</p>
+  </div>
+  <h3>Check your terminal's proxy settings</h3>
+  <div class="snip"><pre>env | grep -i '_proxy=' || echo "No proxy variables set"</pre></div>
+</section>
+
+<section class="panel" data-panel="android">
+  <h2 class="os-name">Android</h2>
+  <ol>
+    <li>Open Settings &gt; Network &amp; internet &gt; Internet (or Wi-Fi), and tap the gear next to your network.</li>
+    <li>Tap Edit (the pencil), then Advanced options.</li>
+    <li>Set Proxy to Manual: hostname <code>{{PROXY_IP}}</code>, port <code>{{PROXY_PORT}}</code>. Save.</li>
+  </ol>
+  <p>Or set Proxy to "Proxy Auto-Config" with this URL:</p>
+  <div class="snip"><pre>{{PAC_URL}}</pre></div>
+  <p class="muted">The browser and most apps follow this setting; some apps ignore it.</p>
+  <div {{SHOW_IF_DNS}}>
+    <h3>DNS</h3>
+    <p>On the same screen, set IP settings to Static and DNS 1 to <code>{{DNS_IP}}</code>. Private DNS (Settings &gt; Network &amp; internet) must be Off or Automatic.</p>
+  </div>
+</section>
+
+<section class="panel" data-panel="ios">
+  <h2 class="os-name">iOS and iPadOS</h2>
+  <ol>
+    <li>Open Settings &gt; Wi-Fi, and tap the (i) next to your network.</li>
+    <li>Tap Configure Proxy &gt; Manual. Enter server <code>{{PROXY_IP}}</code> and port <code>{{PROXY_PORT}}</code>. Save.</li>
+  </ol>
+  <p>Or choose Automatic with this URL:</p>
+  <div class="snip"><pre>{{PAC_URL}}</pre></div>
+  <div {{SHOW_IF_DNS}}>
+    <h3>DNS</h3>
+    <p>On the same screen, tap Configure DNS &gt; Manual, add the server <code>{{DNS_IP}}</code>, and delete the others.</p>
+  </div>
+</section>
+
+<h2>Developer tools</h2>
+<p class="muted">The same on every system. Most tools also follow the proxy variables above.</p>
+<h3>git</h3>
+<div class="snip"><pre>git config --global http.proxy {{PROXY_URL}}</pre></div>
+<h3>npm</h3>
+<div class="snip"><pre>npm config set proxy {{PROXY_URL}}
+npm config set https-proxy {{PROXY_URL}}</pre></div>
+<h3>pip</h3>
+<div class="snip"><pre>pip config set global.proxy {{PROXY_URL}}</pre></div>
+<h3>curl</h3>
+<div class="snip"><pre>curl -x {{PROXY_URL}} -I https://{{CHECK_HOST}}/</pre></div>
+<p class="muted">apt and Docker are under Linux; Docker Desktop under Windows and macOS.</p>
+
+<section id="dns" {{SHOW_IF_DNS}}>
+  <h2>DNS server</h2>
+  <p>Bunker's DNS server: <code>{{DNS_IP}}</code>, port <code>{{DNS_PORT}}</code>.</p>
+  <p id="dns-port" {{SHOW_IF_DNS_PORT_NOT_53}} class="bad">This DNS server is not on port 53, and most systems can only use port 53. The system settings above will not work with it; programs that let you choose the port can.</p>
+  <p>Test it from a terminal:</p>
+  <div class="snip"><pre>nslookup -port={{DNS_PORT}} {{CHECK_HOST}} {{DNS_IP}}</pre></div>
+</section>
+
+<footer class="muted">
+  <p>Served by Bunker. This page shows only Bunker's address and ports and your own address, and changes nothing.</p>
+</footer>
+</main>
+
+<script type="application/json" id="bunker-config">{{CONFIG_JSON}}</script>
+<script>
+(function () {
+  "use strict";
+  var config = {};
+  try {
+    config = JSON.parse(document.getElementById("bunker-config").textContent);
+  } catch (e) { /* the page works without it */ }
+
+  function say(el, text, tone) {
+    el.textContent = text;
+    el.className = tone || "";
+  }
+
+  // Tabs: open the one for the visitor's system.
+  document.documentElement.className = "js";
+  var tabs = document.getElementById("tabs");
+  var buttons = tabs.querySelectorAll("button[data-tab]");
+  var panels = document.querySelectorAll(".panel");
+  function show(os) {
+    for (var i = 0; i < buttons.length; i++) {
+      var on = buttons[i].getAttribute("data-tab") === os;
+      buttons[i].setAttribute("aria-selected", on ? "true" : "false");
+    }
+    for (var j = 0; j < panels.length; j++) {
+      panels[j].classList.toggle("active", panels[j].getAttribute("data-panel") === os);
+    }
+  }
+  for (var b = 0; b < buttons.length; b++) {
+    buttons[b].addEventListener("click", function () { show(this.getAttribute("data-tab")); });
+  }
+  tabs.hidden = false;
+  show(document.body.getAttribute("data-os") || "windows");
+
+  // Copy buttons. The clipboard API needs HTTPS or localhost, so a plain
+  // http:// page on the network falls back to the older copy command.
+  function fallbackCopy(text) {
+    var area = document.createElement("textarea");
+    area.value = text;
+    area.setAttribute("readonly", "");
+    area.style.position = "fixed";
+    area.style.opacity = "0";
+    document.body.appendChild(area);
+    area.select();
+    var done = false;
+    try { done = document.execCommand("copy"); } catch (e) { done = false; }
+    document.body.removeChild(area);
+    return done;
+  }
+  function copy(text) {
+    if (navigator.clipboard && window.isSecureContext) {
+      return navigator.clipboard.writeText(text).then(
+        function () { return true; },
+        function () { return fallbackCopy(text); });
+    }
+    return Promise.resolve(fallbackCopy(text));
+  }
+  var snips = document.querySelectorAll(".snip");
+  for (var s = 0; s < snips.length; s++) {
+    (function (snip) {
+      var pre = snip.querySelector("pre");
+      var button = document.createElement("button");
+      button.type = "button";
+      button.textContent = "Copy";
+      button.addEventListener("click", function () {
+        copy(pre.textContent).then(function (done) {
+          button.textContent = done ? "Copied" : "Select and copy";
+          setTimeout(function () { button.textContent = "Copy"; }, 1500);
+        });
+      });
+      snip.appendChild(button);
+    })(snips[s]);
+  }
+
+  // The outbound check, on request.
+  var checkButton = document.getElementById("check-button");
+  var checkOut = document.getElementById("check-out");
+  checkButton.hidden = false;
+  checkButton.addEventListener("click", function () {
+    checkButton.disabled = true;
+    say(checkOut, "Checking…", "muted");
+    fetch("/check", { cache: "no-store" })
+      .then(function (r) { return r.json(); })
+      .then(function (result) {
+        say(checkOut, String(result.message), result.ok === true ? "ok" : "bad");
+      }, function () {
+        say(checkOut, "No answer from Bunker.", "bad");
+      })
+      .then(function () { checkButton.disabled = false; });
+  });
+
+  // DNS check: load an image from a random name only Bunker's DNS server
+  // answers. If it loads, this device looks names up through Bunker.
+  var dnsOut = document.getElementById("dns-out");
+  if (config.proxied) {
+    say(dnsOut, "Not tested: this browser uses the proxy, which looks up names for it. Test other programs with the nslookup command below.", "muted");
+  } else if (!config.dnsCheck) {
+    say(dnsOut, "Can't be tested from this address. Use the nslookup command below.", "muted");
+  } else {
+    var bytes = new Uint8Array(6);
+    if (window.crypto && window.crypto.getRandomValues) {
+      window.crypto.getRandomValues(bytes);
+    } else {
+      for (var k = 0; k < bytes.length; k++) { bytes[k] = Math.floor(Math.random() * 256); }
+    }
+    var label = "";
+    for (var n = 0; n < bytes.length; n++) { label += (bytes[n] + 256).toString(16).slice(1); }
+    var finished = false;
+    var finish = function (passed) {
+      if (finished) { return; }
+      finished = true;
+      clearTimeout(timer);
+      if (passed) {
+        say(dnsOut, "Yes, it does.", "ok");
+      } else {
+        say(dnsOut, "No. This device (or this browser's own secure DNS) uses another DNS server. See the DNS settings for your system.", "bad");
+      }
+    };
+    var timer = setTimeout(function () { finish(false); }, 6000);
+    var image = new Image();
+    image.onload = function () { finish(true); };
+    image.onerror = function () { finish(false); };
+    say(dnsOut, "Testing…", "muted");
+    image.src = "http://" + label + "." + config.dnsCheck + "/dns-check.gif";
+  }
+})();
+</script>
+</body>
+</html>

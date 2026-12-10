@@ -9,6 +9,7 @@ A lightweight HTTP/HTTPS forward proxy with built-in DNS server, written in Rust
 - **HTTP Forward Proxy** - Proxy HTTP requests with connection pooling
 - **HTTPS Tunneling** - Transparent CONNECT tunneling for HTTPS/SSH/TLS traffic
 - **DNS Server** - Optional DNS forwarding with caching and failover
+- **Client Setup Page** - Clients open the proxy's address in a browser and get their own setup instructions
 - **Lightweight** - Single binary, minimal resource usage
 - **Secure** - SSRF protection, rate limiting, IP allowlists
 - **Windows Optimized** - System tray icon, auto-start support, manages its own firewall rules
@@ -152,6 +153,9 @@ proxy:
   # Proxy worker threads (1-256). Left out = one per CPU. 2-4 is plenty
   # for a home or small office and uses less memory.
   # worker_threads: 4
+  # Setup page at http://<listen address>/ for allowed clients (see
+  # "Client Setup: the Welcome Page"). false = off.
+  welcome_page: true
 
   security:
     block_private_ips: true
@@ -370,6 +374,19 @@ nslookup google.com 192.168.1.1
 ```
 
 ---
+
+## Client Setup: the Welcome Page
+
+On each client, open the proxy's address in a browser, for example `http://192.168.1.1:8080/`. Bunker answers with setup instructions for that client, built from the running config:
+
+- **Status:** the address the client connects from, and whether this browser already uses the proxy.
+- **Settings for its system,** opened on the right tab (Windows, macOS, Linux, Android, iOS): system proxy, environment variables, git, npm, pip, apt, Docker and curl, each with a copy button, and Bunker's DNS server if DNS is on.
+- **A check:** one click and Bunker connects to `example.com:443` the way it would for the client, and says whether that worked and why not.
+- **A DNS check** (DNS on only): the page looks up a test name that only Bunker's DNS server answers (`<random>.<address>.bunker-check`), and says whether this device uses Bunker's DNS.
+
+`http://<address>:<port>/proxy.pac` is a proxy auto-config file for "Use setup script" (Windows) or "Automatic proxy configuration" (macOS, iOS, Android).
+
+The page is served on the proxy port itself, so it needs no new port or firewall rule, and only clients in `allowed_source_ips` (within the rate limit) see it. It is one static page built into Bunker: it loads nothing from the internet, changes nothing, and shows only Bunker's address and ports and the client's own address. Set `proxy.welcome_page: false` to turn it off; requests to Bunker's own address are then refused as before. Proxy traffic, including CONNECT, is not affected either way.
 
 ## Linux Client Setup
 

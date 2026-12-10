@@ -710,6 +710,30 @@ async fn send_or_servfail(
     }
 }
 
+/// The answer to the welcome page's DNS check, if `name` is a check name
+/// (`<random>.<address>.bunker-check`): this machine's address the name
+/// carries, or no such name. Answered here and never forwarded, so it passes
+/// only for clients that use this server. `None` for every other name.
+fn dns_check_reply(
+    query_buf: &[u8],
+    name: &str,
+    qtype: RecordType,
+    client: SocketAddr,
+) -> Option<Vec<u8>> {
+    use crate::proxy::welcome::{dns_check_answer, DNS_CHECK_TTL};
+    match dns_check_answer(name, client.ip())? {
+        // An A question about an IPv6 address (or the reverse), or another
+        // type, gets an empty answer: the name exists, with no such record.
+        Some(ip) => Some(builder::build_response_with_ips(
+            query_buf,
+            &[ip],
+            qtype,
+            DNS_CHECK_TTL,
+        )),
+        None => create_dns_error_response(query_buf, ResponseCode::NxDomain),
+    }
+}
+
 /// Handle a DNS query with caching, validation, and failover.
 /// Made public for testing with mock resolvers.
 #[allow(clippy::too_many_arguments)]
@@ -770,6 +794,10 @@ pub async fn handle_dns_query<R: DnsResolver>(
         }
         return create_dns_error_response(query_buf, rcode)
             .ok_or_else(|| "Failed to create error response".into());
+    }
+
+    if let Some(reply) = dns_check_reply(query_buf, &query_name, query_type, client) {
+        return Ok(reply);
     }
 
     // Check cache first. A question in an unusual form (a compression
@@ -992,6 +1020,10 @@ where
         }
         return create_dns_error_response(query_buf, rcode)
             .ok_or_else(|| "Failed to create error response".into());
+    }
+
+    if let Some(reply) = dns_check_reply(query_buf, &query_name, query_type, client) {
+        return Ok(reply);
     }
 
     // Only A and AAAA are answerable by getaddrinfo. Everything else gets
@@ -1997,6 +2029,73 @@ mod tests {
         .await;
 
         assert!(result.is_err());
+    }
+
+    /// The welcome page's DNS check names are answered by this server in
+    /// both modes, and never sent upstream.
+    #[tokio::test]
+    async fn dns_check_names_are_answered_here() {
+        let cache = || Arc::new(Mutex::new(DnsCache::new(test_cache_config())));
+        let local: SocketAddr = "127.0.0.1:5353".parse().unwrap();
+        let resolver = MockDnsResolver::always_fail();
+        let upstreams: Vec<SocketAddr> = vec!["192.0.2.53:53".parse().unwrap()];
+        let ask = |name: &str, qtype| build_dns_query(name, qtype, 0x5150);
+
+        let query = ask("r4nd0m.127-0-0-1.bunker-check", RecordType::A);
+        let reply = handle_dns_query(
+            &resolver,
+            &query,
+            local,
+            &upstreams,
+            &test_security_config(),
+            cache(),
+            &test_failover_config(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(rcode_of(&reply), ResponseCode::NoError);
+        assert_eq!(
+            extract_ips(&reply, RecordType::A),
+            vec!["127.0.0.1".parse::<IpAddr>().unwrap()]
+        );
+        assert_eq!(resolver.calls(), 0, "never forwarded");
+
+        // An address that is not this machine's: no such name.
+        let query = ask("r4nd0m.192-0-2-99.bunker-check", RecordType::A);
+        let reply = handle_dns_query(
+            &resolver,
+            &query,
+            local,
+            &upstreams,
+            &test_security_config(),
+            cache(),
+            &test_failover_config(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(rcode_of(&reply), ResponseCode::NxDomain);
+        assert_eq!(resolver.calls(), 0, "never forwarded");
+
+        // OS-resolver mode: the lookup is never made.
+        let query = ask("r4nd0m.0--1.bunker-check", RecordType::AAAA);
+        let reply = handle_dns_query_os_with(
+            &query,
+            local,
+            &test_security_config(),
+            cache(),
+            60,
+            false,
+            |_| async { panic!("a check name was looked up") },
+        )
+        .await
+        .unwrap();
+        assert_eq!(rcode_of(&reply), ResponseCode::NoError);
+        assert_eq!(
+            extract_ips(&reply, RecordType::AAAA),
+            vec!["::1".parse::<IpAddr>().unwrap()]
+        );
     }
 
     // ==================== handle_dns_query_os tests ====================

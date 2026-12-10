@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use bunker::config::{RateLimitConfig, SecurityConfig, TcpKeepaliveConfig};
 use bunker::dns::DnsClient;
 use bunker::proxy::engine::{run_forward, Backend, EngineConfig};
+use bunker::proxy::welcome::WelcomeConfig;
 
 const BIG: usize = 8 * 1024 * 1024;
 
@@ -181,6 +182,7 @@ struct Proxy {
     max_requests_per_conn: u32,
     upstream_read_timeout: Duration,
     forwarded_for: bool,
+    welcome_page: bool,
 }
 
 impl Default for Proxy {
@@ -191,6 +193,7 @@ impl Default for Proxy {
             max_requests_per_conn: 0,
             upstream_read_timeout: Duration::from_secs(10),
             forwarded_for: true,
+            welcome_page: true, // as shipped
         }
     }
 }
@@ -235,6 +238,10 @@ impl Proxy {
             max_connections_per_client: 0,
             max_connections_per_local_client: 0,
             log_requests: false,
+            welcome: self.welcome_page.then_some(WelcomeConfig {
+                listen: addr,
+                dns: None,
+            }),
         });
         // The engine serves until the process exits; the thread is left running.
         std::thread::spawn(move || run_forward(addr, cfg, 2, Backend::Tokio));
@@ -690,4 +697,144 @@ fn unreachable_origin_gets_a_502() {
         answer.starts_with("HTTP/1.1 502 Bad Gateway\r\n"),
         "{answer}"
     );
+}
+
+fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+    head.lines().find_map(|l| {
+        let (n, v) = l.split_once(':')?;
+        n.eq_ignore_ascii_case(name).then(|| v.trim())
+    })
+}
+
+/// The welcome page is served on the proxy's own port, to a browser that
+/// opens it directly and to one already set to use the proxy, with
+/// `block_private_ips` on or off; and normal proxying is unchanged.
+#[test]
+fn welcome_page_is_served_on_the_proxy_port() {
+    let origin = Origin::start();
+    for block_private_ips in [true, false] {
+        let proxy = Proxy {
+            block_private_ips,
+            ..Proxy::default()
+        }
+        .start();
+        let mut client = connect(proxy);
+        // Direct (origin form), then through the proxy (absolute form), on
+        // one keep-alive connection.
+        for (request, proxied) in [
+            (format!("GET / HTTP/1.1\r\nHost: {proxy}\r\n\r\n"), false),
+            (
+                format!("GET http://{proxy}/ HTTP/1.1\r\nHost: {proxy}\r\n\r\n"),
+                true,
+            ),
+        ] {
+            client.write_all(request.as_bytes()).unwrap();
+            let (head, body) = read_sized_response(&mut client);
+            assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+            assert_eq!(
+                header(&head, "content-type"),
+                Some("text/html; charset=utf-8")
+            );
+            assert_eq!(header(&head, "cache-control"), Some("no-store"));
+            assert_eq!(header(&head, "x-content-type-options"), Some("nosniff"));
+            let csp = header(&head, "content-security-policy").unwrap();
+            assert!(csp.starts_with("default-src 'none';"), "{csp}");
+            let page = String::from_utf8(body).unwrap();
+            assert!(page.contains("You are connected as <strong>127.0.0.1</strong>"));
+            assert!(page.contains(&format!("http://{proxy}/proxy.pac")));
+            assert!(
+                page.contains(&format!("\"proxied\":{proxied}")),
+                "proxied={proxied}"
+            );
+            assert!(!page.contains("{{"), "a placeholder was left unfilled");
+        }
+
+        client
+            .write_all(format!("GET /proxy.pac HTTP/1.1\r\nHost: {proxy}\r\n\r\n").as_bytes())
+            .unwrap();
+        let (head, body) = read_sized_response(&mut client);
+        assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+        assert_eq!(
+            header(&head, "content-type"),
+            Some("application/x-ns-proxy-autoconfig")
+        );
+        let pac = String::from_utf8(body).unwrap();
+        assert!(pac.contains(&format!("return \"PROXY {proxy}\";")), "{pac}");
+
+        // The check answers in JSON whether or not this machine is online.
+        client
+            .write_all(format!("GET /check HTTP/1.1\r\nHost: {proxy}\r\n\r\n").as_bytes())
+            .unwrap();
+        let (head, body) = read_sized_response(&mut client);
+        assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+        assert_eq!(header(&head, "content-type"), Some("application/json"));
+        assert!(body.starts_with(b"{\"ok\":"), "{body:?}");
+
+        // HEAD: the head only. Then other methods: 405.
+        client
+            .write_all(format!("HEAD / HTTP/1.1\r\nHost: {proxy}\r\n\r\n").as_bytes())
+            .unwrap();
+        let mut buf = Vec::new();
+        while find(&buf, b"\r\n\r\n").is_none() {
+            let mut chunk = [0u8; 4096];
+            let n = client.read(&mut chunk).unwrap();
+            assert!(n > 0, "closed before the HEAD response");
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        assert!(buf.starts_with(b"HTTP/1.1 200 OK\r\n"));
+        assert!(buf.ends_with(b"\r\n\r\n"), "HEAD has no body");
+        client
+            .write_all(
+                format!("POST / HTTP/1.1\r\nHost: {proxy}\r\nContent-Length: 2\r\n\r\nhi")
+                    .as_bytes(),
+            )
+            .unwrap();
+        let (head, _) = read_sized_response(&mut client);
+        assert!(head.starts_with("HTTP/1.1 405 "), "{head}");
+
+        // Proxying to anything else is as before, on the same connection.
+        // (The origin is on loopback, which blocking would refuse.)
+        if !block_private_ips {
+            client.write_all(get(&origin, "/ok").as_bytes()).unwrap();
+            let (head, body) = read_sized_response(&mut client);
+            assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+            assert_eq!(body, b"OK");
+        }
+    }
+}
+
+/// CONNECT to Bunker's own address stays refused, page or not.
+#[test]
+fn connect_to_bunker_itself_is_still_refused() {
+    let proxy = Proxy {
+        block_private_ips: true,
+        ..Proxy::default()
+    }
+    .start();
+    let mut client = connect(proxy);
+    client
+        .write_all(format!("CONNECT {proxy} HTTP/1.1\r\nHost: {proxy}\r\n\r\n").as_bytes())
+        .unwrap();
+    let answer = String::from_utf8_lossy(&read_to_close(&mut client)).into_owned();
+    assert!(answer.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{answer}");
+}
+
+/// `proxy.welcome_page: false`: requests to Bunker itself are refused as before.
+#[test]
+fn welcome_page_can_be_turned_off() {
+    let proxy = Proxy {
+        block_private_ips: true,
+        welcome_page: false,
+        ..Proxy::default()
+    }
+    .start();
+    for request in [
+        format!("GET / HTTP/1.1\r\nHost: {proxy}\r\n\r\n"),
+        format!("GET http://{proxy}/ HTTP/1.1\r\nHost: {proxy}\r\n\r\n"),
+    ] {
+        let mut client = connect(proxy);
+        client.write_all(request.as_bytes()).unwrap();
+        let answer = String::from_utf8_lossy(&read_to_close(&mut client)).into_owned();
+        assert!(answer.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{answer}");
+    }
 }

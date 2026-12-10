@@ -5,3 +5,4 @@ pub mod engine;
 pub mod forward;
 pub mod framing;
 pub mod request_log;
+pub mod welcome;
