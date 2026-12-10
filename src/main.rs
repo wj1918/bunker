@@ -9,6 +9,7 @@
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+mod cli;
 mod config;
 mod dns;
 mod error;
@@ -18,17 +19,21 @@ mod platform;
 mod proxy;
 mod security;
 
+use cli::report::{self, BindFailure, DnsState};
+use cli::{Cli, Command, InitMode, Parsed};
 use config::{customize_default_config, load_config, user_config_path, AllowlistOverride, Config};
 use dns::{bind_dns_socket, run_dns_server_on, DnsCache, DnsClient};
 use platform::net_discovery::{
     assume_slash_24, discover_all_lan_interfaces, discover_lan_interface, interface_for_ipv4,
+    lan_address, local_addresses,
 };
 
 use std::env;
 use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::Mutex;
-use tracing::{error, warn};
+use tracing::error;
 
 #[cfg(windows)]
 use std::sync::mpsc;
@@ -38,6 +43,8 @@ use platform::windows_firewall::{self, Action as FirewallAction};
 
 #[cfg(windows)]
 use platform::windows_tray::{hide_window, setup_tray, show_window, TrayMessage};
+
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 // Two workers: this runtime carries the DNS server and housekeeping, not
 // proxy traffic, which runs on the proxy's own worker threads. The default
@@ -49,240 +56,169 @@ async fn main() {
     // "\n"s, or a wrapper like `Error("...", line: 2, column: 3)`.
     if let Err(e) = run().await {
         eprintln!("Error: {e}");
+        // Into the log file too, when it is open by now.
+        logging::record_error(&e.to_string());
+        logging::shutdown();
         std::process::exit(1);
     }
 }
 
-async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+async fn run() -> Result<(), BoxError> {
     let args: Vec<String> = env::args().collect();
-
-    // Parse command line arguments.
-    //
-    // Runtime CLI surface is intentionally minimal: only `-c <path>`, `--help`,
-    // `--version`, and (on Windows) `--startup` / `--firewall`. Everything
-    // else (bind address, allowlist, DNS, tray) is configured via the YAML
-    // file. `--listen` / `--dns` / `--dns-upstream` are only valid in
-    // combination with `--init`, where they shape the generated file.
-    //
-    // `--startup` and `--firewall` are recorded here and run after the loop,
-    // so `-c <path>` applies to them wherever it appears on the line.
-    #[cfg(windows)]
-    let mut windows_command: Option<WindowsCommand> = None;
-    #[cfg(windows)]
-    let mut elevated_child = false;
-    #[cfg(windows)]
-    let mut expected_rules: Option<String> = None;
-    let mut config_path: Option<&str> = None;
-    let mut cli_listen_addr: Option<String> = None;
-    let mut cli_dns_addr: Option<String> = None;
-    // Repeatable: each `--dns-upstream` adds one entry to `dns.upstreams`.
-    let mut cli_dns_upstreams: Vec<String> = Vec::new();
-    let mut do_init = false;
-    let mut init_mode = InitMode::Loopback;
-
-    let value_of = |i: &mut usize| flag_value_or_exit(&args, i);
-
-    let mut i = 1;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--config" | "-c" => {
-                config_path = Some(value_of(&mut i));
-            }
-            "--listen" => {
-                cli_listen_addr = Some(value_of(&mut i).to_string());
-            }
-            "--dns" => {
-                cli_dns_addr = Some(value_of(&mut i).to_string());
-            }
-            "--dns-upstream" => {
-                cli_dns_upstreams.push(value_of(&mut i).to_string());
-            }
-            "-h" | "--help" => {
-                // After `--startup` or `--firewall`, help is about that command.
-                #[cfg(windows)]
-                match windows_command {
-                    Some(WindowsCommand::Startup(_)) => print_startup_help(),
-                    Some(WindowsCommand::Firewall(_)) => print_firewall_help(),
-                    None => print_usage(),
-                }
-                #[cfg(not(windows))]
-                print_usage();
-                return Ok(());
-            }
-            "-V" | "--version" => {
-                println!("bunker {}", env!("CARGO_PKG_VERSION"));
-                return Ok(());
-            }
-            "--init" => {
-                do_init = true;
-                // Optional next-token mode: `loopback`, `lan`, or `custom`.
-                // If the next token isn't one of those exact words we leave
-                // it alone — the parser has no other positional slot now,
-                // so a bad value will fall through to `Unknown argument`.
-                if let Some(next) = args.get(i + 1) {
-                    if let Some(mode) = InitMode::parse(next) {
-                        init_mode = mode;
-                        i += 1;
-                    }
-                }
-            }
-            #[cfg(windows)]
-            flag @ ("--startup" | "--firewall") => {
-                i += 1;
-                if matches!(args.get(i).map(String::as_str), Some("-h" | "--help")) {
-                    if flag == "--startup" {
-                        print_startup_help();
-                    } else {
-                        print_firewall_help();
-                    }
-                    return Ok(());
-                }
-                let action = args.get(i).and_then(|s| FirewallAction::parse(s));
-                let Some(action) = action else {
-                    eprintln!("Error: {flag} needs an action: add, remove or status.");
-                    eprintln!("Try `bunker {flag} --help` for usage.");
-                    std::process::exit(1);
-                };
-                windows_command = Some(if flag == "--startup" {
-                    WindowsCommand::Startup(action)
-                } else if action == FirewallAction::Remove
-                    && args.get(i + 1).is_some_and(|s| s == "others")
-                {
-                    // `--firewall remove others`
-                    i += 1;
-                    WindowsCommand::Firewall(FirewallAction::RemoveOthers)
-                } else {
-                    WindowsCommand::Firewall(action)
-                });
-            }
-            // Old names for `--startup add` / `--startup remove`, kept working.
-            #[cfg(windows)]
-            "--install" => {
-                eprintln!("Note: --install is now `bunker --startup add`.");
-                windows_command = Some(WindowsCommand::Startup(FirewallAction::Add));
-            }
-            #[cfg(windows)]
-            "--uninstall" => {
-                eprintln!("Note: --uninstall is now `bunker --startup remove`.");
-                windows_command = Some(WindowsCommand::Startup(FirewallAction::Remove));
-            }
-            // Internal: set on the relaunch behind the UAC prompt.
-            #[cfg(windows)]
-            "--elevated" => {
-                elevated_child = true;
-            }
-            // Internal: the firewall rules the process that asked for
-            // elevation planned, checked again behind the UAC prompt.
-            #[cfg(windows)]
-            "--expect-rules" => {
-                i += 1;
-                expected_rules = args.get(i).cloned();
-            }
-            _ => {
-                eprintln!("Unknown argument: {}", args[i]);
-                eprintln!("Try `bunker --help` for usage.");
-                std::process::exit(1);
-            }
+    let cli = match cli::parse(&args) {
+        Ok(Parsed::Help(topic)) => {
+            // Help is the output asked for, so stdout.
+            print!("{}", cli::help(topic));
+            return Ok(());
         }
-        i += 1;
-    }
-
-    // `--elevated` only means something on the relaunch behind the UAC
-    // prompt, which is always a `--firewall` command.
-    #[cfg(windows)]
-    if elevated_child && !matches!(windows_command, Some(WindowsCommand::Firewall(_))) {
-        eprintln!("Error: --elevated is internal to `bunker --firewall`.");
-        std::process::exit(1);
-    }
-
-    #[cfg(windows)]
-    if let Some(command) = windows_command {
-        if do_init {
-            eprintln!("Error: --init cannot be combined with --startup or --firewall.");
-            std::process::exit(1);
+        Ok(Parsed::Version) => {
+            println!("bunker {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
         }
-        return run_windows_command(
-            command,
-            config_path,
-            elevated_child,
-            expected_rules.as_deref(),
-        );
-    }
-
-    if do_init {
-        return init_config(
-            init_mode,
-            config_path,
-            cli_listen_addr.as_deref(),
-            cli_dns_addr.as_deref(),
-            &cli_dns_upstreams,
-        );
-    }
-
-    // Reject `--listen` / `--dns` / `--dns-upstream` outside of `--init`.
-    // Runtime configuration is sourced exclusively from the YAML file; CLI
-    // overrides at runtime would mask config values and resurrect the
-    // "bind widened but allowlist still loopback" trap.
-    let mut init_only_flags = Vec::new();
-    if cli_listen_addr.is_some() {
-        init_only_flags.push("--listen");
-    }
-    if cli_dns_addr.is_some() {
-        init_only_flags.push("--dns");
-    }
-    if !cli_dns_upstreams.is_empty() {
-        init_only_flags.push("--dns-upstream");
-    }
-    if !init_only_flags.is_empty() {
-        eprintln!(
-            "Error: {} only valid with --init.",
-            init_only_flags.join(", ")
-        );
-        eprintln!("Runtime configuration comes from the YAML file. To change these values:");
-        eprintln!("  - Edit ~/.bunker/config.yaml (or the file you pass to `-c`) and restart, or");
-        eprintln!("  - Regenerate the file: bunker --init [mode] [those flags]");
-        std::process::exit(1);
-    }
-
-    // Load config from file. With no overrides at runtime, the YAML file is
-    // the sole source of truth — so we refuse to start without one, rather
-    // than silently using built-in defaults that might surprise the user.
-    let mut config = match load_config(config_path)? {
-        Some(c) => c,
-        None => {
-            eprintln!("Error: no config file found.");
-            eprintln!("Searched:");
-            if let Some(p) = config_path {
-                eprintln!("  {}", p);
-            } else if let Some(p) = user_config_path() {
-                eprintln!("  {}", p.display());
-            } else {
-                eprintln!("  ~/.bunker/config.yaml (HOME/USERPROFILE not set)");
-            }
-            eprintln!("Run 'bunker --init' to create one.");
+        Ok(Parsed::Run(cli)) => cli,
+        Err(e) => {
+            eprintln!("{}", e.text());
             std::process::exit(1);
         }
     };
+    // To stderr, so scripts reading stdout see the same output as before.
+    if let Some(hint) = &cli.hint {
+        eprintln!("{hint}");
+    }
 
-    // The file `load_config` read: the `-c` path, or else the per-user one.
-    let config_file = config_path
-        .map(std::path::PathBuf::from)
-        .or_else(user_config_path);
+    let config_path = cli.config_path.as_deref();
+    match cli.command {
+        Command::Init(mode) => init_config(
+            mode,
+            config_path,
+            cli.listen.as_deref(),
+            cli.dns.as_deref(),
+            &cli.dns_upstreams,
+        ),
+        Command::Firewall(_) | Command::Startup(_) => run_windows_command(&cli),
+        Command::Dryrun => dryrun(config_path),
+        Command::Client(target) => {
+            let (config, _) = load_checked(config_path, false)?;
+            let settings = cli::client::Settings::from_config(&config, lan_address)?;
+            print!("{}", cli::client::render(target, &settings));
+            Ok(())
+        }
+        Command::Run => serve(&cli).await,
+    }
+}
+
+/// Load the config file and check it. With no overrides at runtime, the
+/// YAML file is the sole source of truth — so there is no running without
+/// one, rather than silently using built-in defaults that might surprise
+/// the user. Returns the config and the file it came from.
+///
+/// `announce`: say which file is loaded (not for output meant to be pasted).
+fn load_checked(
+    config_path: Option<&str>,
+    announce: bool,
+) -> Result<(Config, Option<PathBuf>), BoxError> {
+    // The file `load_config` reads: the `-c` path, or else the per-user one.
+    let config_file = config_path.map(PathBuf::from).or_else(user_config_path);
+    if announce {
+        if let Some(file) = config_file.as_deref().filter(|f| f.exists()) {
+            println!("Loading config from: {}", file.display());
+        }
+    }
+    let Some(mut config) = load_config(config_path)? else {
+        return Err(report::no_config(config_path, user_config_path().as_deref()).into());
+    };
     let anchored = match &config_file {
         Some(file) => config.anchor_to_config_file(file),
         None => Ok(()),
     };
-    if let Err(problem) = anchored.and_then(|()| config.validate()) {
-        eprintln!("Error: invalid configuration: {problem}");
+    anchored
+        .and_then(|()| config.validate())
+        .map_err(|problem| format!("invalid configuration: {problem}"))?;
+    Ok((config, config_file))
+}
+
+/// `bunker dryrun`: load and check the config, and report what would run.
+/// Binds nothing and changes nothing. Exits 1 when Bunker would not start.
+fn dryrun(config_path: Option<&str>) -> Result<(), BoxError> {
+    let (config, config_file) = load_checked(config_path, false)?;
+    let config_file = config_file.map(|f| std::path::absolute(&f).unwrap_or(f));
+    let local = local_addresses();
+    let facts = report::DryrunFacts {
+        config_file: config_file.as_deref(),
+        local: &local,
+        firewall: firewall_lines(&config),
+        ports_in_use: ports_in_use(&config),
+    };
+    let (text, ok) = report::dryrun_report(&config, &facts);
+    print!("{text}");
+    if !ok {
         std::process::exit(1);
     }
+    Ok(())
+}
+
+/// The firewall state, for `bunker dryrun`: the same checks as at startup.
+#[cfg(windows)]
+fn firewall_lines(config: &Config) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(message) = windows_firewall::outbound_block_warning() {
+        lines.push(format!("WARNING: {message}"));
+    }
+    lines.push(windows_firewall::startup_hint(config).unwrap_or_else(|| {
+        "No problems found. `bunker firewall status` lists the rules.".to_string()
+    }));
+    lines
+}
+
+#[cfg(not(windows))]
+fn firewall_lines(_config: &Config) -> Vec<String> {
+    Vec::new()
+}
+
+/// Listeners whose port another program holds now, for `bunker dryrun`.
+/// Read from the system's tables, without binding anything.
+#[cfg(windows)]
+fn ports_in_use(config: &Config) -> Vec<String> {
+    let mut listeners = Vec::new();
+    if config.proxy.enabled {
+        listeners.push(("proxy.listen", config.proxy.listen.as_str(), false));
+    }
+    if let Some(dns) = config.dns.as_ref().filter(|d| d.enabled) {
+        listeners.push(("dns.listen", dns.listen.as_str(), true));
+    }
+    let mut lines = Vec::new();
+    for (key, listen, udp) in listeners {
+        let Ok(addr) = listen.parse::<SocketAddr>() else {
+            continue;
+        };
+        if let Some((pid, name)) = platform::windows_ports::port_owner(addr, udp) {
+            let who = match name {
+                Some(name) => format!("{name} (PID {pid})"),
+                None => format!("PID {pid}"),
+            };
+            lines.push(format!(
+                "{key} {addr} is in use now by {who}. If that is a running Bunker, \
+                 stop it before starting with this config."
+            ));
+        }
+    }
+    lines
+}
+
+#[cfg(not(windows))]
+fn ports_in_use(_config: &Config) -> Vec<String> {
+    Vec::new()
+}
+
+/// Run the proxy (and the DNS server, when on) until stopped.
+async fn serve(cli: &Cli) -> Result<(), BoxError> {
+    let (config, config_file) = load_checked(cli.config_path.as_deref(), true)?;
 
     // Initialize logging system
-    let _log_guard = logging::init_logging(&config.logging);
+    let _log_guard = logging::init_logging(&config.logging, cli.log_level.as_deref());
 
     for warning in config.warnings() {
-        eprintln!("WARNING: {warning}");
-        warn!("{warning}");
+        logging::warning(&warning);
     }
 
     // Spawn log cleanup task if file logging enabled
@@ -293,8 +229,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // lines still in the writer's buffer.
     tokio::spawn(async {
         wait_for_stop_signal().await;
-        say("Stop requested, shutting down");
-        tracing::info!("Stop requested, shutting down");
+        logging::status("Stop requested, shutting down");
         logging::shutdown();
         std::process::exit(0);
     });
@@ -311,20 +246,17 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             // also remembered, and repeated beside the failures it causes.
             let blocked = windows_firewall::outbound_block_warning();
             if let Some(message) = blocked {
-                eprintln!("WARNING: {message}");
-                warn!("{message}");
+                logging::warning(message);
                 platform::outbound_block::suspect(message.to_string());
             }
             // The milder "Tip" adds nothing once that has been said.
             let hint = windows_firewall::startup_hint(&config)
                 .filter(|hint| blocked.is_none() || !hint.starts_with("Tip:"));
             if let Some(hint) = hint {
-                eprintln!("{hint}");
-                warn!("{hint}");
+                logging::notice(&hint);
             }
             if let Some(warning) = platform::windows_acl::folder_warning() {
-                eprintln!("{warning}");
-                warn!("{warning}");
+                logging::notice(&warning);
             }
         });
     }
@@ -339,7 +271,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             .as_deref()
             .and_then(|f| std::path::absolute(f).ok());
         if let Err(e) = setup_tray(tx, tray_config) {
-            eprintln!("Warning: Failed to setup system tray: {}", e);
+            logging::warning(&format!("failed to set up the system tray: {e}"));
             None
         } else {
             println!("System tray initialized");
@@ -452,10 +384,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     //
     // Bind synchronously on the main thread so failures (notably EACCES on
     // port 53 when running non-root on Linux) surface immediately instead of
-    // being swallowed by a fire-and-forget spawn. Previously the success
-    // banner printed unconditionally after the spawn, masking bind failures.
-    // Soft-fail: a bind error logs + warns but doesn't abort startup — the
-    // proxy still works without the DNS server.
+    // being swallowed by a fire-and-forget spawn. Soft-fail: a bind error is
+    // reported but doesn't abort startup — the proxy still works without the
+    // DNS server.
+    let mut dns_state = DnsState::Off;
     if let Some(dns_config) = config.dns.as_ref().filter(|d| d.enabled) {
         let dns_listen_addr: SocketAddr = dns_config.listen.parse()?;
         let upstreams = dns_config.get_upstreams();
@@ -488,10 +420,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     }
                 });
 
-                println!("DNS server listening on {}", dns_config.listen);
+                // Where it listens is in the "Ready" block below.
+                dns_state = DnsState::Listening(dns_listen_addr);
                 if upstreams_display.len() == 1 {
                     println!("DNS upstream: {}", upstreams_display[0]);
-                } else {
+                } else if !upstreams_display.is_empty() {
                     println!("DNS upstreams (failover): {:?}", upstreams_display);
                     println!(
                         "DNS failover: timeout={}ms, retries={}, serve_stale={}",
@@ -510,38 +443,37 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 }
             }
             Err(e) => {
-                // Soft-fail: warn loudly but keep the proxy running. The most
-                // common cause is EACCES on port 53 from a non-root run on
-                // Linux — actionable advice is more useful than a stack trace.
-                eprintln!(
-                    "WARNING: DNS server failed to bind {}: {}",
-                    dns_config.listen, e
+                let problem = report::bind_error(
+                    &e,
+                    &BindFailure {
+                        addr: dns_listen_addr,
+                        key: "dns.listen",
+                        udp: true,
+                        config_file: config_file.as_deref(),
+                    },
                 );
-                if e.kind() == std::io::ErrorKind::PermissionDenied && dns_listen_addr.port() < 1024
-                {
-                    eprintln!(
-                        "  Hint: ports below 1024 need CAP_NET_BIND_SERVICE or root on Linux."
-                    );
-                    eprintln!(
-                        "  Either run as root, grant the capability \
-                         (`setcap cap_net_bind_service=+ep bunker`), \
-                         or set dns.listen to a port > 1024."
-                    );
-                }
-                warn!(error = %e, "DNS server bind failed — continuing without DNS");
-                let _ = upstreams_display; // discard; nothing else to do with them
+                logging::warning(&format!("{problem}\nContinuing without the DNS server."));
+                dns_state = DnsState::Failed(dns_listen_addr);
             }
         }
     }
+
+    let allowed = report::allowed_clients(&config);
 
     // If the proxy is disabled, run in DNS-only mode (requires DNS enabled).
     if !config.proxy.enabled {
         let dns_running = config.dns.as_ref().is_some_and(|d| d.enabled);
         if !dns_running {
-            eprintln!("Error: proxy.enabled = false and dns is not enabled — nothing to do.");
-            std::process::exit(1);
+            return Err(
+                "proxy.enabled is false and DNS is not enabled: there is nothing to run.\n\
+                        Turn one of them on in the config file."
+                    .into(),
+            );
         }
-        println!("Proxy disabled — running in DNS-only mode. Press Ctrl-C to stop.");
+        logging::status_logged_as(
+            &report::ready_summary(None, &dns_state, &allowed, None),
+            &report::ready_log_line(None, &dns_state, &allowed, None),
+        );
         std::future::pending::<()>().await;
         unreachable!();
     }
@@ -551,13 +483,26 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // drives the engine's own per-core runtimes.
     if !config.proxy.engine {
         // The setting used to select an older implementation, since removed.
-        let note = "proxy.engine: false is no longer supported and is ignored \
-                    (the older proxy implementation was removed)";
-        eprintln!("WARNING: {note}");
-        warn!("{note}");
+        logging::warning(
+            "proxy.engine: false is no longer supported and is ignored \
+             (the older proxy implementation was removed)",
+        );
     }
     use proxy::engine::Backend;
     let listen_addr: SocketAddr = config.proxy.listen.parse()?;
+    let proxy_bind = BindFailure {
+        addr: listen_addr,
+        key: "proxy.listen",
+        udp: false,
+        config_file: config_file.as_deref(),
+    };
+    // Try the address first, so a taken port or a wrong address is reported
+    // readably, and before "Ready" is printed. The engine binds it again
+    // right after; a program that takes the port in between is reported the
+    // same way.
+    if let Err(e) = std::net::TcpListener::bind(listen_addr) {
+        return Err(report::bind_error(&e, &proxy_bind).into());
+    }
     // Backend is a build-time decision: io_uring on Linux when the
     // engine-uring feature is compiled, tokio everywhere else.
     let backend = Backend::Auto;
@@ -597,35 +542,24 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         log_requests: config.logging.log_requests,
         welcome: proxy::welcome::WelcomeConfig::from_config(&config),
     });
-    println!(
-        "Forward proxy (engine, {}) listening on http://{} ({} threads)",
-        backend_name, listen_addr, threads
+    println!("Proxy engine: {backend_name}, {threads} threads");
+    // The "Ready" block: proxy URL, DNS, allowed clients, the welcome page
+    // URL and an example. The only place the listen addresses are printed.
+    let lan = listen_addr
+        .ip()
+        .is_unspecified()
+        .then(|| lan_address(listen_addr.is_ipv6()))
+        .flatten();
+    logging::status_logged_as(
+        &report::ready_summary(Some(listen_addr), &dns_state, &allowed, lan),
+        &report::ready_log_line(Some(listen_addr), &dns_state, &allowed, lan),
     );
     tokio::task::block_in_place(|| {
         proxy::engine::run_forward(listen_addr, engine_cfg, threads, backend)
     })
-    .map_err(Into::into)
-}
-
-/// The value after the flag at `args[*i]`, moving `*i` onto it. A flag left
-/// without one is an error: a trailing `-c` used to fall back silently to the
-/// default config file.
-fn flag_value<'a>(args: &'a [String], i: &mut usize) -> Result<&'a str, String> {
-    let flag = &args[*i];
-    match args.get(*i + 1) {
-        Some(value) => {
-            *i += 1;
-            Ok(value)
-        }
-        None => Err(format!("{flag} needs a value.")),
-    }
-}
-
-fn flag_value_or_exit<'a>(args: &'a [String], i: &mut usize) -> &'a str {
-    flag_value(args, i).unwrap_or_else(|problem| {
-        eprintln!("Error: {problem}");
-        eprintln!("Try `bunker --help` for usage.");
-        std::process::exit(1);
+    .map_err(|e| match report::BindProblem::of(&e) {
+        report::BindProblem::Other(_) => e.into(),
+        _ => report::bind_error(&e, &proxy_bind).into(),
     })
 }
 
@@ -636,6 +570,7 @@ fn flag_value_or_exit<'a>(args: &'a [String], i: &mut usize) -> &'a str {
 /// this, a panic is worse than a lost line: in the stop handler it killed the
 /// task before `process::exit`, leaving a process that had taken over SIGTERM
 /// and then never exited on it.
+#[cfg(windows)]
 fn say(msg: &str) {
     use std::io::Write;
     let _ = writeln!(std::io::stdout(), "{msg}");
@@ -713,40 +648,6 @@ macro_rules! windows_signal {
 #[cfg(windows)]
 windows_signal!(CtrlC, CtrlBreak, CtrlClose, CtrlLogoff, CtrlShutdown);
 
-/// Initialization preset chosen via `bunker --init [mode]`.
-#[derive(Clone, Copy, Debug)]
-enum InitMode {
-    /// Default: bind 127.0.0.1, shipped allowlist (`127.0.0.1`, `::1`).
-    Loopback,
-    /// Auto-discover a single RFC 1918 interface, bind to its IP, set the
-    /// allowlist to its subnet. Errors out on multi-NIC or no-NIC hosts.
-    Lan,
-    /// Require `--listen`/`--dns`/`--dns-upstream`. Derive the allowlist from
-    /// the `--listen` address: matching interface → that interface's CIDR;
-    /// wildcard → union of all detected LAN subnets; loopback → loopback
-    /// allowlist; unmatched non-local IP → assumed /24.
-    Custom,
-}
-
-impl InitMode {
-    fn parse(s: &str) -> Option<Self> {
-        match s {
-            "loopback" => Some(Self::Loopback),
-            "lan" => Some(Self::Lan),
-            "custom" => Some(Self::Custom),
-            _ => None,
-        }
-    }
-
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Loopback => "loopback",
-            Self::Lan => "lan",
-            Self::Custom => "custom",
-        }
-    }
-}
-
 /// Concrete decisions reached by interpreting the mode and CLI overrides.
 /// Drives both the YAML rewrite and the post-write summary.
 struct InitPlan {
@@ -777,7 +678,7 @@ fn init_config(
     proxy_listen: Option<&str>,
     dns_listen: Option<&str>,
     dns_upstreams: &[String],
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<(), BoxError> {
     // Validate any overrides as SocketAddrs *before* touching disk, so a typo
     // surfaces immediately instead of producing a broken config.
     let upstreams = dns_upstreams
@@ -798,7 +699,7 @@ fn init_config(
     // `-c` used to be ignored here, so the file went to the default place
     // while the user expected it at the path they gave.
     let path = match target {
-        Some(p) => std::path::PathBuf::from(p),
+        Some(p) => PathBuf::from(p),
         None => user_config_path()
             .ok_or("Could not determine home directory (USERPROFILE/HOME not set)")?,
     };
@@ -852,11 +753,10 @@ fn init_config(
             eprintln!("  allowed_source_ips  = {:?}", entries);
         }
     }
-    eprintln!("Edit it to match your environment, then run:");
-    match target {
-        Some(p) => eprintln!("  bunker -c \"{p}\""),
-        None => eprintln!("  bunker"),
-    }
+    let c = target.map_or(String::new(), |p| format!(" -c \"{p}\""));
+    eprintln!("Edit it to match your environment. To check it, then start Bunker:");
+    eprintln!("  bunker dryrun{c}");
+    eprintln!("  bunker{c}");
     Ok(())
 }
 
@@ -865,7 +765,7 @@ fn build_init_plan(
     cli_proxy_listen: Option<&str>,
     cli_dns_listen: Option<&str>,
     cli_dns_upstreams: &[String],
-) -> Result<InitPlan, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<InitPlan, BoxError> {
     match mode {
         InitMode::Loopback => Ok(InitPlan {
             proxy_listen: cli_proxy_listen.map(String::from),
@@ -875,13 +775,12 @@ fn build_init_plan(
             allowlist_annotation: None,
         }),
         InitMode::Lan => {
-            let iface = discover_lan_interface().map_err(
-                |e| -> Box<dyn std::error::Error + Send + Sync> { format!("{}", e).into() },
-            )?;
+            let iface =
+                discover_lan_interface().map_err(|e| -> BoxError { format!("{}", e).into() })?;
             let bind_proxy = format!("{}:8080", iface.ip);
             let bind_dns = format!("{}:53", iface.ip);
             let annotation = format!(
-                "Set by `bunker --init lan` from interface {} ({}).",
+                "Set by `bunker init lan` from interface {} ({}).",
                 iface.name, iface.ip
             );
             Ok(InitPlan {
@@ -916,9 +815,9 @@ fn build_init_plan(
     }
 }
 
-/// Pick an allowlist for `--init custom` based on the listen address. Never
-/// errors — every input shape produces some sensible config (per spec: edge
-/// cases should not block init).
+/// Pick an allowlist for `bunker init custom` based on the listen address.
+/// Never errors — every input shape produces some sensible config (per spec:
+/// edge cases should not block init).
 fn derive_custom_allowlist(listen: SocketAddr) -> (Vec<String>, String) {
     let ip = listen.ip();
 
@@ -928,7 +827,7 @@ fn derive_custom_allowlist(listen: SocketAddr) -> (Vec<String>, String) {
         if candidates.is_empty() {
             return (
                 vec!["127.0.0.1".to_string(), "::1".to_string()],
-                "Set by `bunker --init custom` (wildcard bind, no LAN interface detected — \
+                "Set by `bunker init custom` (wildcard bind, no LAN interface detected — \
                  only loopback can reach this listener)."
                     .to_string(),
             );
@@ -936,7 +835,7 @@ fn derive_custom_allowlist(listen: SocketAddr) -> (Vec<String>, String) {
         let cidrs: Vec<String> = candidates.into_iter().map(|c| c.cidr).collect();
         return (
             cidrs,
-            "Set by `bunker --init custom` from wildcard bind (all detected LAN subnets)."
+            "Set by `bunker init custom` from wildcard bind (all detected LAN subnets)."
                 .to_string(),
         );
     }
@@ -945,7 +844,7 @@ fn derive_custom_allowlist(listen: SocketAddr) -> (Vec<String>, String) {
     if ip.is_loopback() {
         return (
             vec!["127.0.0.1".to_string(), "::1".to_string()],
-            "Set by `bunker --init custom` (loopback bind).".to_string(),
+            "Set by `bunker init custom` (loopback bind).".to_string(),
         );
     }
 
@@ -953,14 +852,14 @@ fn derive_custom_allowlist(listen: SocketAddr) -> (Vec<String>, String) {
     if let IpAddr::V4(v4) = ip {
         if let Some(iface) = interface_for_ipv4(v4) {
             let annotation = format!(
-                "Set by `bunker --init custom` from interface {} ({}).",
+                "Set by `bunker init custom` from interface {} ({}).",
                 iface.name, iface.ip
             );
             return (vec![iface.cidr], annotation);
         }
         if let Some(cidr) = assume_slash_24(ip) {
             let annotation = format!(
-                "Set by `bunker --init custom` (assumed /24 around {} — narrow or widen \
+                "Set by `bunker init custom` (assumed /24 around {} — narrow or widen \
                  to match your actual network).",
                 v4
             );
@@ -972,179 +871,44 @@ fn derive_custom_allowlist(listen: SocketAddr) -> (Vec<String>, String) {
     // file is at least safe. The user can widen it manually.
     (
         vec!["127.0.0.1".to_string(), "::1".to_string()],
-        "Set by `bunker --init custom` (no automatic derivation for this listen address — \
+        "Set by `bunker init custom` (no automatic derivation for this listen address — \
          edit the file to match your network)."
             .to_string(),
     )
 }
 
-fn print_usage() {
-    // Help text is the user's requested output, so it goes to stdout
-    // (matches --version, and works with `bunker --help | grep ...`).
-    // The program name is hard-coded as "bunker" — example lines are
-    // documentation, not a literal transcript of the invocation, and
-    // using argv[0] would render `./target/release/bunker` when run from
-    // a build tree.
-    println!("Usage: bunker [options]");
-    println!();
-    println!("Generic HTTP/HTTPS forward proxy with optional DNS server.");
-    println!("Supports both IPv4 and IPv6.");
-    println!();
-    println!("Runtime: configuration is loaded from a YAML file. There are no CLI");
-    println!("overrides at runtime — edit the file (or pass `-c <path>`) to change");
-    println!("settings, then restart.");
-    println!();
-    println!("Runtime options:");
-    println!("  -c, --config <path>     Load config from YAML file");
-    println!("                          (default: ~/.bunker/config.yaml)");
-    println!("  -h, --help              Show this help message");
-    println!("  -V, --version           Print version and exit");
-    #[cfg(windows)]
-    {
-        println!();
-        println!("Windows options:");
-        println!("  --startup <action>      Start Bunker at Windows login");
-        println!("                            add       add the startup entry");
-        println!("                            remove    remove it");
-        println!("                            status    show the current entry");
-        println!("  --firewall <action>     Manage Bunker's Windows Firewall rules");
-        println!("                            add       create or replace the rules");
-        println!("                                      (asks for administrator rights)");
-        println!("                            remove    delete them (same)");
-        println!("                            remove others");
-        println!("                                      delete other rules for this bunker.exe,");
-        println!("                                      ones Bunker did not create (same)");
-        println!("                            status    show which rules exist");
-        println!("                          Add --help after either for details.");
-    }
-    println!();
-    println!("Init: write a config file (refuses to overwrite an existing one).");
-    println!();
-    println!("Init options:");
-    println!("  --init [mode]           Create config at ~/.bunker/config.yaml, or at the");
-    println!("                          path given with -c. Modes:");
-    println!("                            loopback  (default) bind 127.0.0.1; loopback allowlist");
-    println!("                            lan                 auto-discover LAN interface; bind");
-    println!("                                                to its IP; allowlist = its subnet");
-    println!("                            custom              requires --listen/--dns/");
-    println!("                                                --dns-upstream; allowlist derived");
-    println!("                                                from --listen address");
-    println!("  --listen <addr>         Proxy listen address (with --init only)");
-    println!("  --dns <addr>            DNS server listen address (with --init only)");
-    println!("  --dns-upstream <addr>   Upstream DNS server (with --init only); repeat for");
-    println!("                          failover, tried in order");
-    println!();
-    println!("Examples:");
-    println!("  bunker                                       # run with config file");
-    println!("  bunker -c /path/to/config.yaml               # run with explicit config");
-    println!("  bunker --init                                # write loopback default config");
-    println!("  bunker --init lan                            # auto-discover LAN interface");
-    println!(
-        "  bunker --init custom --listen 192.168.1.5:8080 --dns 192.168.1.5:53 --dns-upstream 8.8.8.8:53 --dns-upstream 1.1.1.1:53"
-    );
-    println!();
-    println!("Client usage:");
-    println!("  curl -x http://proxy:8080 http://example.com");
-    println!("  curl -x http://proxy:8080 https://example.com");
-    #[cfg(windows)]
-    {
-        println!();
-        println!("Windows examples:");
-        println!("  bunker --startup add                         # start at Windows login");
-        println!("  bunker --startup add -c config.yaml          # same, with explicit config");
-        println!("  bunker --startup remove                      # stop starting at login");
-        println!(
-            "  bunker --firewall add                        # open the firewall for this config"
-        );
-        println!("  bunker --firewall status                     # check the rules");
-        println!(
-            "  bunker --firewall remove others              # drop hand-made rules for this exe"
-        );
-    }
+/// `bunker firewall` and `bunker startup`, which run instead of the proxy.
+#[cfg(not(windows))]
+fn run_windows_command(cli: &Cli) -> Result<(), BoxError> {
+    let name = match cli.command {
+        Command::Firewall(_) => "firewall",
+        _ => "startup",
+    };
+    Err(format!(
+        "`bunker {name}` is only available on Windows. \
+         On this system, use its own firewall and service manager."
+    )
+    .into())
 }
 
 #[cfg(windows)]
-fn print_startup_help() {
-    println!("Usage: bunker --startup <action> [-c <path>]");
-    println!();
-    println!("Start Bunker when you log in to Windows. The entry is per user and");
-    println!("needs no administrator rights.");
-    println!();
-    println!("Actions:");
-    println!("  add       Add the startup entry, or point it at this bunker.exe.");
-    println!("            With -c <path>, Bunker starts with that config file;");
-    println!("            otherwise with ~/.bunker/config.yaml.");
-    println!("  remove    Remove the startup entry.");
-    println!("  status    Show the entry and whether it points at this bunker.exe.");
-    println!();
-    println!("Examples:");
-    println!("  bunker --startup add");
-    println!(r"  bunker --startup add -c C:\path\to\config.yaml");
-    println!("  bunker --startup status");
-    println!();
-    println!("--install and --uninstall are older names for add and remove.");
-}
-
-#[cfg(windows)]
-fn print_firewall_help() {
-    println!("Usage: bunker --firewall <action> [-c <path>]");
-    println!();
-    println!("Manage the Windows Firewall rules Bunker needs, worked out from the");
-    println!("config file: one inbound rule per listener that other machines can");
-    println!("reach, limited to its port, its address and allowed_source_ips, and");
-    println!("one outbound rule. All of them apply only to this bunker.exe.");
-    println!();
-    println!("Actions:");
-    println!("  add             Create or replace Bunker's rules.");
-    println!("  remove          Delete Bunker's rules.");
-    println!("  remove others   Delete other rules for this bunker.exe: ones made by");
-    println!("                  hand, or by Windows' \"Allow access\" prompt.");
-    println!("  status          Show Bunker's rules and any others for this bunker.exe.");
-    println!();
-    println!("add and both remove actions ask for administrator rights (a UAC");
-    println!("prompt). status does not.");
-    println!();
-    println!("Run add again after changing listen addresses, ports or");
-    println!("allowed_source_ips, or after bunker.exe moves.");
-    println!("Bunker warns at startup when the rules no longer match.");
-    println!();
-    println!("Examples:");
-    println!("  bunker --firewall add");
-    println!(r"  bunker --firewall status -c C:\path\to\config.yaml");
-    println!("  bunker --firewall remove others");
-}
-
-/// A Windows-only command that runs instead of the proxy.
-#[cfg(windows)]
-#[derive(Debug, Clone, Copy)]
-enum WindowsCommand {
-    Startup(FirewallAction),
-    Firewall(FirewallAction),
-}
-
-#[cfg(windows)]
-fn run_windows_command(
-    command: WindowsCommand,
-    config_path: Option<&str>,
-    elevated_child: bool,
-    expected_rules: Option<&str>,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+fn run_windows_command(cli: &Cli) -> Result<(), BoxError> {
+    use cli::Action;
     use platform::windows_startup;
-    let action = match command {
-        WindowsCommand::Startup(FirewallAction::Add) => {
-            return windows_startup::install_startup(config_path)
+    let config_path = cli.config_path.as_deref();
+    let action = match cli.command {
+        Command::Startup(Action::Add) => return windows_startup::install_startup(config_path),
+        Command::Startup(Action::Remove) => return windows_startup::uninstall_startup(),
+        Command::Startup(Action::Status) => return windows_startup::startup_status(),
+        // The parser only builds this for `firewall`.
+        Command::Startup(Action::RemoveOthers) => {
+            return Err("`startup` has no `remove others`".into())
         }
-        WindowsCommand::Startup(FirewallAction::Remove) => {
-            return windows_startup::uninstall_startup()
-        }
-        WindowsCommand::Startup(FirewallAction::Status) => {
-            return windows_startup::startup_status()
-        }
-        // The parser only builds this for `--firewall`.
-        WindowsCommand::Startup(FirewallAction::RemoveOthers) => {
-            return Err("--startup has no `remove others`".into())
-        }
-        WindowsCommand::Firewall(action) => action,
+        Command::Firewall(Action::Add) => FirewallAction::Add,
+        Command::Firewall(Action::Remove) => FirewallAction::Remove,
+        Command::Firewall(Action::RemoveOthers) => FirewallAction::RemoveOthers,
+        Command::Firewall(Action::Status) => FirewallAction::Status,
+        _ => unreachable!("only firewall and startup come here"),
     };
 
     // `remove` deletes by name and needs no config; the others derive the
@@ -1155,14 +919,7 @@ fn run_windows_command(
     ) {
         (None, None)
     } else {
-        let Some(config) = load_config(config_path)? else {
-            eprintln!("Error: no config file found. Run 'bunker --init' to create one.");
-            std::process::exit(1);
-        };
-        if let Err(problem) = config.validate() {
-            eprintln!("Error: invalid configuration: {problem}");
-            std::process::exit(1);
-        }
+        let (config, _) = load_checked(config_path, true)?;
         // Absolute, because the elevated relaunch may run as another user
         // with a different home directory.
         let abs = match config_path {
@@ -1177,34 +934,11 @@ fn run_windows_command(
         action,
         config.as_ref(),
         config_abs.as_deref(),
-        elevated_child,
-        expected_rules,
+        cli.elevated,
+        cli.expect_rules.as_deref(),
     ) {
         eprintln!("Error: {problem}");
         std::process::exit(1);
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Regression: a trailing `-c` with no value silently loaded the
-    /// default config file.
-    #[test]
-    fn a_flag_without_its_value_is_an_error() {
-        let args: Vec<String> = ["bunker", "-c", "my.yaml", "--listen"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        let mut i = 1;
-        assert_eq!(flag_value(&args, &mut i), Ok("my.yaml"));
-        assert_eq!(i, 2);
-        let mut i = 3;
-        assert_eq!(
-            flag_value(&args, &mut i),
-            Err("--listen needs a value.".to_string())
-        );
-    }
 }

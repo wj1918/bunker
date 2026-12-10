@@ -1,6 +1,6 @@
 //! Windows Firewall rules for Bunker, managed through `netsh advfirewall`.
 //!
-//! `bunker --firewall add|remove|status` creates, deletes and checks a fixed
+//! `bunker firewall add|remove|status` creates, deletes and checks a fixed
 //! set of named rules derived from the config file:
 //!
 //! - one inbound rule per listener that other machines can reach, limited to
@@ -43,15 +43,6 @@ pub enum Action {
 }
 
 impl Action {
-    pub fn parse(s: &str) -> Option<Self> {
-        match s {
-            "add" => Some(Self::Add),
-            "remove" => Some(Self::Remove),
-            "status" => Some(Self::Status),
-            _ => None,
-        }
-    }
-
     fn as_str(self) -> &'static str {
         match self {
             Self::Add => "add",
@@ -671,7 +662,7 @@ fn apply_add(rules: &[RuleSpec]) -> Result<(), String> {
     if !failed.is_empty() {
         // The rules exist and work, under their pending names.
         return Err(format!(
-            "could not rename the new rules into place: {}; run `bunker --firewall add` again",
+            "could not rename the new rules into place: {}; run `bunker firewall add` again",
             failed.join(", ")
         ));
     }
@@ -826,7 +817,7 @@ fn other_rules(program: &str) -> OtherRules {
 /// What is said when outbound traffic is blocked and nothing lets Bunker out.
 pub const OUTBOUND_BLOCKED: &str = "Windows Firewall blocks outbound traffic by default and no \
      outbound rule for this bunker.exe was found. Upstream connections and DNS queries will \
-     fail. Run `bunker --firewall add`.";
+     fail. Run `bunker firewall add`.";
 
 /// Whether the active firewall profile blocks outbound traffic that no rule
 /// allows. Read from `netsh ... show currentprofile firewallpolicy`, whose
@@ -947,22 +938,22 @@ fn print_status(rules: &[RuleSpec], program: &str) -> bool {
     }
     if outdated {
         println!("Note: \"outdated\" rules were made for settings the config no longer has.");
-        println!("`bunker --firewall add` replaces them.");
+        println!("`bunker firewall add` replaces them.");
     }
     if unchecked {
         println!(
             "Note: \"unchecked\" rules have the right name but no Bunker id, so Bunker cannot"
         );
         println!("tell what they allow: made by hand, or by a Bunker build older than the id.");
-        println!("`bunker --firewall add` replaces them with checked ones.");
+        println!("`bunker firewall add` replaces them with checked ones.");
     }
     if duplicate {
         println!("Note: more than one rule has a \"duplicate\" rule's name, and Bunker cannot");
-        println!("tell what the extra ones allow. `bunker --firewall add` replaces them all.");
+        println!("tell what the extra ones allow. `bunker firewall add` replaces them all.");
     }
     if edited {
         println!("Note: \"edited\" rules carry Bunker's id but were changed afterwards, so they");
-        println!("may allow more than the config says. `bunker --firewall add` restores them.");
+        println!("may allow more than the config says. `bunker firewall add` restores them.");
     }
     for name in RULE_NAMES {
         let planned = rules.iter().any(|r| r.name == name);
@@ -995,19 +986,17 @@ fn print_status(rules: &[RuleSpec], program: &str) -> bool {
                  Bunker's own rules are."
             );
         }
-        println!("`--firewall add` and `remove` leave them alone.");
-        println!("To delete them, run `bunker --firewall remove others`.");
+        println!("`firewall add` and `remove` leave them alone.");
+        println!("To delete them, run `bunker firewall remove others`.");
     }
     if other_path {
         println!("Note: the rules marked \"other path\" belong to a different bunker.exe.");
-        println!(
-            "`bunker --firewall add` from this one moves them here; the other copy loses them."
-        );
+        println!("`bunker firewall add` from this one moves them here; the other copy loses them.");
     }
     all_ok
 }
 
-/// Run `bunker --firewall <action>`.
+/// Run `bunker firewall <action>`.
 ///
 /// `config` is required for `add` and `status`. `config_path` is the absolute
 /// path it was loaded from, passed on to the elevated relaunch: that process
@@ -1028,7 +1017,7 @@ pub fn run(
     if action == Action::Status {
         let rules = rules.ok_or("no config loaded")?;
         if !print_status(&rules, &program) {
-            println!("Run `bunker --firewall add` to create or repair them.");
+            println!("Run `bunker firewall add` to create or repair them.");
         }
         return Ok(());
     }
@@ -1063,7 +1052,7 @@ pub fn run(
     } else if elevated_child {
         return Err("still not elevated after the UAC prompt".to_string());
     } else {
-        let mut params = format!("--firewall {} --elevated", action.as_str());
+        let mut params = format!("firewall {} --elevated", action.as_str());
         if let Some(path) = config_path {
             params.push_str(&format!(" -c \"{path}\""));
         }
@@ -1115,9 +1104,7 @@ pub fn run(
                 ));
             }
             println!("Other rules removed.");
-            println!(
-                "Run `bunker --firewall status` to check that Bunker's own rules are in place."
-            );
+            println!("Run `bunker firewall status` to check that Bunker's own rules are in place.");
         }
         Action::Status => unreachable!(),
     }
@@ -1147,30 +1134,30 @@ fn hint_for(rules: &[RuleSpec], states: &[RuleState], open_inbound: bool) -> Opt
     if states.iter().all(|s| *s == RuleState::Ok) {
         return open_inbound.then(|| {
             format!(
-                "WARNING: {OPEN_INBOUND} Run `bunker --firewall remove others` to delete them; \
-                 `bunker --firewall status` lists them."
+                "WARNING: {OPEN_INBOUND} Run `bunker firewall remove others` to delete them; \
+                 `bunker firewall status` lists them."
             )
         });
     }
     if states.contains(&RuleState::Duplicate) {
         return Some(
             "WARNING: more than one firewall rule has the name of one of Bunker's. \
-             Run `bunker --firewall add` to replace them."
+             Run `bunker firewall add` to replace them."
                 .to_string(),
         );
     }
     if states.contains(&RuleState::Edited) {
         return Some(
             "WARNING: Bunker's firewall rules were changed after Bunker made them \
-             (in the Windows Firewall console?). `bunker --firewall status` shows which. \
-             Run `bunker --firewall add` to restore them."
+             (in the Windows Firewall console?). `bunker firewall status` shows which. \
+             Run `bunker firewall add` to restore them."
                 .to_string(),
         );
     }
     if states.contains(&RuleState::Stale) {
         return Some(
             "WARNING: Bunker's firewall rules point at a different bunker.exe \
-             (moved or updated?). Run `bunker --firewall add` to repair them."
+             (moved or updated?). Run `bunker firewall add` to repair them."
                 .to_string(),
         );
     }
@@ -1181,14 +1168,14 @@ fn hint_for(rules: &[RuleSpec], states: &[RuleState], open_inbound: bool) -> Opt
         return Some(
             "WARNING: Bunker's firewall rules do not match the config \
              (ports, addresses or allowed_source_ips changed?). \
-             Run `bunker --firewall add` to update them."
+             Run `bunker firewall add` to update them."
                 .to_string(),
         );
     }
     if states.contains(&RuleState::Ok) {
         return Some(
             "WARNING: some of Bunker's firewall rules are missing. \
-             Run `bunker --firewall add` to repair them."
+             Run `bunker firewall add` to repair them."
                 .to_string(),
         );
     }
@@ -1196,14 +1183,14 @@ fn hint_for(rules: &[RuleSpec], states: &[RuleState], open_inbound: bool) -> Opt
     if open_inbound {
         return Some(format!(
             "WARNING: {OPEN_INBOUND} To limit it to allowed_source_ips, run \
-             `bunker --firewall add`, then `bunker --firewall remove others`."
+             `bunker firewall add`, then `bunker firewall remove others`."
         ));
     }
     rules
         .iter()
         .any(|r| matches!(r.scope, Scope::Inbound { .. }))
         .then(|| {
-            "Tip: if clients cannot connect, run `bunker --firewall add` \
+            "Tip: if clients cannot connect, run `bunker firewall add` \
              to open Windows Firewall for this config."
                 .to_string()
         })
@@ -1770,20 +1757,12 @@ dns:
         assert!(open.contains("remove others"), "{open}");
         let open = hint_for(&rules, &all(RuleState::Missing), true).unwrap();
         assert!(
-            open.starts_with("WARNING") && open.contains("--firewall add"),
+            open.starts_with("WARNING") && open.contains("bunker firewall add"),
             "{open}"
         );
 
         // Loopback-only config with no rules: nothing worth saying.
         let local = plan_rules(&config("proxy:\n  listen: \"127.0.0.1:8080\"\n"), EXE);
         assert_eq!(hint_for(&local, &[RuleState::Missing], false), None);
-    }
-
-    #[test]
-    fn action_parse() {
-        assert_eq!(Action::parse("add"), Some(Action::Add));
-        assert_eq!(Action::parse("remove"), Some(Action::Remove));
-        assert_eq!(Action::parse("status"), Some(Action::Status));
-        assert_eq!(Action::parse("--add"), None);
     }
 }

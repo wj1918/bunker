@@ -20,8 +20,9 @@ A lightweight HTTP/HTTPS forward proxy with built-in DNS server, written in Rust
 
 ```powershell
 winget install Bunker.Bunker
-bunker --init     # writes %USERPROFILE%\.bunker\config.yaml
-bunker            # auto-loads %USERPROFILE%\.bunker\config.yaml
+bunker init      # writes %USERPROFILE%\.bunker\config.yaml
+bunker dryrun    # checks it, without starting anything
+bunker           # auto-loads %USERPROFILE%\.bunker\config.yaml
 ```
 
 The config in `%USERPROFILE%\.bunker\` lives outside any package-managed directory, so it survives `winget upgrade` and `scoop update`. You can also point at any other config file:
@@ -30,7 +31,29 @@ The config in `%USERPROFILE%\.bunker\` lives outside any package-managed directo
 bunker --config C:\path\to\config.yaml
 ```
 
-At runtime, all configuration comes from the YAML file — there are no CLI overrides. To change the bind address, allowlist, or DNS settings, edit the file (or regenerate it with `bunker --init [mode] ...`) and restart. If no config file exists at either location, bunker prints an error and exits — run `bunker --init` to create one.
+At runtime, all configuration comes from the YAML file — there are no CLI overrides, except `-v`, `-q` and `--log-level` for logging (see [Command line](#command-line)). To change the bind address, allowlist, or DNS settings, edit the file (or regenerate it with `bunker init [mode] ...`) and restart. If no config file exists, bunker says where it looked and prints the `bunker init` command that creates one.
+
+Once started, Bunker prints a short "Ready" block: the proxy URL, the DNS server, the allowed clients, the welcome page URL and an example `curl` line. For each client, `bunker client` prints ready-to-paste settings (see [Linux Client Setup](#linux-client-setup)).
+
+### Command line
+
+| Command | What it does |
+| --- | --- |
+| `bunker` or `bunker run` | Start the proxy (and the DNS server, when on) |
+| `bunker init [loopback\|lan\|custom]` | Write a config file (see [Step 2](#step-2-configure-configyaml)) |
+| `bunker dryrun` | Check the config and show the listeners, allowed clients, firewall state (Windows) and warnings; starts nothing. Exits 1 if Bunker would not start |
+| `bunker client [target]` | Print client settings with this config's real addresses: `linux`, `windows`, `macos`, `env`, `git`, `npm`, `pip`, `apt`, `docker` |
+| `bunker firewall add\|remove\|remove others\|status` | Windows: manage Bunker's firewall rules (see [Step 3](#step-3-windows-firewall)) |
+| `bunker startup add\|remove\|status` | Windows: start Bunker at login (see [Step 4](#step-4-run-bunker)) |
+| `bunker help [command]` | Help; `bunker <command> --help` works too |
+
+Every command takes `-c <path>` (`--config`) for a config file other than `~/.bunker/config.yaml`. For one run, `-v` (`--verbose`) logs at debug level, `-q` (`--quiet`) logs only warnings and errors, and `--log-level <filter>` takes any filter such as `info,bunker::dns=debug`; each replaces `logging.level`, and the `RUST_LOG` environment variable still takes precedence. A mistyped command or option gets a "did you mean …" suggestion.
+
+The older flag forms still work as before: `--init [mode]`, `--firewall <action>`, `--startup <action>`, `--install` and `--uninstall`. They print a one-line note naming the new form, on stderr, so scripts reading stdout are not affected.
+
+Each message prints once on the console, as plain text (warnings on stderr); the log file, when on, gets it as a log line. Colour codes are used only when the output is a terminal, and never when `NO_COLOR` is set.
+
+When a listener cannot start, the error says why and what to change: a port already in use names the program holding it (on Windows, with its PID) and the config key (`proxy.listen` or `dns.listen`); an address that is not on this machine lists the ones that are; "permission denied" says how to allow the port.
 
 ---
 
@@ -54,13 +77,13 @@ scoop install bunker
 Scoop places `bunker.exe` in its app directory. The release zip ships only the binary and this README; your config lives separately at `%USERPROFILE%\.bunker\config.yaml`, so it survives `scoop update`. Bootstrap it with:
 
 ```powershell
-bunker --init
+bunker init
 notepad "$env:USERPROFILE\.bunker\config.yaml"
 ```
 
 **Option C: Download from [GitHub Releases](https://github.com/wj1918/bunker/releases)**
 
-Install into a folder only you can write to. `%LOCALAPPDATA%\Programs` is one: it lives in your profile, where other users have no access. Avoid a new folder at the top of the drive, such as `C:\Bunker`. By default every signed-in user may modify a folder created there. Anyone could then replace `bunker.exe`, which your startup entry runs at sign-in. They could also plant a DLL beside it, which would run with administrator rights the next time you approve the UAC prompt for `bunker --firewall`. Bunker checks this: it warns at startup when accounts other than you and the administrators can change its folder, and `bunker --firewall` asks you to type `yes` before it asks for administrator rights from such a folder.
+Install into a folder only you can write to. `%LOCALAPPDATA%\Programs` is one: it lives in your profile, where other users have no access. Avoid a new folder at the top of the drive, such as `C:\Bunker`. By default every signed-in user may modify a folder created there. Anyone could then replace `bunker.exe`, which your startup entry runs at sign-in. They could also plant a DLL beside it, which would run with administrator rights the next time you approve the UAC prompt for `bunker firewall`. Bunker checks this: it warns at startup when accounts other than you and the administrators can change its folder, and `bunker firewall` asks you to type `yes` before it asks for administrator rights from such a folder.
 
 ```powershell
 $dir = "$env:LOCALAPPDATA\Programs\Bunker"
@@ -86,7 +109,7 @@ Expand-Archive bunker.zip -DestinationPath .
 Remove-Item bunker.zip
 ```
 
-The zip contains `bunker.exe` and `README.md`. Run `bunker --init` to create `%USERPROFILE%\.bunker\config.yaml` from the embedded default template.
+The zip contains `bunker.exe` and `README.md`. Run `bunker init` to create `%USERPROFILE%\.bunker\config.yaml` from the embedded default template.
 
 If you already installed into `C:\Bunker`, move it, or restrict the folder so only administrators can change it. Run this in **PowerShell as Administrator**:
 
@@ -117,28 +140,28 @@ cargo build --release --features engine-uring
 
 ### Step 2: Configure `config.yaml`
 
-Run `bunker --init [mode]` once to create `%USERPROFILE%\.bunker\config.yaml` from the embedded default template, choosing the mode that matches how you'll reach the proxy:
+Run `bunker init [mode]` once to create `%USERPROFILE%\.bunker\config.yaml` from the embedded default template, choosing the mode that matches how you'll reach the proxy:
 
 | Mode | Command | `listen` written | `allowed_source_ips` written |
 | --- | --- | --- | --- |
-| `loopback` (default) | `bunker --init` | `127.0.0.1:8080` | `127.0.0.1`, `::1` |
-| `lan` | `bunker --init lan` | auto-discovered LAN IP | that interface's `/24` (or actual mask) |
-| `custom` | `bunker --init custom --listen <ip>:8080 --dns <ip>:53 --dns-upstream <ip>:53` | from `--listen` | derived from `--listen` (see below) |
+| `loopback` (default) | `bunker init` | `127.0.0.1:8080` | `127.0.0.1`, `::1` |
+| `lan` | `bunker init lan` | auto-discovered LAN IP | that interface's `/24` (or actual mask) |
+| `custom` | `bunker init custom --listen <ip>:8080 --dns <ip>:53 --dns-upstream <ip>:53` | from `--listen` | derived from `--listen` (see below) |
 
 **When to pick each:**
 - **`loopback`** — only this machine connects to the proxy (CLI tools, local dev). Safest default.
 - **`lan`** — other LAN clients connect. Requires exactly one RFC 1918 Ethernet interface; errors out on multi-NIC or Wi-Fi-only hosts. Use `custom` instead.
 - **`custom`** — any non-trivial deployment: Wi-Fi-only host, multiple NICs, Tailscale/VPN clients, or wildcard bind (`0.0.0.0`). All three flags are required. Repeat `--dns-upstream` to list several upstreams; they are written to `dns.upstreams` in order and tried in that order for failover (e.g. `--dns-upstream 8.8.8.8:53 --dns-upstream 1.1.1.1:53`).
 
-**Allowlist derivation for `--init custom`:**
+**Allowlist derivation for `bunker init custom`:**
 - `--listen 0.0.0.0:8080` → union of every detected LAN subnet (loopback excluded).
 - `--listen 127.0.0.1:8080` → loopback-only allowlist.
 - `--listen <ip>` matches an interface → that interface's CIDR.
 - `--listen <ip>` doesn't match → assumed `/24` around that IP; **narrow or widen by hand** before serving traffic.
 
-**`--init` refuses to overwrite an existing file.** Delete or move `%USERPROFILE%\.bunker\config.yaml` first if you want to re-run it. To write the file somewhere else, add `-c <path>` (for example `bunker --init lan -c D:\bunker\config.yaml`), then start Bunker with the same `-c <path>`.
+**`bunker init` refuses to overwrite an existing file.** Delete or move `%USERPROFILE%\.bunker\config.yaml` first if you want to re-run it. To write the file somewhere else, add `-c <path>` (for example `bunker init lan -c D:\bunker\config.yaml`), then start Bunker with the same `-c <path>`. `bunker --init [mode]`, the older form, still works.
 
-After `--init`, open the file and review/edit. A typical LAN deployment ends up looking like:
+After `bunker init`, open the file and review/edit; `bunker dryrun` then checks it. A typical LAN deployment ends up looking like:
 
 ```yaml
 # Proxy server
@@ -264,7 +287,7 @@ Each such test also makes Bunker reopen its connections to the upstreams (at mos
 Let Bunker create its own rules:
 
 ```powershell
-bunker --firewall add
+bunker firewall add
 ```
 
 This asks for administrator rights (one UAC prompt) and creates rules from your config file:
@@ -285,22 +308,22 @@ app:
   firewall_public_networks: false
 ```
 
-Then run `bunker --firewall add` again; `status` shows the old rules as outdated until you do.
+Then run `bunker firewall add` again; `status` shows the old rules as outdated until you do.
 
 ```powershell
-bunker --firewall status   # show which rules exist (no administrator rights needed)
-bunker --firewall remove   # delete them
+bunker firewall status   # show which rules exist (no administrator rights needed)
+bunker firewall remove   # delete them
 ```
 
 `status` also lists any other rules that apply to this `bunker.exe` but were not created by Bunker: ones you made by hand, or the pair Windows adds when you click **Allow access** on its first-run prompt. Those are usually broader than Bunker's own (any port, any source), so the firewall no longer limits clients to `allowed_source_ips`. `status` marks each as allowing, blocking or disabled, and Bunker warns at startup while one of them lets inbound traffic in. Once Bunker's rules are in place you can delete them:
 
 ```powershell
-bunker --firewall remove others   # asks for administrator rights
+bunker firewall remove others   # asks for administrator rights
 ```
 
 It only touches rules for the `bunker.exe` you run it from, and never Bunker's own four.
 
-Run `bunker --firewall add` again after you:
+Run `bunker firewall add` again after you:
 
 - change `listen` addresses, ports or `allowed_source_ips` in the config — the rules are a snapshot of it;
 - move `bunker.exe`, or update it with **Scoop**, which puts each version in a new folder. (winget keeps the same path across upgrades.)
@@ -309,7 +332,7 @@ Bunker checks its rules at startup and tells you when they are missing, no longe
 
 If Windows Firewall blocks outbound traffic by default and no outbound rule covers `bunker.exe`, nothing Bunker sends can leave the machine. Bunker warns about that at startup, and repeats the warning next to the resulting failures (at most once a minute) until an upstream connection succeeds, so the cause stays visible in a log full of errors.
 
-`--firewall` and `--startup` are new after 0.1.5. On 0.1.5, create the rules by hand in **PowerShell as Administrator**, and use `--install` / `--uninstall` for startup:
+The older forms `bunker --firewall <action>` and `bunker --startup <action>` still work. `bunker dryrun` shows the firewall state too. Both commands are new after 0.1.5. On 0.1.5, create the rules by hand in **PowerShell as Administrator**, and use `--install` / `--uninstall` for startup:
 
 ```powershell
 # Set these to your bunker.exe and your allowed_source_ips
@@ -352,16 +375,19 @@ To run headless on Windows, set `app.tray_enabled: false` in your config file. T
 Other options:
 
 ```powershell
-bunker --startup add      # Auto-start at Windows login
-bunker --startup remove   # Remove auto-start
-bunker --startup status   # Show the startup entry
+bunker startup add      # Auto-start at Windows login
+bunker startup remove   # Remove auto-start
+bunker startup status   # Show the startup entry
 ```
 
-Add `-c C:\path\to\config.yaml` to `--startup add` to start with a config other than the default. `--startup add` checks the config first and refuses an invalid one, since nobody sees the error at login. The entry starts `bunker.exe` directly; entries made by 0.1.5 go through `cmd` and keep working, and `--startup add` replaces them. `--install` and `--uninstall` still work as older names for `add` and `remove`.
+Add `-c C:\path\to\config.yaml` to `startup add` to start with a config other than the default. `startup add` checks the config first and refuses an invalid one, since nobody sees the error at login. The entry starts `bunker.exe` directly; entries made by 0.1.5 go through `cmd` and keep working, and `startup add` replaces them. The older forms `bunker --startup <action>`, `--install` and `--uninstall` still work.
 
 ### Step 5: Verify
 
 ```powershell
+# Check the config, the firewall and whether the ports are free
+bunker dryrun
+
 # Check if listening
 netstat -an | findstr ":8080"
 netstat -an | findstr ":53"
@@ -391,6 +417,8 @@ The page is served on the proxy port itself, so it needs no new port or firewall
 ## Linux Client Setup
 
 Configure Linux machines to use the Bunker proxy server running on Windows.
+
+On the Bunker machine, `bunker client linux` prints the settings below with your config's real addresses filled in; `bunker client` lists the other targets (`windows`, `macos`, `env`, `git`, `npm`, `pip`, `apt`, `docker`). When Bunker listens on `0.0.0.0`, they use the machine's LAN address. The examples here use `192.168.1.1:8080`.
 
 ### Proxy Configuration
 
@@ -540,7 +568,7 @@ HTTPS always goes through a CONNECT tunnel, which is what browsers, curl, git an
 **Proxy not accessible from LAN:**
 
 ```powershell
-bunker --firewall status
+bunker firewall status
 netstat -an | findstr ":8080"
 Get-NetConnectionProfile
 ```

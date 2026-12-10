@@ -51,7 +51,7 @@ impl std::fmt::Display for DiscoveryError {
                 }
                 write!(
                     f,
-                    "re-run with an explicit address, e.g.:\n  bunker --init custom --listen <ip>:8080 --dns <ip>:53 --dns-upstream 8.8.8.8:53"
+                    "re-run with an explicit address, e.g.:\n  bunker init custom --listen <ip>:8080 --dns <ip>:53 --dns-upstream 8.8.8.8:53"
                 )
             }
         }
@@ -129,6 +129,54 @@ pub fn interface_for_ipv4(ip: Ipv4Addr) -> Option<LanInterface> {
         }
         None
     })
+}
+
+/// Every address of this machine, for "is this address ours?" checks and
+/// for listing the choices when it is not.
+pub fn local_addresses() -> Vec<IpAddr> {
+    if_addrs::get_if_addrs()
+        .map(|ifs| ifs.iter().map(Interface::ip).collect())
+        .unwrap_or_default()
+}
+
+/// The address other machines on the LAN would most likely use to reach a
+/// listener bound to `0.0.0.0` (or `::` when `ipv6`), for showing a usable
+/// URL instead of the wildcard. `None` when nothing suitable is found.
+pub fn lan_address(ipv6: bool) -> Option<IpAddr> {
+    let v4 = || {
+        discover_lan_interface()
+            .ok()
+            .or_else(|| discover_all_lan_interfaces().into_iter().next())
+            .map(|iface| IpAddr::V4(iface.ip))
+    };
+    if !ipv6 {
+        return v4();
+    }
+    // `::` takes IPv4 clients too on Linux and macOS, so the IPv4 LAN address
+    // works there and is easier to type. Bunker's IPv6 sockets on Windows
+    // are IPv6-only.
+    if cfg!(windows) {
+        lan_ipv6()
+    } else {
+        v4().or_else(lan_ipv6)
+    }
+}
+
+/// A routable IPv6 address of this machine: not loopback, not link-local.
+fn lan_ipv6() -> Option<IpAddr> {
+    if_addrs::get_if_addrs()
+        .ok()?
+        .iter()
+        .find_map(|iface| match &iface.addr {
+            IfAddr::V6(v6) if is_lan_candidate_v6(&v6.ip) => Some(IpAddr::V6(v6.ip)),
+            _ => None,
+        })
+}
+
+fn is_lan_candidate_v6(ip: &std::net::Ipv6Addr) -> bool {
+    // fe80::/10 needs a zone id to be used, which clients cannot guess.
+    let link_local = (ip.segments()[0] & 0xffc0) == 0xfe80;
+    !ip.is_loopback() && !ip.is_unspecified() && !link_local
 }
 
 /// Apply the LAN-candidate filter to a pre-enumerated interface list. Kept
@@ -411,6 +459,22 @@ mod tests {
     fn select_lan_candidates_empty_when_only_wifi() {
         let ifs = vec![iface_v4("Wi-Fi", "10.0.0.146", 24)];
         assert!(select_lan_candidates(&ifs).is_empty());
+    }
+
+    #[test]
+    fn ipv6_lan_candidates_skip_loopback_and_link_local() {
+        let ok = |s: &str| is_lan_candidate_v6(&s.parse().unwrap());
+        assert!(ok("fd00::5"));
+        assert!(ok("2001:db8::1"));
+        assert!(!ok("::1"));
+        assert!(!ok("::"));
+        assert!(!ok("fe80::1"));
+        assert!(!ok("febf::1"));
+    }
+
+    #[test]
+    fn local_addresses_include_loopback() {
+        assert!(local_addresses().iter().any(|ip| ip.is_loopback()));
     }
 
     #[test]

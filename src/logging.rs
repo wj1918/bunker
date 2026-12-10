@@ -4,7 +4,7 @@ use crate::config::{FileLoggingConfig, LogFormat, LogRotation, LoggingConfig};
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use std::fs::{self, File};
-use std::io::{self, BufReader, BufWriter};
+use std::io::{self, BufReader, BufWriter, IsTerminal};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -12,6 +12,7 @@ use std::time::{Duration, SystemTime};
 use tracing::Subscriber;
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_appender::rolling::{RollingFileAppender, Rotation};
+use tracing_subscriber::filter::filter_fn;
 use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::registry::LookupSpan;
@@ -61,14 +62,23 @@ fn default_level(log_requests: bool) -> &'static str {
 
 /// Initialize the logging system based on configuration.
 /// Returns a guard that must be kept alive for file logging to work.
-pub fn init_logging(config: &LoggingConfig) -> LogGuard {
-    // Precedence: RUST_LOG env var (ad-hoc debugging) > logging.level config >
-    // built-in default. A malformed config value is logged-and-fallen-back
-    // rather than panicked at startup so a typo in YAML doesn't take the proxy down.
+///
+/// `cli_level` comes from `-v`, `-q` or `--log-level`, and replaces
+/// `logging.level` for this run.
+pub fn init_logging(config: &LoggingConfig, cli_level: Option<&str>) -> LogGuard {
+    // Precedence: RUST_LOG env var (ad-hoc debugging) > command line >
+    // logging.level config > built-in default. A malformed config value is
+    // logged-and-fallen-back rather than panicked at startup so a typo in YAML
+    // doesn't take the proxy down.
     let fallback = default_level(config.log_requests);
     let env_filter = if let Ok(env) = std::env::var("RUST_LOG") {
         EnvFilter::try_new(&env).unwrap_or_else(|_| {
             eprintln!("WARNING: invalid RUST_LOG ({env:?}), falling back to '{fallback}'");
+            EnvFilter::new(fallback)
+        })
+    } else if let Some(level) = cli_level {
+        EnvFilter::try_new(level).unwrap_or_else(|_| {
+            eprintln!("WARNING: invalid --log-level ({level:?}), falling back to '{fallback}'");
             EnvFilter::new(fallback)
         })
     } else if let Some(cfg_level) = config
@@ -106,16 +116,75 @@ pub fn init_logging(config: &LoggingConfig) -> LogGuard {
         None => (None, None),
     };
 
+    // Messages already printed as plain text (see `warning`) are kept off
+    // the console layer, so they appear there once.
+    let console = format_layer(&config.format, io::stdout, Target::Console)
+        .with_filter(filter_fn(|meta| meta.target() != FILE_ONLY));
     tracing_subscriber::registry()
         .with(env_filter)
-        .with(format_layer(&config.format, io::stdout, Target::Console))
+        .with(console)
         .with(file_layer)
         .init();
     if let Some(problem) = file_problem {
+        // Only the console is left, so plain text alone.
         eprintln!("ERROR: {problem}. Logging to the console only.");
-        tracing::error!("{problem}. Logging to the console only.");
     }
     LogGuard::holding(guard)
+}
+
+/// Target of events meant for the log file only: their text has already
+/// been printed to the console as plain text.
+const FILE_ONLY: &str = "bunker::notice";
+
+/// Report a problem at startup: `WARNING: <message>` on stderr, and a
+/// warning line in the log file when there is one.
+///
+/// Each startup warning used to be printed twice in a terminal: once plain,
+/// and once more by the console log layer as "WARN ... WARNING: ...".
+pub fn warning(message: &str) {
+    eprintln!("WARNING: {message}");
+    tracing::warn!(target: FILE_ONLY, "{message}");
+}
+
+/// Like `warning`, for text that carries its own label ("Tip: ...",
+/// "WARNING: ..."): printed as it is, logged without a doubled label.
+// Only the Windows firewall and folder checks have such text so far.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn notice(text: &str) {
+    match text.strip_prefix("WARNING: ") {
+        Some(message) => warning(message),
+        None => {
+            eprintln!("{text}");
+            tracing::info!(target: FILE_ONLY, "{text}");
+        }
+    }
+}
+
+/// Put an error that stops Bunker, already printed to stderr, into the log
+/// file. Before logging is set up this does nothing.
+pub fn record_error(message: &str) {
+    tracing::error!(target: FILE_ONLY, "{message}");
+}
+
+/// A status line for stdout that is also worth a line in the log file.
+/// A failed write is ignored: `println!` panics when stdout is a pipe whose
+/// reader has gone away.
+pub fn status(text: &str) {
+    status_logged_as(text, text);
+}
+
+/// Like `status`, with a different text for the log file: a block meant
+/// for a person reading the console reads badly as one log entry.
+pub fn status_logged_as(text: &str, log_line: &str) {
+    use std::io::Write;
+    let _ = writeln!(io::stdout(), "{}", text.trim_end());
+    tracing::info!(target: FILE_ONLY, "{log_line}");
+}
+
+/// Whether the console may use colour codes: only for a terminal, and not
+/// when `NO_COLOR` is set to anything (https://no-color.org).
+fn console_colour(is_terminal: bool, no_color: Option<std::ffi::OsString>) -> bool {
+    is_terminal && no_color.is_none_or(|v| v.is_empty())
 }
 
 /// Whether log lines are going to a file: set once `init_logging` has opened
@@ -145,7 +214,12 @@ where
         LogFormat::Text if target == Target::File => {
             fmt::layer().with_ansi(false).with_writer(writer).boxed()
         }
-        LogFormat::Text => fmt::layer().with_writer(writer).boxed(),
+        // The console layer writes to stdout. Colour codes in a pipe or a
+        // redirected file are just noise too.
+        LogFormat::Text => {
+            let colour = console_colour(io::stdout().is_terminal(), std::env::var_os("NO_COLOR"));
+            fmt::layer().with_ansi(colour).with_writer(writer).boxed()
+        }
     }
 }
 
@@ -736,6 +810,17 @@ mod tests {
         let (_writer, guard) = create_file_writer(&config).unwrap();
         drop(guard);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Regression: colour codes were written to pipes and files, and
+    /// NO_COLOR was ignored.
+    #[test]
+    fn colour_only_for_a_terminal_without_no_color() {
+        assert!(console_colour(true, None));
+        assert!(!console_colour(false, None));
+        assert!(!console_colour(true, Some("1".into())));
+        // An empty NO_COLOR does not count (no-color.org).
+        assert!(console_colour(true, Some("".into())));
     }
 
     #[test]

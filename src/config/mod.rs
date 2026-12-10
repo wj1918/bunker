@@ -1269,8 +1269,9 @@ pub fn load_config(
     };
 
     for config_path in config_paths {
+        // The caller says which file it loads, when that suits its output:
+        // `bunker client` prints text meant to be pasted.
         if config_path.exists() {
-            println!("Loading config from: {}", config_path.display());
             let content = fs::read_to_string(&config_path)
                 .map_err(|e| ConfigLoadError::unreadable(&config_path, &e))?;
             let config: Config = serde_yaml_ng::from_str(&content)

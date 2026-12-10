@@ -9,6 +9,9 @@ pub mod windows_acl;
 pub mod windows_firewall;
 
 #[cfg(windows)]
+pub mod windows_ports;
+
+#[cfg(windows)]
 pub mod windows_startup;
 
 #[cfg(windows)]
