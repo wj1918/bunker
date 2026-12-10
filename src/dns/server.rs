@@ -710,6 +710,7 @@ async fn send_or_servfail(
     }
 }
 
+/// Handle a DNS query with caching, validation, and failover.
 /// Made public for testing with mock resolvers.
 #[allow(clippy::too_many_arguments)]
 pub async fn handle_dns_query<R: DnsResolver>(
