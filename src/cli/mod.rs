@@ -758,6 +758,7 @@ Options:
   -c, --config <path>     Where to write the file
   --listen <addr>         Proxy listen address, e.g. 192.168.1.5:8080
   --dns <addr>            DNS server listen address, e.g. 192.168.1.5:53
+                          (custom: the same IP address as --listen)
   --dns-upstream <addr>   Upstream DNS server; repeat for failover, tried
                           in order
 

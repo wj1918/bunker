@@ -801,6 +801,8 @@ fn build_init_plan(
                 );
             }
             let listen_sa: SocketAddr = listen.parse().expect("validated upstream");
+            let dns_sa: SocketAddr = dns.parse().expect("validated upstream");
+            same_ip_for_proxy_and_dns(listen_sa, dns_sa)?;
             let (entries, annotation) = derive_custom_allowlist(listen_sa);
             Ok(InitPlan {
                 proxy_listen: Some(listen.to_string()),
@@ -811,6 +813,23 @@ fn build_init_plan(
             })
         }
     }
+}
+
+/// `bunker init custom`: the DNS server must listen on the proxy's IP
+/// address (any port). Clients are then given one address for both, and
+/// the welcome page's DNS steps name an address the DNS server answers on;
+/// with, say, the proxy on `[::]` and DNS on `0.0.0.0` it could name one
+/// where nothing listens.
+fn same_ip_for_proxy_and_dns(listen: SocketAddr, dns: SocketAddr) -> Result<(), String> {
+    if security::normalize_ip(&listen.ip()) == security::normalize_ip(&dns.ip()) {
+        return Ok(());
+    }
+    let suggested = SocketAddr::new(listen.ip(), dns.port());
+    Err(format!(
+        "--dns must use the same IP address as --listen: --listen {listen} and --dns {dns} \
+         differ.\nClients use one address for both the proxy and the DNS server. \
+         Use --dns {suggested}."
+    ))
 }
 
 /// Pick an allowlist for `bunker init custom` based on the listen address.
@@ -939,4 +958,51 @@ fn run_windows_command(cli: &Cli) -> Result<(), BoxError> {
         std::process::exit(1);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn check(listen: &str, dns: &str) -> Result<(), String> {
+        same_ip_for_proxy_and_dns(listen.parse().unwrap(), dns.parse().unwrap())
+    }
+
+    #[test]
+    fn init_custom_wants_one_ip_for_proxy_and_dns() {
+        // The same address, any ports.
+        assert!(check("192.168.5.42:8080", "192.168.5.42:53").is_ok());
+        assert!(check("0.0.0.0:8080", "0.0.0.0:53").is_ok());
+        assert!(check("[::]:8080", "[::]:5353").is_ok());
+        assert!(check("[::ffff:192.168.5.42]:8080", "192.168.5.42:53").is_ok());
+        // Different addresses, or different kinds of address.
+        let e = check("192.168.5.42:8080", "192.168.5.43:53").unwrap_err();
+        assert!(e.contains("Use --dns 192.168.5.42:53."), "{e}");
+        assert!(check("[::]:8080", "0.0.0.0:53").is_err());
+        assert!(check("0.0.0.0:8080", "192.168.5.42:53").is_err());
+        assert!(check("127.0.0.1:8080", "[::1]:53").is_err());
+    }
+
+    #[test]
+    fn init_custom_refuses_a_dns_address_other_than_the_proxys() {
+        let upstreams = vec!["8.8.8.8:53".to_string()];
+        let err = build_init_plan(
+            InitMode::Custom,
+            Some("192.168.5.42:8080"),
+            Some("0.0.0.0:53"),
+            &upstreams,
+        )
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(err.contains("Use --dns 192.168.5.42:53."), "{err}");
+        let plan = build_init_plan(
+            InitMode::Custom,
+            Some("127.0.0.1:8080"),
+            Some("127.0.0.1:53"),
+            &upstreams,
+        )
+        .unwrap();
+        assert_eq!(plan.dns_listen.as_deref(), Some("127.0.0.1:53"));
+    }
 }
