@@ -2,9 +2,10 @@
 //!
 //! Hand-written declarations of the few user32 and shell32 calls it needs.
 
-use super::windows_util::to_wide;
+use super::windows_util::{system_dir, to_wide};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc;
+use std::sync::{mpsc, OnceLock};
 
 /// Tray menu messages
 #[derive(Debug, Clone)]
@@ -45,6 +46,35 @@ const TPM_RETURNCMD: u32 = 0x0100;
 const ID_BRING_TO_FRONT: u16 = 1;
 const ID_MINIMIZE: u16 = 2;
 const ID_QUIT: u16 = 4;
+const ID_OPEN_CONFIG: u16 = 5;
+
+/// One line of the tray menu: an item (id, label) or a separator.
+#[derive(Debug, PartialEq)]
+enum MenuEntry {
+    Item(u16, &'static str),
+    Separator,
+}
+
+/// The tray menu, top to bottom. "Open config" only when Bunker knows the
+/// file it loaded.
+fn menu_entries(has_config_file: bool) -> Vec<MenuEntry> {
+    let mut entries = Vec::new();
+    if has_config_file {
+        entries.push(MenuEntry::Item(ID_OPEN_CONFIG, "Open config"));
+        entries.push(MenuEntry::Separator);
+    }
+    entries.push(MenuEntry::Item(ID_BRING_TO_FRONT, "Bring to Front"));
+    entries.push(MenuEntry::Item(ID_MINIMIZE, "Minimize"));
+    entries.push(MenuEntry::Separator);
+    entries.push(MenuEntry::Item(ID_QUIT, "Quit"));
+    entries
+}
+
+// ShellExecuteW: a return value above 32 means success.
+const SW_SHOWNORMAL: i32 = 1;
+const SHELL_EXECUTE_OK_ABOVE: isize = 32;
+const COINIT_APARTMENTTHREADED: u32 = 0x2;
+const COINIT_DISABLE_OLE1DDE: u32 = 0x4;
 
 // Icon constants
 const IDI_APPLICATION: *const u16 = 32512 as *const u16;
@@ -52,6 +82,19 @@ const IDI_APPLICATION: *const u16 = 32512 as *const u16;
 #[link(name = "shell32")]
 extern "system" {
     fn Shell_NotifyIconW(dwmessage: u32, lpdata: *const NotifyIconDataW) -> i32;
+    fn ShellExecuteW(
+        hwnd: isize,
+        lpoperation: *const u16,
+        lpfile: *const u16,
+        lpparameters: *const u16,
+        lpdirectory: *const u16,
+        nshowcmd: i32,
+    ) -> isize;
+}
+
+#[link(name = "ole32")]
+extern "system" {
+    fn CoInitializeEx(pvreserved: *const std::ffi::c_void, dwcoinit: u32) -> i32;
 }
 
 #[link(name = "user32")]
@@ -168,6 +211,53 @@ struct NotifyIconDataW {
 
 static TRAY_TX: std::sync::Mutex<Option<mpsc::Sender<TrayMessage>>> = std::sync::Mutex::new(None);
 
+/// The config file Bunker loaded, for "Open config".
+static CONFIG_FILE: OnceLock<PathBuf> = OnceLock::new();
+
+/// Open the config file in the app Windows has for it, or in Notepad when
+/// none is registered for its extension.
+fn open_config(hwnd: isize, file: &Path) {
+    let open = to_wide("open");
+    let target = to_wide(&file.display().to_string());
+    let opened = unsafe {
+        ShellExecuteW(
+            hwnd,
+            open.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    } > SHELL_EXECUTE_OK_ABOVE;
+    if opened {
+        return;
+    }
+    // No app for .yaml: Notepad from the system folder (not whatever a
+    // "notepad.exe" on the search path might be).
+    let notepad = match system_dir() {
+        Ok(dir) => dir.join("notepad.exe"),
+        Err(e) => {
+            tracing::warn!(error = %e, "Could not open the config file");
+            return;
+        }
+    };
+    let program = to_wide(&notepad.display().to_string());
+    let argument = to_wide(&format!("\"{}\"", file.display()));
+    let opened = unsafe {
+        ShellExecuteW(
+            hwnd,
+            open.as_ptr(),
+            program.as_ptr(),
+            argument.as_ptr(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    } > SHELL_EXECUTE_OK_ABOVE;
+    if !opened {
+        tracing::warn!(file = %file.display(), "Could not open the config file");
+    }
+}
+
 /// The message Explorer broadcasts when the taskbar is (re)created, as after
 /// Explorer restarts. Every tray icon has to be added again then.
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
@@ -179,19 +269,17 @@ fn show_context_menu(hwnd: isize) {
             return;
         }
 
-        let bring_to_front = to_wide("Bring to Front");
-        let minimize = to_wide("Minimize");
-        let quit = to_wide("Quit");
-
-        AppendMenuW(
-            hmenu,
-            MF_STRING,
-            ID_BRING_TO_FRONT as usize,
-            bring_to_front.as_ptr(),
-        );
-        AppendMenuW(hmenu, MF_STRING, ID_MINIMIZE as usize, minimize.as_ptr());
-        AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
-        AppendMenuW(hmenu, MF_STRING, ID_QUIT as usize, quit.as_ptr());
+        for entry in menu_entries(CONFIG_FILE.get().is_some()) {
+            match entry {
+                MenuEntry::Item(id, label) => {
+                    let label = to_wide(label);
+                    AppendMenuW(hmenu, MF_STRING, id as usize, label.as_ptr());
+                }
+                MenuEntry::Separator => {
+                    AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
+                }
+            }
+        }
 
         let mut pt = Point { x: 0, y: 0 };
         GetCursorPos(&mut pt);
@@ -230,6 +318,13 @@ fn show_context_menu(hwnd: isize) {
 /// message, which any program of the same user could post to the window.
 fn handle_menu_command(hwnd: isize, cmd: u16) {
     let message = match cmd {
+        ID_OPEN_CONFIG => {
+            // Handled here: opening a file needs nothing from the main thread.
+            if let Some(file) = CONFIG_FILE.get() {
+                open_config(hwnd, file);
+            }
+            return;
+        }
         ID_BRING_TO_FRONT => TrayMessage::BringToFront,
         ID_MINIMIZE => TrayMessage::Minimize,
         ID_QUIT => {
@@ -358,17 +453,30 @@ fn remove_tray_icon(hwnd: isize) {
     }
 }
 
-/// Set up the system tray
-pub fn setup_tray(tx: mpsc::Sender<TrayMessage>) -> Result<(), Box<dyn std::error::Error>> {
+/// Set up the system tray. `config_file` is the file Bunker loaded; with it
+/// the menu offers "Open config".
+pub fn setup_tray(
+    tx: mpsc::Sender<TrayMessage>,
+    config_file: Option<PathBuf>,
+) -> Result<(), Box<dyn std::error::Error>> {
     // Store the sender globally
     {
         let mut tx_guard = TRAY_TX.lock().unwrap();
         *tx_guard = Some(tx);
     }
+    if let Some(file) = config_file {
+        let _ = CONFIG_FILE.set(file);
+    }
 
     // Spawn the tray thread
     std::thread::spawn(|| {
         unsafe {
+            // ShellExecuteW ("Open config") may hand the file to a shell
+            // extension that needs COM on this thread.
+            CoInitializeEx(
+                std::ptr::null(),
+                COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE,
+            );
             let hinstance = GetModuleHandleW(std::ptr::null());
             let class_name = to_wide("BunkerTrayClass");
             let taskbar_created = to_wide("TaskbarCreated");
@@ -472,6 +580,26 @@ pub fn hide_window() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_config_is_first_in_the_menu_when_the_file_is_known() {
+        let entries = menu_entries(true);
+        assert_eq!(entries[0], MenuEntry::Item(ID_OPEN_CONFIG, "Open config"));
+        assert_eq!(entries[1], MenuEntry::Separator);
+        assert_eq!(entries.last(), Some(&MenuEntry::Item(ID_QUIT, "Quit")));
+    }
+
+    #[test]
+    fn open_config_is_left_out_without_a_config_file() {
+        let entries = menu_entries(false);
+        assert!(!entries
+            .iter()
+            .any(|e| matches!(e, MenuEntry::Item(ID_OPEN_CONFIG, _))));
+        assert_eq!(
+            entries[0],
+            MenuEntry::Item(ID_BRING_TO_FRONT, "Bring to Front")
+        );
+    }
 
     #[test]
     fn test_tray_message_quit() {

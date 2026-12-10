@@ -333,7 +333,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     #[cfg(windows)]
     let tray_rx = if config.app.tray_enabled {
         let (tx, rx) = mpsc::channel::<TrayMessage>();
-        if let Err(e) = setup_tray(tx) {
+        // Absolute, so "Open config" finds the file whatever folder the
+        // tray thread's shell call starts from.
+        let tray_config = config_file
+            .as_deref()
+            .and_then(|f| std::path::absolute(f).ok());
+        if let Err(e) = setup_tray(tx, tray_config) {
             eprintln!("Warning: Failed to setup system tray: {}", e);
             None
         } else {
