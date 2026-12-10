@@ -209,9 +209,13 @@ dns:
 
 # Logging (cross-cutting)
 logging:
+  # true: at info, one line per client and host each minute, e.g.
+  #   Requests in the last minute: client=192.168.1.23 host=example.com requests=12 tunnels=3
+  # and at debug, a line per request as well. false: only warnings and
+  # errors (refused requests, failures) are logged, and "level" is ignored.
   log_requests: true
-  # Per-request lines are written at DEBUG; the default level (info) hides
-  # them. Use "debug" to record every request.
+  # "info" keeps the log to the minute summary; "debug" adds a line for
+  # every request, which a busy download writes many times a second.
   level: info
   format: text
   # A relative log_dir is taken from the config file's folder, so "logs"
@@ -672,7 +676,7 @@ The isolated zone is a separate broadcast domain: a dedicated unmanaged switch, 
 **Why this layout:**
 - **Lab / IoT containment** — noisy or untrusted devices can still reach package mirrors, Git, container registries, and DNS, but only via Bunker, which logs every request and enforces the allowlist plus rate limit.
 - **No accidental WAN exposure** — devices without a default route can't be reached by, and can't reach, anything off the isolated subnet directly. The only listener that talks to both sides is Bunker.
-- **Auditable egress** — everything Bunker refuses or fails to deliver (blocked targets, rate limiting, malformed requests, unreachable upstreams) is logged at the default level in the `log_dir` folder. To record every request, allowed ones included, set `logging.log_requests: true` and `logging.level: debug`; per-request lines are written at DEBUG.
+- **Auditable egress** — everything Bunker refuses or fails to deliver (blocked targets, rate limiting, malformed requests, unreachable upstreams) is logged at the default level in the `log_dir` folder. With `logging.log_requests: true` (the default), allowed requests are summed up once a minute per client and host at the default level; to record every request, set `logging.level: debug` as well; per-request lines are written at DEBUG.
 
 **Bunker `%USERPROFILE%\.bunker\config.yaml` (excerpt):**
 
