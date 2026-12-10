@@ -238,7 +238,6 @@ impl Proxy {
             max_connections_per_client: 0,
             log_requests: false,
             welcome: self.welcome_page.then_some(WelcomeConfig {
-                port: addr.port(),
                 dns_port: None,
                 no_proxy: "localhost,127.0.0.1".to_string(),
             }),

@@ -1051,7 +1051,7 @@ pub async fn proxy_forward<K: Connect>(
         // A request addressed to Bunker itself gets the welcome page instead
         // of being proxied (to Bunker again, or refused). CONNECT never does.
         if let Some((welcome, visit)) = cfg.welcome.as_ref().and_then(|w| {
-            let visit = welcome::classify_request(&req, &meta, || client.local_addr(), w)?;
+            let visit = welcome::classify_request(&req, &meta, || client.local_addr())?;
             Some((w, visit))
         }) {
             if cfg.log_requests {

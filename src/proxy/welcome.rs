@@ -28,15 +28,13 @@ const PAGE: &str = include_str!("welcome.html");
 const CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; \
                    base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
-/// What the welcome page needs from the config: two ports and the
-/// `no_proxy` list. Addresses come from each request (the URL, or the
-/// connection), never from the config. `None` in the engine config means the
-/// page is off (`proxy.welcome_page: false`).
+/// What the welcome page needs from the config: the DNS port and the
+/// `no_proxy` list, which no request carries. Bunker's address and port come
+/// from each request (the URL, or the connection), never from the config.
+/// `None` in the engine config means the page is off
+/// (`proxy.welcome_page: false`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WelcomeConfig {
-    /// The proxy's port. A request through the proxy for another port is
-    /// for another program, and is proxied.
-    pub port: u16,
     /// The DNS server's port, when the DNS server is on. It listens on the
     /// proxy's IP address (config validation sees to that).
     pub dns_port: Option<u16>,
@@ -51,14 +49,13 @@ impl WelcomeConfig {
         if !config.proxy.welcome_page {
             return None;
         }
-        let port = |listen: &str| listen.parse::<SocketAddr>().ok().map(|a| a.port());
         Some(WelcomeConfig {
-            port: port(&config.proxy.listen)?,
             dns_port: config
                 .dns
                 .as_ref()
                 .filter(|d| d.enabled)
-                .and_then(|d| port(&d.listen)),
+                .and_then(|d| d.listen.parse::<SocketAddr>().ok())
+                .map(|a| a.port()),
             no_proxy: config.no_proxy_list().join(","),
         })
     }
@@ -155,7 +152,6 @@ pub fn classify_request(
     req: &[u8],
     meta: &MessageMetadata,
     local: impl FnOnce() -> Option<SocketAddr>,
-    cfg: &WelcomeConfig,
 ) -> Option<Visit> {
     let method = std::str::from_utf8(&req[meta.method.clone()]).ok()?;
     let target = std::str::from_utf8(&req[meta.path.clone()]).ok()?;
@@ -165,7 +161,7 @@ pub fn classify_request(
             .find(|h| req[h.name.clone()].eq_ignore_ascii_case(name))
             .and_then(|h| std::str::from_utf8(&req[h.value.clone()]).ok())
     };
-    classify_with(method, target, header, local, cfg)
+    classify_with(method, target, header, local)
 }
 
 /// Decide whether a request is addressed to Bunker itself, and if so what it
@@ -181,7 +177,6 @@ pub fn classify(
     target: &str,
     headers: &[(&[u8], &[u8])],
     local: SocketAddr,
-    cfg: &WelcomeConfig,
 ) -> Option<Visit> {
     let header = |name: &[u8]| {
         headers
@@ -189,7 +184,7 @@ pub fn classify(
             .find(|(n, _)| n.eq_ignore_ascii_case(name))
             .and_then(|(_, v)| std::str::from_utf8(v).ok())
     };
-    classify_with(method, target, header, || Some(local), cfg)
+    classify_with(method, target, header, || Some(local))
 }
 
 /// `classify`, with the headers looked up by `header` and the local address
@@ -199,7 +194,6 @@ fn classify_with<'a>(
     target: &'a str,
     header: impl Fn(&[u8]) -> Option<&'a str>,
     local: impl FnOnce() -> Option<SocketAddr>,
-    cfg: &WelcomeConfig,
 ) -> Option<Visit> {
     if method.eq_ignore_ascii_case("CONNECT") {
         return None;
@@ -227,16 +221,13 @@ fn classify_with<'a>(
     // read.
     let ip = normalize_ip(&host.trim_end_matches('.').parse::<IpAddr>().ok()?);
     if proxied {
-        // Through the proxy, the URL could name any server: only Bunker's
-        // own port, on the very address this connection came in on, is
-        // Bunker. (Any address of this machine was taken before, so with
-        // the proxy on 0.0.0.0 a client could learn which addresses the
-        // machine has, from which URLs got the page.)
-        if port != cfg.port {
-            return None;
-        }
+        // Through the proxy, the URL could name any server: only the very
+        // address and port this connection came in on are Bunker. (Any
+        // address of this machine was taken before, so with the proxy on
+        // 0.0.0.0 a client could learn which addresses the machine has,
+        // from which URLs got the page.)
         let local = local()?;
-        if ip != normalize_ip(&local.ip()) {
+        if ip != normalize_ip(&local.ip()) || port != local.port() {
             return None;
         }
     }
@@ -485,10 +476,9 @@ mod tests {
 
     const LOCAL: &str = "127.0.0.1:18080";
 
-    fn cfg(listen: &str, dns: Option<&str>) -> WelcomeConfig {
+    fn cfg(dns: Option<&str>) -> WelcomeConfig {
         let port = |a: &str| a.parse::<SocketAddr>().unwrap().port();
         WelcomeConfig {
-            port: port(listen),
             dns_port: dns.map(port),
             no_proxy: "localhost,127.0.0.1,::1,192.0.2.0/24".to_string(),
         }
@@ -499,13 +489,7 @@ mod tests {
         if let Some(h) = host {
             headers.push((b"Host", h.as_bytes()));
         }
-        classify(
-            method,
-            target,
-            &headers,
-            LOCAL.parse().unwrap(),
-            &cfg(LOCAL, None),
-        )
+        classify(method, target, &headers, LOCAL.parse().unwrap())
     }
 
     #[test]
@@ -580,12 +564,12 @@ mod tests {
     }
 
     /// Every proxied request passes through `classify_request`, so the
-    /// local address (a system call) is read only for a request that names
-    /// an IP address on the proxy's port.
+    /// local address (a system call) is read only for a request through the
+    /// proxy whose URL names an IP address, to compare it with the address
+    /// and port the connection came in on.
     #[test]
     fn ordinary_requests_cost_no_system_call() {
         use crate::proxy::framing::{parse_request_head, RequestHead};
-        let c = cfg(LOCAL, None);
         let asked = std::cell::Cell::new(0);
         let local = || {
             asked.set(asked.get() + 1);
@@ -595,25 +579,30 @@ mod tests {
             let RequestHead::Complete { meta, .. } = parse_request_head(req.as_bytes(), 0) else {
                 panic!("{req}");
             };
-            classify_request(req.as_bytes(), &meta, local, &c)
+            classify_request(req.as_bytes(), &meta, local)
         };
         for req in [
             "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n",
             "GET http://example.com:18080/ HTTP/1.1\r\nHost: example.com:18080\r\n\r\n",
-            "GET http://192.0.2.1/ HTTP/1.1\r\nHost: 192.0.2.1\r\n\r\n",
             "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n",
         ] {
             assert!(check(req).is_none(), "{req}");
         }
-        assert_eq!(asked.get(), 0, "no local address read for proxied requests");
+        assert_eq!(asked.get(), 0, "no local address read for named sites");
         // A direct visit needs none either: the address is the URL's.
         let req = "GET / HTTP/1.1\r\nHost: 127.0.0.1:18080\r\n\r\n";
         assert_eq!(check(req).unwrap().page, Page::Home);
         assert_eq!(asked.get(), 0);
-        // Through the proxy to Bunker's own port: one read, to compare.
+        // Through the proxy to an IP address: one read each, to compare.
+        let req = "GET http://192.0.2.1/ HTTP/1.1\r\nHost: 192.0.2.1\r\n\r\n";
+        assert!(check(req).is_none());
+        assert_eq!(asked.get(), 1);
         let req = "GET http://127.0.0.1:18080/ HTTP/1.1\r\nHost: 127.0.0.1:18080\r\n\r\n";
         assert_eq!(check(req).unwrap().page, Page::Home);
-        assert_eq!(asked.get(), 1);
+        assert_eq!(asked.get(), 2);
+        // The right address on another port is another program.
+        let req = "GET http://127.0.0.1:18081/ HTTP/1.1\r\nHost: 127.0.0.1:18081\r\n\r\n";
+        assert!(check(req).is_none());
     }
 
     /// A direct visit takes Bunker's address and port from the URL: what
@@ -621,7 +610,7 @@ mod tests {
     /// address is not (port forwarding, NAT, a container).
     #[test]
     fn a_direct_visit_uses_the_address_and_port_in_the_url() {
-        let c = cfg("0.0.0.0:8080", None);
+        let c = cfg(None);
         let local: SocketAddr = "172.17.0.2:8080".parse().unwrap();
         let host = |h: &'static str| -> Vec<(&'static [u8], &'static [u8])> {
             vec![(b"Host".as_slice(), h.as_bytes())]
@@ -633,10 +622,10 @@ mod tests {
             ("[2001:db8::5]:9000", "[2001:db8::5]:9000"),
             ("192.168.1.5.:8080", "192.168.1.5:8080"),
         ] {
-            let v = classify("GET", "/", &host(h), local, &c).unwrap();
+            let v = classify("GET", "/", &host(h), local).unwrap();
             assert_eq!(v.local, want.parse().unwrap(), "{h}");
         }
-        let v = classify("GET", "/", &host("192.168.1.5:9000"), local, &c).unwrap();
+        let v = classify("GET", "/", &host("192.168.1.5:9000"), local).unwrap();
         let page = String::from_utf8(respond(&v, &c, false)).unwrap();
         assert!(page.contains("http://192.168.1.5:9000/proxy.pac"));
         assert!(
@@ -644,7 +633,7 @@ mod tests {
             "the connection's own address is not shown"
         );
         // Names are still never taken.
-        assert!(classify("GET", "/", &host("bunker.lan:8080"), local, &c).is_none());
+        assert!(classify("GET", "/", &host("bunker.lan:8080"), local).is_none());
     }
 
     #[test]
@@ -658,7 +647,7 @@ mod tests {
         for method in ["POST", "PUT", "DELETE", "OPTIONS", "get"] {
             let v = visit_for(method, "/", Some("127.0.0.1:18080")).unwrap();
             assert_eq!(v.page, Page::MethodNotAllowed, "{method}");
-            let out = String::from_utf8(respond(&v, &cfg(LOCAL, None), false)).unwrap();
+            let out = String::from_utf8(respond(&v, &cfg(None), false)).unwrap();
             assert!(out.starts_with("HTTP/1.1 405 "), "{out}");
             assert!(out.contains("\r\nAllow: GET, HEAD\r\n"));
         }
@@ -666,24 +655,22 @@ mod tests {
 
     #[test]
     fn a_specific_listener_does_not_claim_other_local_addresses() {
-        // Listening on one address only: 127.0.0.1 on the same port may be a
-        // different program, so it is proxied as before.
-        let c = cfg("192.0.2.10:8080", None);
+        // Bunker is the address and port the connection came in on: 127.0.0.1
+        // on the same port may be a different program, so it is proxied.
         let local: SocketAddr = "192.0.2.10:8080".parse().unwrap();
-        assert!(classify("GET", "http://127.0.0.1:8080/", &[], local, &c).is_none());
-        assert!(classify("GET", "http://192.0.2.10:8080/", &[], local, &c).is_some());
+        assert!(classify("GET", "http://127.0.0.1:8080/", &[], local).is_none());
+        assert!(classify("GET", "http://192.0.2.10:8080/", &[], local).is_some());
         // An all-addresses listener: through the proxy, only the address
         // this connection came in on is Bunker, not every address of this
         // machine (which a client could otherwise probe for, one URL at a
         // time).
-        let c = cfg("0.0.0.0:8080", None);
         let local: SocketAddr = "127.0.0.1:8080".parse().unwrap();
-        assert!(classify("GET", "http://127.0.0.1:8080/", &[], local, &c).is_some());
-        assert!(classify("GET", "http://[::1]:8080/", &[], local, &c).is_none());
+        assert!(classify("GET", "http://127.0.0.1:8080/", &[], local).is_some());
+        assert!(classify("GET", "http://[::1]:8080/", &[], local).is_none());
         let local: SocketAddr = "192.168.1.5:8080".parse().unwrap();
-        assert!(classify("GET", "http://192.168.1.5:8080/", &[], local, &c).is_some());
-        assert!(classify("GET", "http://127.0.0.1:8080/", &[], local, &c).is_none());
-        assert!(classify("GET", "http://10.8.0.2:8080/", &[], local, &c).is_none());
+        assert!(classify("GET", "http://192.168.1.5:8080/", &[], local).is_some());
+        assert!(classify("GET", "http://127.0.0.1:8080/", &[], local).is_none());
+        assert!(classify("GET", "http://10.8.0.2:8080/", &[], local).is_none());
     }
 
     #[test]
@@ -727,9 +714,9 @@ mod tests {
             (b"User-Agent", b"<script>alert(1)</script> Windows"),
         ];
         let local: SocketAddr = LOCAL.parse().unwrap();
-        let v = classify("GET", "/", &headers, local, &cfg(LOCAL, None)).unwrap();
+        let v = classify("GET", "/", &headers, local).unwrap();
         assert_eq!(v.os, Os::Windows);
-        let page = String::from_utf8(respond(&v, &cfg(LOCAL, None), false)).unwrap();
+        let page = String::from_utf8(respond(&v, &cfg(None), false)).unwrap();
         assert!(!page.contains("alert(1)"), "the User-Agent is never shown");
         assert!(page.contains("data-os=\"windows\""));
     }
@@ -758,7 +745,7 @@ mod tests {
     }
 
     fn page(dns: Option<&str>, local: &str) -> String {
-        let c = cfg("0.0.0.0:18080", dns);
+        let c = cfg(dns);
         let v = Visit {
             page: Page::Home,
             head_only: false,
@@ -873,7 +860,7 @@ mod tests {
 
     #[test]
     fn responses_carry_the_security_headers() {
-        let c = cfg(LOCAL, None);
+        let c = cfg(None);
         for p in [Page::Home, Page::Pac, Page::NotFound] {
             let v = Visit {
                 page: p,
@@ -896,7 +883,7 @@ mod tests {
 
     #[test]
     fn head_has_the_length_but_no_body() {
-        let c = cfg(LOCAL, None);
+        let c = cfg(None);
         let mut v = Visit {
             page: Page::Home,
             head_only: false,
@@ -912,7 +899,7 @@ mod tests {
 
     #[test]
     fn pac_points_at_the_proxy() {
-        let c = cfg("0.0.0.0:18080", None);
+        let c = cfg(None);
         let addr = Addresses::new("192.0.2.5:18080".parse().unwrap(), &c);
         let pac = pac_file(&addr);
         assert!(pac.contains("function FindProxyForURL(url, host)"));
