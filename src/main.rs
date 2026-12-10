@@ -594,6 +594,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         max_connections: sec.max_connections,
         max_connections_per_client: sec.max_connections_per_client,
         log_requests: config.logging.log_requests,
+        welcome: proxy::welcome::WelcomeConfig::from_config(&config),
     });
     println!(
         "Forward proxy (engine, {}) listening on http://{} ({} threads)",

@@ -17,6 +17,7 @@ use crate::proxy::framing::{
     head_may_be_complete, is_connection_auth, scan_response_head, BodyFraming, ChunkProgress,
     ChunkedTracker, MessageError, MessageMetadata, ResponseBody, ResponseHead,
 };
+use crate::proxy::welcome::{self, WelcomeConfig};
 use crate::security::{
     is_blocked_target, is_source_ip_allowed, resolved_addrs_blocked, RateLimiter,
 };
@@ -76,6 +77,9 @@ pub struct EngineConfig {
     /// Emit per-request INFO logs for HTTP forwards and CONNECT tunnels.
     /// (`logging.log_requests`.)
     pub log_requests: bool,
+    /// The welcome page for requests addressed to Bunker itself; `None` =
+    /// off, and such requests are refused as before (`proxy.welcome_page`).
+    pub welcome: Option<WelcomeConfig>,
 }
 
 /// A bidirectional byte stream the proxy relays over. Methods are `async fn`
@@ -132,6 +136,12 @@ pub trait ProxyIo {
     /// never finds anything.
     fn stale(&self) -> bool {
         false
+    }
+    /// The local address of the connection: for a client, the address it
+    /// reached Bunker on. `None` if unknown, which turns the welcome page off
+    /// for that connection.
+    fn local_addr(&self) -> Option<SocketAddr> {
+        None
     }
 }
 
@@ -983,6 +993,40 @@ pub async fn proxy_forward<K: Connect>(
         let last_request = (cfg.max_requests_per_conn > 0 && served >= cfg.max_requests_per_conn)
             || meta.version == 0
             || asks_to_close(&req, &meta);
+        // A request addressed to Bunker itself gets the welcome page instead
+        // of being proxied (to Bunker again, or refused). CONNECT never does.
+        if let Some((welcome, visit)) = cfg.welcome.as_ref().and_then(|w| {
+            let visit = welcome::classify_request(&req, &meta, client.local_addr()?, w)?;
+            Some((w, visit))
+        }) {
+            if cfg.log_requests {
+                debug!(client = %client_ip, page = ?visit.page, "Welcome page");
+            }
+            let check = match visit.page {
+                welcome::Page::Check => Some(
+                    outbound_check(
+                        &connector,
+                        security,
+                        dns_client,
+                        welcome::CHECK_HOST,
+                        welcome::CHECK_PORT,
+                    )
+                    .await,
+                ),
+                _ => None,
+            };
+            // A body still to come is not read; the connection ends instead.
+            let close = last_request || !matches!(rest, BodyRest::Complete);
+            let response = welcome::respond(&visit, welcome, client_ip, check, close);
+            if write_client(&mut client, &response, client_timeout)
+                .await
+                .is_err()
+                || close
+            {
+                break;
+            }
+            continue;
+        }
         let forwarded_for = cfg.forwarded_for.then_some(client_ip);
         let (target, head, body) =
             match rewrite_forward_with_metadata(&req, forwarded_for, Some(&meta)) {
@@ -1301,6 +1345,31 @@ pub async fn proxy_forward<K: Connect>(
     // Return the live upstream (if any) to the pool for cross-connection reuse.
     if let Some(held) = current {
         park(&pool, held);
+    }
+}
+
+/// The welcome page's outbound check: can Bunker reach `host:port`? It takes
+/// the path a client's CONNECT would: the blocklist, the resolver with its
+/// rebinding check, and the connector with its timeout. The connection is
+/// closed again at once. `Err` says why it failed.
+async fn outbound_check<K: Connect>(
+    connector: &K,
+    security: &SecurityConfig,
+    dns_client: &Arc<crate::dns::DnsClient>,
+    host: &str,
+    port: u16,
+) -> welcome::CheckResult {
+    if let Some(reason) = is_blocked_target(host, Some(port), security) {
+        return Err(reason);
+    }
+    let target = Target {
+        host: host.to_string(),
+        port,
+    };
+    match connect_fresh(connector, &target, security, dns_client).await {
+        Ok(_) => Ok(()),
+        Err(AcquireErr::Blocked) => Err(REBINDING),
+        Err(AcquireErr::Failed(why)) => Err(why),
     }
 }
 
@@ -2044,6 +2113,9 @@ mod tokio_backend {
                 Ok(_) => true, // data waiting (n > 0) or closed (n == 0)
             }
         }
+        fn local_addr(&self) -> Option<SocketAddr> {
+            self.0.local_addr().ok()
+        }
     }
 
     /// Opens upstream connections via tokio. Hostname resolution is delegated
@@ -2659,6 +2731,13 @@ mod monoio_backend {
                 Err(e) => e.kind() != std::io::ErrorKind::WouldBlock,
                 Ok(_) => true, // data waiting (n > 0) or closed (n == 0)
             }
+        }
+        fn local_addr(&self) -> Option<SocketAddr> {
+            use std::os::fd::{AsRawFd, BorrowedFd};
+            // SAFETY: as in `stale`: the descriptor belongs to `self.stream`
+            // and is only used for this one call.
+            let fd = unsafe { BorrowedFd::borrow_raw(self.stream.as_raw_fd()) };
+            socket2::SockRef::from(&fd).local_addr().ok()?.as_socket()
         }
     }
 
@@ -3347,6 +3426,7 @@ mod tests {
             max_connections: 0,
             max_connections_per_client: 0,
             log_requests: false,
+            welcome: None,
         }
     }
 
@@ -4813,4 +4893,36 @@ mod tests {
     /// connector that must never be touched. Silence the unused-struct warning.
     #[allow(dead_code)]
     fn _ensure_panic_connect_lives(_pc: PanicConnect) {}
+
+    /// The welcome page's check reports a connection, a refusal by the
+    /// blocklist, and a failed connect, each as such. A local listener
+    /// stands in for the internet.
+    #[tokio::test]
+    async fn outbound_check_reports_what_happened() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let connector = tokio_backend::TokioConnector {
+            connect_timeout: Duration::from_secs(5),
+            tcp_keepalive: crate::config::TcpKeepaliveConfig::default(),
+        };
+        let dns = panic_client(); // literal addresses: never resolved
+        let open = SecurityConfig {
+            block_private_ips: false,
+            ..SecurityConfig::default()
+        };
+        assert_eq!(
+            outbound_check(&connector, &open, &dns, "127.0.0.1", port).await,
+            Ok(())
+        );
+        let blocking = SecurityConfig::default();
+        assert_eq!(
+            outbound_check(&connector, &blocking, &dns, "127.0.0.1", port).await,
+            Err("Private/internal IP blocked")
+        );
+        drop(listener);
+        assert_eq!(
+            outbound_check(&connector, &open, &dns, "127.0.0.1", port).await,
+            Err("connect failed")
+        );
+    }
 }
