@@ -168,6 +168,10 @@ proxy:
     # Connections one client address may hold at once, so no single client
     # can take them all. Raise it for an address shared by many machines.
     max_connections_per_client: 128
+    # The same for programs on the proxy host itself (loopback and its own
+    # addresses): when it uses Bunker as its system proxy they all share one
+    # address. 0 = only max_connections applies.
+    max_connections_per_local_client: 512
     # Raise above 30 if you tunnel over high-latency links
     # and see slowloris-style timeouts on legitimate POSTs.
     header_read_timeout_seconds: 30
@@ -205,9 +209,13 @@ dns:
 
 # Logging (cross-cutting)
 logging:
+  # true: at info, one line per client and host each minute, e.g.
+  #   Requests in the last minute: client=192.168.1.23 host=example.com requests=12 tunnels=3
+  # and at debug, a line per request as well. false: only warnings and
+  # errors (refused requests, failures) are logged, and "level" is ignored.
   log_requests: true
-  # Per-request lines are written at DEBUG; the default level (info) hides
-  # them. Use "debug" to record every request.
+  # "info" keeps the log to the minute summary; "debug" adds a line for
+  # every request, which a busy download writes many times a second.
   level: info
   format: text
   # A relative log_dir is taken from the config file's folder, so "logs"
@@ -541,7 +549,7 @@ Check the log. Each refusal is recorded with the client address and the reason:
 | `Request blocked` | The target is a private or special-purpose address, a blocked host, or a port outside `allowed_ports` (403) |
 | `Connection refused: rate limit exceeded` | The client opened too many connections in the window (429) |
 | `Connection refused: max_connections reached` | The proxy is at its connection limit (503) |
-| `Connection refused: max_connections_per_client reached` | This client already holds `max_connections_per_client` connections (429) |
+| `Connection refused: max_connections_per_client reached` | This client already holds `max_connections_per_client` connections (429); `held` is how many. For programs on the proxy host itself the line names `max_connections_per_local_client`. Each of these refusal lines is logged at most once a minute per client; `suppressed` counts the refusals in between |
 | `Request rejected` / `Malformed request rejected` | The request was not a valid proxy request (400) |
 | `Upstream request failed` | DNS lookup, connect or the origin's response failed (502), or the origin was silent past `upstream_read_timeout_seconds` (504) |
 
@@ -668,7 +676,7 @@ The isolated zone is a separate broadcast domain: a dedicated unmanaged switch, 
 **Why this layout:**
 - **Lab / IoT containment** — noisy or untrusted devices can still reach package mirrors, Git, container registries, and DNS, but only via Bunker, which logs every request and enforces the allowlist plus rate limit.
 - **No accidental WAN exposure** — devices without a default route can't be reached by, and can't reach, anything off the isolated subnet directly. The only listener that talks to both sides is Bunker.
-- **Auditable egress** — everything Bunker refuses or fails to deliver (blocked targets, rate limiting, malformed requests, unreachable upstreams) is logged at the default level in the `log_dir` folder. To record every request, allowed ones included, set `logging.log_requests: true` and `logging.level: debug`; per-request lines are written at DEBUG.
+- **Auditable egress** — everything Bunker refuses or fails to deliver (blocked targets, rate limiting, malformed requests, unreachable upstreams) is logged at the default level in the `log_dir` folder. With `logging.log_requests: true` (the default), allowed requests are summed up once a minute per client and host at the default level; to record every request, set `logging.level: debug` as well; per-request lines are written at DEBUG.
 
 **Bunker `%USERPROFILE%\.bunker\config.yaml` (excerpt):**
 

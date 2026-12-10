@@ -251,13 +251,39 @@ fn local_blocks(addrs: impl IntoIterator<Item = IpAddr>) -> Vec<(IpAddr, u8)> {
     blocks
 }
 
-/// Replace the set of the host's own addresses (see `LOCAL_BLOCKS`).
-/// Returns how many blocks are now held.
+/// The proxy host's own interface addresses, exactly (no /64 widening).
+/// Connections from these come from programs on the proxy host itself, which
+/// get their own per-client connection cap. `LOCAL_BLOCKS` can't be used for
+/// that: the /64 of a global IPv6 address also holds the LAN's other hosts.
+static LOCAL_ADDRS: std::sync::RwLock<Vec<IpAddr>> = std::sync::RwLock::new(Vec::new());
+
+/// Replace the set of the host's own addresses (see `LOCAL_BLOCKS` and
+/// `LOCAL_ADDRS`). Returns how many blocks are now held.
 fn set_local_addresses(addrs: impl IntoIterator<Item = IpAddr>) -> usize {
-    let blocks = local_blocks(addrs);
+    let mut exact: Vec<IpAddr> = Vec::new();
+    for ip in addrs {
+        let ip = normalize_ip(&ip);
+        if !exact.contains(&ip) {
+            exact.push(ip);
+        }
+    }
+    let blocks = local_blocks(exact.iter().copied());
     let held = blocks.len();
     *LOCAL_BLOCKS.write().unwrap_or_else(|p| p.into_inner()) = blocks;
+    *LOCAL_ADDRS.write().unwrap_or_else(|p| p.into_inner()) = exact;
     held
+}
+
+/// True if a connection from `ip` comes from the proxy host itself: a
+/// loopback address, or one of the host's interface addresses as last read
+/// by `refresh_local_addresses`.
+pub fn is_own_address(ip: &IpAddr) -> bool {
+    let ip = normalize_ip(ip);
+    ip.is_loopback()
+        || LOCAL_ADDRS
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(&ip)
 }
 
 /// Re-read the host's interface addresses into the blocked set. Called at
@@ -457,6 +483,7 @@ mod tests {
             rate_limit: RateLimitConfig::default(),
             max_connections: 0,
             max_connections_per_client: 0,
+            max_connections_per_local_client: 0,
             max_request_body_bytes: 0,
             header_read_timeout_seconds: 0,
             upstream_read_timeout_seconds: 0,
@@ -706,6 +733,7 @@ mod tests {
             rate_limit: RateLimitConfig::default(),
             max_connections: 0,
             max_connections_per_client: 0,
+            max_connections_per_local_client: 0,
             max_request_body_bytes: 0,
             header_read_timeout_seconds: 0,
             upstream_read_timeout_seconds: 0,
@@ -730,6 +758,7 @@ mod tests {
             rate_limit: RateLimitConfig::default(),
             max_connections: 0,
             max_connections_per_client: 0,
+            max_connections_per_local_client: 0,
             max_request_body_bytes: 0,
             header_read_timeout_seconds: 0,
             upstream_read_timeout_seconds: 0,
@@ -754,6 +783,7 @@ mod tests {
             rate_limit: RateLimitConfig::default(),
             max_connections: 0,
             max_connections_per_client: 0,
+            max_connections_per_local_client: 0,
             max_request_body_bytes: 0,
             header_read_timeout_seconds: 0,
             upstream_read_timeout_seconds: 0,
@@ -998,6 +1028,7 @@ mod tests {
             rate_limit: RateLimitConfig::default(),
             max_connections: 0,
             max_connections_per_client: 0,
+            max_connections_per_local_client: 0,
             max_request_body_bytes: 0,
             header_read_timeout_seconds: 0,
             upstream_read_timeout_seconds: 0,
@@ -1022,6 +1053,7 @@ mod tests {
             rate_limit: RateLimitConfig::default(),
             max_connections: 0,
             max_connections_per_client: 0,
+            max_connections_per_local_client: 0,
             max_request_body_bytes: 0,
             header_read_timeout_seconds: 0,
             upstream_read_timeout_seconds: 0,
@@ -1311,6 +1343,17 @@ mod tests {
             ..SecurityConfig::default()
         };
         assert!(is_blocked_target("198.51.99.7", Some(445), &off).is_none());
+
+        // For the per-client connection cap only the exact addresses count:
+        // the rest of the /64 is other hosts on the LAN.
+        assert!(is_own_address(&own_v4));
+        assert!(is_own_address(&"::ffff:198.51.99.7".parse().unwrap()));
+        assert!(is_own_address(&own_v6));
+        assert!(!is_own_address(&"2a0f:dead:beef:1::1".parse().unwrap()));
+        assert!(!is_own_address(&"198.51.99.8".parse().unwrap()));
+        // Loopback always does, listed or not.
+        assert!(is_own_address(&"127.0.0.5".parse().unwrap()));
+        assert!(is_own_address(&"::1".parse().unwrap()));
     }
 
     /// The interface list can be read here, and the loopback address is in it.

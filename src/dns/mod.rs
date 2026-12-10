@@ -3,7 +3,7 @@
 mod breaker;
 mod cache;
 mod client;
-mod log_throttle;
+pub(crate) mod log_throttle;
 mod os;
 mod resolver;
 mod server;
