@@ -28,19 +28,16 @@ const PAGE: &str = include_str!("welcome.html");
 const CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; \
                    base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
-/// What the welcome page needs from the config: the DNS port and the
-/// `no_proxy` list, which no request carries. Bunker's address and port come
-/// from each request (the URL, or the connection), never from the config.
+/// What the welcome page needs from the config: the DNS port, which no
+/// request carries. Everything else (Bunker's address and port, the
+/// `no_proxy` network) comes from each request: the URL, or the connection.
 /// `None` in the engine config means the page is off
 /// (`proxy.welcome_page: false`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WelcomeConfig {
     /// The DNS server's port, when the DNS server is on. It listens on the
     /// proxy's IP address (config validation sees to that).
     pub dns_port: Option<u16>,
-    /// What clients reach without the proxy, comma-separated: the same list
-    /// `bunker client` gives (`Config::no_proxy_list`).
-    pub no_proxy: String,
 }
 
 impl WelcomeConfig {
@@ -56,7 +53,6 @@ impl WelcomeConfig {
                 .filter(|d| d.enabled)
                 .and_then(|d| d.listen.parse::<SocketAddr>().ok())
                 .map(|a| a.port()),
-            no_proxy: config.no_proxy_list().join(","),
         })
     }
 }
@@ -268,7 +264,7 @@ pub fn respond(visit: &Visit, cfg: &WelcomeConfig, close: bool) -> Vec<u8> {
         Page::Home => (
             "200 OK",
             "text/html; charset=utf-8",
-            render_page(visit, &addr, &cfg.no_proxy).into_bytes(),
+            render_page(visit, &addr).into_bytes(),
         ),
         Page::Pac => (
             "200 OK",
@@ -344,10 +340,32 @@ impl Addresses {
     fn url(&self) -> String {
         format!("http://{}", self.host_port())
     }
+
+    /// What this client should reach without the proxy: local names, plus
+    /// the network around Bunker's address (the one in the URL), taken as
+    /// a /24 for IPv4 and a /64 for IPv6, the usual LAN sizes. Traffic to
+    /// the LAN stays on the LAN (and would be refused by Bunker with
+    /// `block_private_ips` anyway). Loopback adds nothing more.
+    fn no_proxy(&self) -> String {
+        let mut list = String::from("localhost,127.0.0.1,::1");
+        match self.ip {
+            ip if ip.is_loopback() => {}
+            IpAddr::V4(v4) => {
+                let [a, b, c, _] = v4.octets();
+                list.push_str(&format!(",{a}.{b}.{c}.0/24"));
+            }
+            IpAddr::V6(v6) => {
+                let s = v6.segments();
+                let net = std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0);
+                list.push_str(&format!(",{net}/64"));
+            }
+        }
+        list
+    }
 }
 
 /// Fill the page's `{{NAME}}` placeholders. Every value is HTML-escaped.
-fn render_page(visit: &Visit, addr: &Addresses, no_proxy: &str) -> String {
+fn render_page(visit: &Visit, addr: &Addresses) -> String {
     let show = |on: bool| if on { "" } else { "hidden" };
     let (dns_ip, dns_port) = addr
         .dns
@@ -361,7 +379,7 @@ fn render_page(visit: &Visit, addr: &Addresses, no_proxy: &str) -> String {
             "PROXY_HOST_PORT" => addr.host_port(),
             "PROXY_URL" => addr.url(),
             "PAC_URL" => format!("{}/proxy.pac", addr.url()),
-            "NO_PROXY" => no_proxy.to_string(),
+            "NO_PROXY" => addr.no_proxy(),
             "DNS_IP" => dns_ip.clone(),
             "DNS_PORT" => dns_port.clone(),
             "SHOW_IF_DNS" => show(addr.dns.is_some()).to_string(),
@@ -480,7 +498,6 @@ mod tests {
         let port = |a: &str| a.parse::<SocketAddr>().unwrap().port();
         WelcomeConfig {
             dns_port: dns.map(port),
-            no_proxy: "localhost,127.0.0.1,::1,192.0.2.0/24".to_string(),
         }
     }
 
@@ -771,10 +788,36 @@ mod tests {
         assert!(out.contains("http://[2001:db8::5]:18080"));
     }
 
+    /// `no_proxy` is local names plus the network around the address the
+    /// client used for Bunker: /24 for IPv4, /64 for IPv6.
+    #[test]
+    fn no_proxy_is_the_network_around_the_url_address() {
+        let no_proxy = |local: &str| Addresses::new(local.parse().unwrap(), &cfg(None)).no_proxy();
+        assert_eq!(
+            no_proxy("192.168.1.1:8080"),
+            "localhost,127.0.0.1,::1,192.168.1.0/24"
+        );
+        assert_eq!(
+            no_proxy("10.20.30.40:3128"),
+            "localhost,127.0.0.1,::1,10.20.30.0/24"
+        );
+        assert_eq!(
+            no_proxy("[2001:db8:1:2:aa:bb:cc:dd]:8080"),
+            "localhost,127.0.0.1,::1,2001:db8:1:2::/64"
+        );
+        assert_eq!(
+            no_proxy("[::ffff:192.168.1.1]:8080"),
+            "localhost,127.0.0.1,::1,192.168.1.0/24"
+        );
+        // Loopback: this machine only, nothing more to add.
+        assert_eq!(no_proxy("127.0.0.1:8080"), "localhost,127.0.0.1,::1");
+        assert_eq!(no_proxy("[::1]:8080"), "localhost,127.0.0.1,::1");
+    }
+
     /// Every system follows the README's Linux Client Setup: proxy
     /// configuration, per-application settings (desktop systems), DNS
-    /// configuration and a check; `no_proxy` is the same list
-    /// `bunker client` gives, LAN networks included.
+    /// configuration and a check; `no_proxy` includes the network around
+    /// the address in the URL.
     #[test]
     fn each_system_follows_the_readme_layout() {
         let out = page(Some("0.0.0.0:53"), "192.0.2.5:18080");

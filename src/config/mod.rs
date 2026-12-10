@@ -206,7 +206,7 @@ impl Config {
     /// What clients should reach without the proxy (`no_proxy`): local
     /// names, plus the networks the allowlist names, whose traffic stays on
     /// the LAN. Catch-all entries (`/0`) and loopback ones are left out.
-    /// Used by `bunker client` and the welcome page alike.
+    /// Used by `bunker client`.
     pub fn no_proxy_list(&self) -> Vec<String> {
         let mut no_proxy: Vec<String> = ["localhost", "127.0.0.1", "::1"]
             .iter()
