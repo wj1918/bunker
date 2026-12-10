@@ -137,8 +137,6 @@ pub struct Visit {
     pub page: Page,
     /// HEAD: the response without its body.
     pub head_only: bool,
-    /// The request came in absolute form: the browser is set to use the proxy.
-    pub proxied: bool,
     pub os: Os,
     /// Bunker's address as this client uses it: from the URL, for a direct
     /// visit; the address the connection came in on, through the proxy.
@@ -257,7 +255,6 @@ fn classify_with<'a>(
     Some(Visit {
         page,
         head_only: method == "HEAD",
-        proxied,
         os: detect_os(header(b"sec-ch-ua-platform"), header(b"user-agent")),
         local,
     })
@@ -270,13 +267,13 @@ fn strip_http_scheme(target: &str) -> Option<&str> {
 }
 
 /// Build the whole HTTP response for a visit. `close` adds `Connection: close`.
-pub fn respond(visit: &Visit, cfg: &WelcomeConfig, client: IpAddr, close: bool) -> Vec<u8> {
+pub fn respond(visit: &Visit, cfg: &WelcomeConfig, close: bool) -> Vec<u8> {
     let addr = Addresses::new(visit.local, cfg);
     let (status, content_type, body): (&str, &str, Vec<u8>) = match visit.page {
         Page::Home => (
             "200 OK",
             "text/html; charset=utf-8",
-            render_page(visit, &addr, client).into_bytes(),
+            render_page(visit, &addr).into_bytes(),
         ),
         Page::Pac => (
             "200 OK",
@@ -355,7 +352,7 @@ impl Addresses {
 }
 
 /// Fill the page's `{{NAME}}` placeholders. Every value is HTML-escaped.
-fn render_page(visit: &Visit, addr: &Addresses, client: IpAddr) -> String {
+fn render_page(visit: &Visit, addr: &Addresses) -> String {
     let show = |on: bool| if on { "" } else { "hidden" };
     let (dns_ip, dns_port) = addr
         .dns
@@ -364,7 +361,6 @@ fn render_page(visit: &Visit, addr: &Addresses, client: IpAddr) -> String {
     render(PAGE, |name| {
         let value = match name {
             "OS" => visit.os.token().to_string(),
-            "CLIENT_IP" => normalize_ip(&client).to_string(),
             "PROXY_IP" => addr.ip.to_string(),
             "PROXY_PORT" => addr.port.to_string(),
             "PROXY_HOST_PORT" => addr.host_port(),
@@ -372,8 +368,6 @@ fn render_page(visit: &Visit, addr: &Addresses, client: IpAddr) -> String {
             "PAC_URL" => format!("{}/proxy.pac", addr.url()),
             "DNS_IP" => dns_ip.clone(),
             "DNS_PORT" => dns_port.clone(),
-            "SHOW_IF_PROXIED" => show(visit.proxied).to_string(),
-            "SHOW_IF_DIRECT" => show(!visit.proxied).to_string(),
             "SHOW_IF_DNS" => show(addr.dns.is_some()).to_string(),
             "SHOW_IF_DNS_PORT_NOT_53" => {
                 show(addr.dns.is_some_and(|(_, port)| port != 53)).to_string()
@@ -512,7 +506,6 @@ mod tests {
     fn origin_form_to_bunker_is_the_page() {
         let v = visit_for("GET", "/", Some("127.0.0.1:18080")).unwrap();
         assert_eq!(v.page, Page::Home);
-        assert!(!v.proxied, "a direct visit does not use the proxy");
         assert!(!v.head_only);
         let v = visit_for("GET", "/proxy.pac", Some("127.0.0.1:18080")).unwrap();
         assert_eq!(v.page, Page::Pac);
@@ -521,10 +514,9 @@ mod tests {
     }
 
     #[test]
-    fn absolute_form_to_bunker_is_the_page_and_says_proxied() {
+    fn absolute_form_to_bunker_is_the_page() {
         let v = visit_for("GET", "http://127.0.0.1:18080/", Some("127.0.0.1:18080")).unwrap();
         assert_eq!(v.page, Page::Home);
-        assert!(v.proxied, "absolute form means the browser uses the proxy");
         let v = visit_for("GET", "HTTP://127.0.0.1:18080", None).unwrap();
         assert_eq!(v.page, Page::Home);
         let v = visit_for("GET", "http://127.0.0.1:18080/nope", None).unwrap();
@@ -637,11 +629,9 @@ mod tests {
         ] {
             let v = classify("GET", "/", &host(h), local, &c).unwrap();
             assert_eq!(v.local, want.parse().unwrap(), "{h}");
-            assert!(!v.proxied);
         }
         let v = classify("GET", "/", &host("192.168.1.5:9000"), local, &c).unwrap();
-        let page =
-            String::from_utf8(respond(&v, &c, "192.168.1.23".parse().unwrap(), false)).unwrap();
+        let page = String::from_utf8(respond(&v, &c, false)).unwrap();
         assert!(page.contains("http://192.168.1.5:9000/proxy.pac"));
         assert!(
             !page.contains("172.17.0.2"),
@@ -662,13 +652,7 @@ mod tests {
         for method in ["POST", "PUT", "DELETE", "OPTIONS", "get"] {
             let v = visit_for(method, "/", Some("127.0.0.1:18080")).unwrap();
             assert_eq!(v.page, Page::MethodNotAllowed, "{method}");
-            let out = String::from_utf8(respond(
-                &v,
-                &cfg(LOCAL, None),
-                "127.0.0.1".parse().unwrap(),
-                false,
-            ))
-            .unwrap();
+            let out = String::from_utf8(respond(&v, &cfg(LOCAL, None), false)).unwrap();
             assert!(out.starts_with("HTTP/1.1 405 "), "{out}");
             assert!(out.contains("\r\nAllow: GET, HEAD\r\n"));
         }
@@ -739,13 +723,7 @@ mod tests {
         let local: SocketAddr = LOCAL.parse().unwrap();
         let v = classify("GET", "/", &headers, local, &cfg(LOCAL, None)).unwrap();
         assert_eq!(v.os, Os::Windows);
-        let page = String::from_utf8(respond(
-            &v,
-            &cfg(LOCAL, None),
-            "127.0.0.1".parse().unwrap(),
-            false,
-        ))
-        .unwrap();
+        let page = String::from_utf8(respond(&v, &cfg(LOCAL, None), false)).unwrap();
         assert!(!page.contains("alert(1)"), "the User-Agent is never shown");
         assert!(page.contains("data-os=\"windows\""));
     }
@@ -773,51 +751,39 @@ mod tests {
         assert_eq!(out, "a {{Y}} b {{Y}} {{");
     }
 
-    fn page(proxied: bool, dns: Option<&str>, local: &str) -> String {
+    fn page(dns: Option<&str>, local: &str) -> String {
         let c = cfg("0.0.0.0:18080", dns);
         let v = Visit {
             page: Page::Home,
             head_only: false,
-            proxied,
             os: Os::Linux,
             local: local.parse().unwrap(),
         };
-        let out = respond(&v, &c, "::ffff:192.0.2.23".parse().unwrap(), false);
+        let out = respond(&v, &c, false);
         String::from_utf8(out).unwrap()
     }
 
     #[test]
     fn the_page_uses_the_address_the_client_reached() {
-        let out = page(false, None, "192.0.2.5:18080");
+        let out = page(None, "192.0.2.5:18080");
         assert!(out.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(!out.contains("{{"), "a placeholder was left unfilled");
-        assert!(out.contains("You are connected as <strong>192.0.2.23</strong>"));
         assert!(out.contains("http://192.0.2.5:18080/proxy.pac"));
         assert!(out.contains("git config --global http.proxy http://192.0.2.5:18080"));
         // IPv6: brackets in URLs, none in host fields.
-        let out = page(true, None, "[2001:db8::5]:18080");
+        let out = page(None, "[2001:db8::5]:18080");
         assert!(out.contains("http://[2001:db8::5]:18080"));
     }
 
     #[test]
-    fn the_page_says_whether_the_browser_uses_the_proxy() {
-        let direct = page(false, None, "192.0.2.5:18080");
-        let proxied = page(true, None, "192.0.2.5:18080");
-        assert!(direct.contains("id=\"proxied\" hidden"));
-        assert!(!direct.contains("id=\"direct\" hidden"));
-        assert!(!proxied.contains("id=\"proxied\" hidden"));
-        assert!(proxied.contains("id=\"direct\" hidden"));
-    }
-
-    #[test]
     fn the_dns_parts_show_only_with_dns_on() {
-        let off = page(false, None, "192.0.2.5:18080");
+        let off = page(None, "192.0.2.5:18080");
         assert!(off.contains("<section id=\"dns\" hidden"));
-        let on = page(false, Some("0.0.0.0:53"), "192.0.2.5:18080");
+        let on = page(Some("0.0.0.0:53"), "192.0.2.5:18080");
         assert!(on.contains("<section id=\"dns\" >"));
         assert!(on.contains("nslookup -port=53 example.com 192.0.2.5"));
         assert!(on.contains("id=\"dns-port\" hidden"));
-        let odd_port = page(false, Some("192.0.2.5:5353"), "192.0.2.5:18080");
+        let odd_port = page(Some("192.0.2.5:5353"), "192.0.2.5:18080");
         assert!(odd_port.contains("nslookup -port=5353 example.com 192.0.2.5"));
         assert!(!odd_port.contains("id=\"dns-port\" hidden"));
     }
@@ -835,7 +801,7 @@ mod tests {
             ("[::]:53", "[::ffff:192.0.2.5]:18080", "192.0.2.5"),
             ("192.0.2.6:53", "192.0.2.5:18080", "192.0.2.5"),
         ] {
-            let out = page(false, Some(dns), local);
+            let out = page(Some(dns), local);
             assert!(
                 out.contains(&format!("nslookup -port=53 example.com {want}")),
                 "dns {dns}, client reached {local}"
@@ -854,11 +820,10 @@ mod tests {
             let v = Visit {
                 page: p,
                 head_only: false,
-                proxied: false,
                 os: Os::Unknown,
                 local: LOCAL.parse().unwrap(),
             };
-            let out = respond(&v, &c, "127.0.0.1".parse().unwrap(), true);
+            let out = respond(&v, &c, true);
             let head = String::from_utf8_lossy(&out);
             for h in [
                 "\r\nCache-Control: no-store\r\n",
@@ -877,13 +842,12 @@ mod tests {
         let mut v = Visit {
             page: Page::Home,
             head_only: false,
-            proxied: false,
             os: Os::Unknown,
             local: LOCAL.parse().unwrap(),
         };
-        let get = respond(&v, &c, "127.0.0.1".parse().unwrap(), false);
+        let get = respond(&v, &c, false);
         v.head_only = true;
-        let head = respond(&v, &c, "127.0.0.1".parse().unwrap(), false);
+        let head = respond(&v, &c, false);
         let head_end = get.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
         assert_eq!(head, get[..head_end]);
     }
@@ -901,11 +865,10 @@ mod tests {
         let v = Visit {
             page: Page::Pac,
             head_only: false,
-            proxied: false,
             os: Os::Unknown,
             local: "192.0.2.5:18080".parse().unwrap(),
         };
-        let out = String::from_utf8(respond(&v, &c, "192.0.2.9".parse().unwrap(), false)).unwrap();
+        let out = String::from_utf8(respond(&v, &c, false)).unwrap();
         assert!(out.contains("\r\nContent-Type: application/x-ns-proxy-autoconfig\r\n"));
     }
 

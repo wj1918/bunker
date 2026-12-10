@@ -1059,7 +1059,7 @@ pub async fn proxy_forward<K: Connect>(
             }
             // A body still to come is not read; the connection ends instead.
             let close = last_request || !matches!(rest, BodyRest::Complete);
-            let response = welcome::respond(&visit, welcome, client_ip, close);
+            let response = welcome::respond(&visit, welcome, close);
             if write_client(&mut client, &response, client_timeout)
                 .await
                 .is_err()

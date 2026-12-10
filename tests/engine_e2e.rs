@@ -720,12 +720,9 @@ fn welcome_page_is_served_on_the_proxy_port() {
         let mut client = connect(proxy);
         // Direct (origin form), then through the proxy (absolute form), on
         // one keep-alive connection.
-        for (request, proxied) in [
-            (format!("GET / HTTP/1.1\r\nHost: {proxy}\r\n\r\n"), false),
-            (
-                format!("GET http://{proxy}/ HTTP/1.1\r\nHost: {proxy}\r\n\r\n"),
-                true,
-            ),
+        for request in [
+            format!("GET / HTTP/1.1\r\nHost: {proxy}\r\n\r\n"),
+            format!("GET http://{proxy}/ HTTP/1.1\r\nHost: {proxy}\r\n\r\n"),
         ] {
             client.write_all(request.as_bytes()).unwrap();
             let (head, body) = read_sized_response(&mut client);
@@ -739,12 +736,7 @@ fn welcome_page_is_served_on_the_proxy_port() {
             let csp = header(&head, "content-security-policy").unwrap();
             assert!(csp.starts_with("default-src 'none';"), "{csp}");
             let page = String::from_utf8(body).unwrap();
-            assert!(page.contains("You are connected as <strong>127.0.0.1</strong>"));
             assert!(page.contains(&format!("http://{proxy}/proxy.pac")));
-            assert!(
-                page.contains("id=\"proxied\" hidden") != proxied,
-                "proxied={proxied}"
-            );
             assert!(!page.contains("{{"), "a placeholder was left unfilled");
         }
 
