@@ -247,9 +247,29 @@ impl Config {
             crate::security::check_blocked_host_entry(entry)?;
         }
         if let Some(dns) = self.dns.as_ref().filter(|d| d.enabled) {
-            dns.listen
+            let dns_addr = dns
+                .listen
                 .parse::<std::net::SocketAddr>()
                 .map_err(|_| format!("dns.listen {:?} is not ip:port", dns.listen))?;
+            // Clients are given one address for both: the welcome page
+            // advises the proxy's address as the DNS server. A DNS server on
+            // another address (or 0.0.0.0 against a proxy on ::) would leave
+            // them set to an address where no DNS server answers.
+            if self.proxy.enabled {
+                let proxy_addr: std::net::SocketAddr =
+                    self.proxy.listen.parse().expect("checked above");
+                let ip = |a: std::net::SocketAddr| crate::security::normalize_ip(&a.ip());
+                if ip(dns_addr) != ip(proxy_addr) {
+                    return Err(format!(
+                        "dns.listen {} must use the same IP address as proxy.listen {} \
+                         (the port may differ): clients use one address for both. \
+                         Use dns.listen: \"{}\"",
+                        dns.listen,
+                        self.proxy.listen,
+                        std::net::SocketAddr::new(proxy_addr.ip(), dns_addr.port())
+                    ));
+                }
+            }
             for upstream in dns.get_upstreams() {
                 upstream.parse::<std::net::SocketAddr>().map_err(|_| {
                     format!(
@@ -2422,6 +2442,44 @@ app:
                 .unwrap_err();
             assert!(err.contains("proxy.worker_threads"), "{err}");
         }
+    }
+
+    /// The welcome page advises the proxy's address as the DNS server, so
+    /// the DNS server must listen on that address (any port).
+    #[test]
+    fn dns_listens_on_the_proxys_ip_address() {
+        let both = |proxy: &str, dns: &str| {
+            config_from(&format!(
+                "proxy:\n  listen: \"{proxy}\"\ndns:\n  enabled: true\n  listen: \"{dns}\"\n"
+            ))
+            .validate()
+        };
+        for (proxy, dns) in [
+            ("127.0.0.1:8080", "127.0.0.1:53"),
+            ("0.0.0.0:8080", "0.0.0.0:53"),
+            ("[::]:8080", "[::]:5353"),
+            ("192.168.1.5:3128", "192.168.1.5:53"),
+            ("[::ffff:192.168.1.5]:8080", "192.168.1.5:53"),
+        ] {
+            assert!(both(proxy, dns).is_ok(), "{proxy} {dns}");
+        }
+        for (proxy, dns) in [
+            ("192.168.1.5:8080", "192.168.1.6:53"),
+            ("192.168.1.5:8080", "0.0.0.0:53"),
+            ("0.0.0.0:8080", "[::]:53"),
+            ("127.0.0.1:8080", "[::1]:53"),
+        ] {
+            let err = both(proxy, dns).unwrap_err();
+            assert!(err.contains("must use the same IP address"), "{err}");
+        }
+        let err = both("192.168.1.5:8080", "0.0.0.0:53").unwrap_err();
+        assert!(err.contains("Use dns.listen: \"192.168.1.5:53\""), "{err}");
+        // With the proxy off, the DNS server may listen anywhere.
+        let dns_only = config_from(
+            "proxy:\n  enabled: false\n  listen: \"127.0.0.1:8080\"\n\
+             dns:\n  enabled: true\n  listen: \"0.0.0.0:53\"\n",
+        );
+        assert!(dns_only.validate().is_ok());
     }
 
     /// Regression: zeros were accepted. `max_requests: 0` refused every
