@@ -590,7 +590,7 @@ mod tests {
             asked.set(asked.get() + 1);
             Some(LOCAL.parse().unwrap())
         };
-        let mut check = |req: &str| {
+        let check = |req: &str| {
             let RequestHead::Complete { meta, .. } = parse_request_head(req.as_bytes(), 0) else {
                 panic!("{req}");
             };
