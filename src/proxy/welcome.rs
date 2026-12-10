@@ -20,26 +20,13 @@ use crate::proxy::framing::MessageMetadata;
 use crate::security::{normalize_ip, split_host_port};
 use std::net::{IpAddr, SocketAddr};
 
-/// The reserved top-level name Bunker's DNS server answers for the page's DNS
-/// check: `<random>.<address label>.bunker-check` points at Bunker. It is not
-/// a real top-level domain, so no other DNS server answers it.
-pub const DNS_CHECK_DOMAIN: &str = "bunker-check";
-/// TTL of the DNS check's answer. The page uses a fresh random name each time,
-/// so a short TTL only keeps the names from piling up in caches.
-pub const DNS_CHECK_TTL: u32 = 5;
-
 /// The page, embedded at build time. It loads nothing from anywhere else.
 const PAGE: &str = include_str!("welcome.html");
 
-/// A 1x1 transparent GIF: what the DNS check loads.
-const PIXEL_GIF: &[u8] = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;";
-
-/// Content-Security-Policy for every welcome response. Nothing may load from
-/// outside Bunker; inline script and style are the page's own. The DNS check
-/// loads its image from a `*.bunker-check` name that points at Bunker.
+/// Content-Security-Policy for every welcome response. Nothing may load,
+/// from Bunker or anywhere else; inline script and style are the page's own.
 const CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; \
-                   img-src 'self' http://*.bunker-check:*; connect-src 'none'; base-uri 'none'; \
-                   form-action 'none'; frame-ancestors 'none'";
+                   base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 /// What the welcome page needs from the config. `None` in the engine config
 /// means the page is off (`proxy.welcome_page: false`).
@@ -133,8 +120,6 @@ pub enum Page {
     Home,
     /// `/proxy.pac`: the proxy auto-config file.
     Pac,
-    /// `/dns-check.gif`: the image the DNS check loads.
-    DnsCheck,
     /// Any other path.
     NotFound,
     /// A method other than GET or HEAD.
@@ -176,9 +161,8 @@ pub fn classify_request(
 ///
 /// For Bunker: an origin-form request whose Host, or an absolute-form
 /// `http://` request whose authority, is an IP address the proxy listener
-/// accepts on, with the proxy's port. Host names never are, except a
-/// DNS-check name asking for the check image. CONNECT never is: a tunnel to
-/// Bunker's own address stays refused.
+/// accepts on, with the proxy's port. Host names never are. CONNECT never
+/// is: a tunnel to Bunker's own address stays refused.
 pub fn classify(
     method: &str,
     target: &str,
@@ -222,9 +206,7 @@ pub fn classify(
     let by_address = host
         .parse::<IpAddr>()
         .is_ok_and(|ip| listener_accepts(normalize_ip(&ip), local, cfg.listen));
-    // A DNS-check name gets the check image and nothing else.
-    let check_name = !by_address && is_dns_check_name(host);
-    if !by_address && !check_name {
+    if !by_address {
         return None;
     }
 
@@ -235,13 +217,9 @@ pub fn classify(
         match path {
             "" | "/" => Page::Home,
             "/proxy.pac" => Page::Pac,
-            "/dns-check.gif" => Page::DnsCheck,
             _ => Page::NotFound,
         }
     };
-    if check_name && page != Page::DnsCheck {
-        return None;
-    }
     Some(Visit {
         page,
         head_only: method == "HEAD",
@@ -255,15 +233,6 @@ pub fn classify(
 fn strip_http_scheme(target: &str) -> Option<&str> {
     let head = target.get(..7)?;
     head.eq_ignore_ascii_case("http://").then(|| &target[7..])
-}
-
-/// Whether `host` (port and trailing dot already removed) is a DNS-check
-/// name: `<something>.bunker-check`, any case.
-fn is_dns_check_name(host: &str) -> bool {
-    host.len() > DNS_CHECK_DOMAIN.len() + 1
-        && host
-            .get(host.len() - DNS_CHECK_DOMAIN.len() - 1..)
-            .is_some_and(|tail| tail.eq_ignore_ascii_case(".bunker-check"))
 }
 
 /// Whether the proxy listener takes connections to `ip`: the address the
@@ -295,7 +264,6 @@ pub fn respond(visit: &Visit, cfg: &WelcomeConfig, client: IpAddr, close: bool) 
             "application/x-ns-proxy-autoconfig",
             pac_file(&addr).into_bytes(),
         ),
-        Page::DnsCheck => ("200 OK", "image/gif", PIXEL_GIF.to_vec()),
         Page::NotFound => (
             "404 Not Found",
             "text/plain; charset=utf-8",
@@ -370,40 +338,17 @@ impl Addresses {
     fn url(&self) -> String {
         format!("http://{}", self.host_port())
     }
-
-    /// The address label the DNS check name carries, e.g. `192-168-1-5`, or
-    /// `None` where the check can't work (DNS off, or a link-local IPv6
-    /// address, which needs a zone a name can't carry).
-    fn dns_check_label(&self) -> Option<String> {
-        self.dns?;
-        match self.ip {
-            IpAddr::V4(v4) => Some(v4.to_string().replace('.', "-")),
-            IpAddr::V6(v6) if (v6.segments()[0] & 0xffc0) == 0xfe80 => None,
-            IpAddr::V6(v6) => Some(v6.to_string().replace(':', "-")),
-        }
-    }
 }
 
-/// Fill the page's `{{NAME}}` placeholders. Every value is HTML-escaped,
-/// except the one inside the JSON config block, which is JSON-encoded with
-/// `<`, `>` and `&` escaped so it can't end the script element.
+/// Fill the page's `{{NAME}}` placeholders. Every value is HTML-escaped.
 fn render_page(visit: &Visit, addr: &Addresses, client: IpAddr) -> String {
     let show = |on: bool| if on { "" } else { "hidden" };
-    let dns_check = addr
-        .dns_check_label()
-        .map(|label| format!("{label}.{DNS_CHECK_DOMAIN}:{}", addr.port));
-    let config_json = format!(
-        "{{\"proxied\":{},\"dnsCheck\":{}}}",
-        visit.proxied,
-        dns_check.as_deref().map_or("null".to_string(), json_string)
-    );
     let (dns_ip, dns_port) = addr
         .dns
         .map(|(ip, port)| (ip.to_string(), port.to_string()))
         .unwrap_or_default();
     render(PAGE, |name| {
         let value = match name {
-            "CONFIG_JSON" => return Some(config_json.clone()),
             "OS" => visit.os.token().to_string(),
             "CLIENT_IP" => normalize_ip(&client).to_string(),
             "PROXY_IP" => addr.ip.to_string(),
@@ -519,37 +464,6 @@ fn pac_file(addr: &Addresses) -> String {
          \x20 return {proxy};\n\
          }}\n"
     )
-}
-/// The DNS check's answer for `name`, as asked by `client`: `None` if the name
-/// isn't a DNS-check name (answer it as usual), `Some(None)` if it is one
-/// but names no address of this machine (no such name), and `Some(Some(ip))`
-/// to answer with `ip`.
-///
-/// The name carries the address: `<random>.<address label>.bunker-check`,
-/// with `.` or `:` written as `-`. Only this machine's own addresses are
-/// answered, so the name can't be made to point anywhere else. Loopback is
-/// answered only to a client on this machine.
-pub fn dns_check_answer(name: &str, client: IpAddr) -> Option<Option<IpAddr>> {
-    let name = name.trim_end_matches('.').to_ascii_lowercase();
-    let rest = name.strip_suffix(DNS_CHECK_DOMAIN)?.strip_suffix('.')?;
-    let label = rest.rsplit('.').next().unwrap_or("");
-    // A random part must come first; the address alone is not a check name.
-    if label.len() == rest.len() {
-        return Some(None);
-    }
-    let ip = label
-        .replace('-', ".")
-        .parse::<std::net::Ipv4Addr>()
-        .map(IpAddr::V4)
-        .or_else(|_| label.replace('-', ":").parse::<IpAddr>())
-        .ok()
-        .map(|ip| normalize_ip(&ip));
-    let ip = ip.filter(|ip| {
-        !ip.is_unspecified()
-            && crate::dns::is_this_machine(ip)
-            && (!ip.is_loopback() || normalize_ip(&client).is_loopback())
-    });
-    Some(ip)
 }
 
 #[cfg(test)]
@@ -692,26 +606,6 @@ mod tests {
     }
 
     #[test]
-    fn dns_check_names_are_bunkers_own() {
-        let v = visit_for(
-            "GET",
-            "/dns-check.gif",
-            Some("ab12.127-0-0-1.bunker-check:18080"),
-        )
-        .unwrap();
-        assert_eq!(v.page, Page::DnsCheck);
-        assert!(visit_for("GET", "/", Some("bunker-check:18080")).is_none());
-        assert!(visit_for("GET", "/", Some("xbunker-check:18080")).is_none());
-        // A check name gets the image only, never the page or the PAC file.
-        for path in ["/", "/proxy.pac", "/other"] {
-            assert!(
-                visit_for("GET", path, Some("ab12.127-0-0-1.bunker-check:18080")).is_none(),
-                "{path}"
-            );
-        }
-    }
-
-    #[test]
     fn os_is_detected_from_client_hints_then_user_agent() {
         assert_eq!(detect_os(Some("\"Windows\""), None), Os::Windows);
         assert_eq!(detect_os(Some("\"macOS\""), Some("Windows")), Os::Mac);
@@ -809,11 +703,9 @@ mod tests {
         assert!(out.contains("You are connected as <strong>192.0.2.23</strong>"));
         assert!(out.contains("http://192.0.2.5:18080/proxy.pac"));
         assert!(out.contains("git config --global http.proxy http://192.0.2.5:18080"));
-        assert!(out.contains(r#"{"proxied":false,"dnsCheck":null}"#));
         // IPv6: brackets in URLs, none in host fields.
         let out = page(true, None, "[2001:db8::5]:18080");
         assert!(out.contains("http://[2001:db8::5]:18080"));
-        assert!(out.contains(r#"{"proxied":true,"dnsCheck":null}"#));
     }
 
     #[test]
@@ -832,7 +724,6 @@ mod tests {
         assert!(off.contains("<section id=\"dns\" hidden"));
         let on = page(false, Some("0.0.0.0:53"), "192.0.2.5:18080");
         assert!(on.contains("<section id=\"dns\" >"));
-        assert!(on.contains(r#""dnsCheck":"192-0-2-5.bunker-check:18080""#));
         assert!(on.contains("nslookup -port=53 example.com 192.0.2.5"));
         assert!(on.contains("id=\"dns-port\" hidden"));
         let odd_port = page(false, Some("192.0.2.6:5353"), "192.0.2.5:18080");
@@ -843,7 +734,7 @@ mod tests {
     #[test]
     fn responses_carry_the_security_headers() {
         let c = cfg(LOCAL, None);
-        for p in [Page::Home, Page::Pac, Page::DnsCheck, Page::NotFound] {
+        for p in [Page::Home, Page::Pac, Page::NotFound] {
             let v = Visit {
                 page: p,
                 head_only: false,
@@ -911,60 +802,5 @@ mod tests {
         assert_eq!(WelcomeConfig::from_config(&config), None);
         let config: Config = serde_yaml_ng::from_str("proxy:\n  welcome_page: false\n").unwrap();
         assert_eq!(WelcomeConfig::from_config(&config), None);
-    }
-
-    #[test]
-    fn dns_check_answers_only_this_machines_addresses() {
-        let local: IpAddr = "127.0.0.1".parse().unwrap();
-        let lan: IpAddr = "192.0.2.23".parse().unwrap();
-        assert_eq!(dns_check_answer("example.com", lan), None);
-        assert_eq!(
-            dns_check_answer("ab.127-0-0-1.bunker-check.", local),
-            Some(Some(local))
-        );
-        assert_eq!(
-            dns_check_answer("AB.0--1.Bunker-Check", local),
-            Some(Some("::1".parse().unwrap()))
-        );
-        // Loopback only to a client on this machine.
-        assert_eq!(
-            dns_check_answer("ab.127-0-0-1.bunker-check", lan),
-            Some(None)
-        );
-        // Not this machine, not an address, or no random part: no such name.
-        assert_eq!(
-            dns_check_answer("ab.192-0-2-99.bunker-check", lan),
-            Some(None)
-        );
-        assert_eq!(dns_check_answer("ab.nope.bunker-check", lan), Some(None));
-        assert_eq!(
-            dns_check_answer("127-0-0-1.bunker-check", local),
-            Some(None)
-        );
-        assert_eq!(
-            dns_check_answer("ab.0-0-0-0.bunker-check", local),
-            Some(None)
-        );
-        // Each of this machine's own addresses is answered.
-        for interface in if_addrs::get_if_addrs().unwrap() {
-            let ip = interface.ip();
-            if ip.is_loopback() {
-                continue;
-            }
-            if let IpAddr::V6(v6) = ip {
-                if (v6.segments()[0] & 0xffc0) == 0xfe80 {
-                    continue;
-                }
-            }
-            let label = match ip {
-                IpAddr::V4(v4) => v4.to_string().replace('.', "-"),
-                IpAddr::V6(v6) => v6.to_string().replace(':', "-"),
-            };
-            assert_eq!(
-                dns_check_answer(&format!("r.{label}.bunker-check"), lan),
-                Some(Some(ip)),
-                "{ip}"
-            );
-        }
     }
 }

@@ -60,11 +60,6 @@ footer { margin-top: 36px; font-size: 13px; }
   <p id="direct" {{SHOW_IF_DIRECT}}>This browser does not use the proxy yet: it opened this page directly. The settings for your system are below.</p>
 </div>
 
-<div class="card" {{SHOW_IF_DNS}}>
-  <h2>Check</h2>
-  <p>Does this device use Bunker's DNS server? <span id="dns-out" class="muted">Testing needs JavaScript.</span></p>
-</div>
-
 <h2>Set up this device</h2>
 <p class="muted">Pick your system. Each box has a copy button.</p>
 <div class="tabs" id="tabs" role="tablist" hidden>
@@ -215,20 +210,9 @@ npm config set https-proxy {{PROXY_URL}}</pre></div>
 </footer>
 </main>
 
-<script type="application/json" id="bunker-config">{{CONFIG_JSON}}</script>
 <script>
 (function () {
   "use strict";
-  var config = {};
-  try {
-    config = JSON.parse(document.getElementById("bunker-config").textContent);
-  } catch (e) { /* the page works without it */ }
-
-  function say(el, text, tone) {
-    el.textContent = text;
-    el.className = tone || "";
-  }
-
   // Tabs: open the one for the visitor's system.
   document.documentElement.className = "js";
   var tabs = document.getElementById("tabs");
@@ -287,41 +271,6 @@ npm config set https-proxy {{PROXY_URL}}</pre></div>
       });
       snip.appendChild(button);
     })(snips[s]);
-  }
-
-  // DNS check: load an image from a random name only Bunker's DNS server
-  // answers. If it loads, this device looks names up through Bunker.
-  var dnsOut = document.getElementById("dns-out");
-  if (config.proxied) {
-    say(dnsOut, "Not tested: this browser uses the proxy, which looks up names for it. Test other programs with the nslookup command below.", "muted");
-  } else if (!config.dnsCheck) {
-    say(dnsOut, "Can't be tested from this address. Use the nslookup command below.", "muted");
-  } else {
-    var bytes = new Uint8Array(6);
-    if (window.crypto && window.crypto.getRandomValues) {
-      window.crypto.getRandomValues(bytes);
-    } else {
-      for (var k = 0; k < bytes.length; k++) { bytes[k] = Math.floor(Math.random() * 256); }
-    }
-    var label = "";
-    for (var n = 0; n < bytes.length; n++) { label += (bytes[n] + 256).toString(16).slice(1); }
-    var finished = false;
-    var finish = function (passed) {
-      if (finished) { return; }
-      finished = true;
-      clearTimeout(timer);
-      if (passed) {
-        say(dnsOut, "Yes, it does.", "ok");
-      } else {
-        say(dnsOut, "No. This device (or this browser's own secure DNS) uses another DNS server. See the DNS settings for your system.", "bad");
-      }
-    };
-    var timer = setTimeout(function () { finish(false); }, 6000);
-    var image = new Image();
-    image.onload = function () { finish(true); };
-    image.onerror = function () { finish(false); };
-    say(dnsOut, "Testing…", "muted");
-    image.src = "http://" + label + "." + config.dnsCheck + "/dns-check.gif";
   }
 })();
 </script>

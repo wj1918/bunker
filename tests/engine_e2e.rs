@@ -742,7 +742,7 @@ fn welcome_page_is_served_on_the_proxy_port() {
             assert!(page.contains("You are connected as <strong>127.0.0.1</strong>"));
             assert!(page.contains(&format!("http://{proxy}/proxy.pac")));
             assert!(
-                page.contains(&format!("\"proxied\":{proxied}")),
+                page.contains("id=\"proxied\" hidden") != proxied,
                 "proxied={proxied}"
             );
             assert!(!page.contains("{{"), "a placeholder was left unfilled");
