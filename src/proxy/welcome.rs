@@ -312,17 +312,12 @@ struct Addresses {
 impl Addresses {
     fn new(local: SocketAddr, cfg: &WelcomeConfig) -> Addresses {
         let ip = normalize_ip(&local.ip());
-        // A DNS server on all addresses is reached at the same address as
-        // the proxy, if the family fits; a specific one at its own.
-        let dns = cfg.dns.map(|dns| {
-            let dns_ip = normalize_ip(&dns.ip());
-            let same_family = dns_ip.is_ipv4() == ip.is_ipv4() || dns_ip.is_ipv6();
-            if dns_ip.is_unspecified() && same_family {
-                (ip, dns.port())
-            } else {
-                (dns_ip, dns.port())
-            }
-        });
+        // The DNS server is advised at the address the client reached the
+        // proxy on, with the DNS port: the one address the client is known
+        // to reach Bunker at. The DNS listen address itself can be a
+        // wildcard (0.0.0.0, ::), which is no address to give a client, or
+        // of the other IP family than the client's.
+        let dns = cfg.dns.map(|dns| (ip, dns.port()));
         Addresses {
             ip,
             port: cfg.listen.port(),
@@ -726,9 +721,34 @@ mod tests {
         assert!(on.contains("<section id=\"dns\" >"));
         assert!(on.contains("nslookup -port=53 example.com 192.0.2.5"));
         assert!(on.contains("id=\"dns-port\" hidden"));
-        let odd_port = page(false, Some("192.0.2.6:5353"), "192.0.2.5:18080");
-        assert!(odd_port.contains("nslookup -port=5353 example.com 192.0.2.6"));
+        let odd_port = page(false, Some("192.0.2.5:5353"), "192.0.2.5:18080");
+        assert!(odd_port.contains("nslookup -port=5353 example.com 192.0.2.5"));
         assert!(!odd_port.contains("id=\"dns-port\" hidden"));
+    }
+
+    /// Regression: the DNS address came from `dns.listen`, so a DNS server
+    /// on 0.0.0.0 was advised as "0.0.0.0" to a client that came in over
+    /// IPv6, and one on `::` as an IPv4 address it doesn't answer on
+    /// (Windows). The client is now told the address it reached the proxy
+    /// on, with the DNS port.
+    #[test]
+    fn the_dns_address_is_the_one_the_client_reached_bunker_on() {
+        for (dns, local, want) in [
+            ("0.0.0.0:53", "[2001:db8::5]:18080", "2001:db8::5"),
+            ("[::]:53", "192.0.2.5:18080", "192.0.2.5"),
+            ("[::]:53", "[::ffff:192.0.2.5]:18080", "192.0.2.5"),
+            ("192.0.2.6:53", "192.0.2.5:18080", "192.0.2.5"),
+        ] {
+            let out = page(false, Some(dns), local);
+            assert!(
+                out.contains(&format!("nslookup -port=53 example.com {want}")),
+                "dns {dns}, client reached {local}"
+            );
+            assert!(
+                !out.contains("0.0.0.0"),
+                "dns {dns}, client reached {local}"
+            );
+        }
     }
 
     #[test]
