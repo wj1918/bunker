@@ -43,8 +43,6 @@ pub fn allowed_clients(config: &Config) -> String {
 pub enum DnsState {
     Off,
     Listening(SocketAddr),
-    /// Could not bind; the error was printed above.
-    Failed(SocketAddr),
 }
 
 /// The block printed once Bunker is serving. `proxy` is the listen address
@@ -77,10 +75,6 @@ pub fn ready_summary(
     match dns {
         DnsState::Off => row("DNS server:", "off".to_string()),
         DnsState::Listening(addr) => row("DNS server:", addr.to_string()),
-        DnsState::Failed(addr) => row(
-            "DNS server:",
-            format!("not running (could not listen on {addr}; see above)"),
-        ),
     }
     row("Allowed clients:", allowed.to_string());
     if let Some(listen) = proxy {
@@ -113,7 +107,6 @@ pub fn ready_log_line(
     let dns = match dns {
         DnsState::Off => "off".to_string(),
         DnsState::Listening(addr) => addr.to_string(),
-        DnsState::Failed(addr) => format!("not running (could not listen on {addr})"),
     };
     format!("Ready: {proxy}, DNS server {dns}, allowed clients {allowed}")
 }
@@ -487,11 +480,11 @@ mod tests {
     }
 
     #[test]
-    fn ready_with_dns_only_or_failed() {
+    fn ready_with_dns_only() {
         let dns: SocketAddr = "127.0.0.1:5353".parse().unwrap();
-        let out = ready_summary(None, &DnsState::Failed(dns), "x", None);
+        let out = ready_summary(None, &DnsState::Listening(dns), "x", None);
         assert!(out.contains("Proxy:           off"));
-        assert!(out.contains("not running (could not listen on 127.0.0.1:5353"));
+        assert!(out.contains("DNS server:      127.0.0.1:5353"));
         assert!(!out.contains("Welcome page"));
     }
 

@@ -379,9 +379,10 @@ async fn serve(cli: &Cli) -> Result<(), BoxError> {
     //
     // Bind synchronously on the main thread so failures (notably EACCES on
     // port 53 when running non-root on Linux) surface immediately instead of
-    // being swallowed by a fire-and-forget spawn. Soft-fail: a bind error is
-    // reported but doesn't abort startup — the proxy still works without the
-    // DNS server.
+    // being swallowed by a fire-and-forget spawn. A bind error stops Bunker:
+    // carrying on without the DNS server left clients that were set to use
+    // it unable to look up any name, with the reason only in a warning at
+    // startup (which nobody sees when Bunker starts at login).
     let mut dns_state = DnsState::Off;
     if let Some(dns_config) = config.dns.as_ref().filter(|d| d.enabled) {
         let dns_listen_addr: SocketAddr = dns_config.listen.parse()?;
@@ -447,8 +448,11 @@ async fn serve(cli: &Cli) -> Result<(), BoxError> {
                         config_file: config_file.as_deref(),
                     },
                 );
-                logging::warning(&format!("{problem}\nContinuing without the DNS server."));
-                dns_state = DnsState::Failed(dns_listen_addr);
+                return Err(format!(
+                    "{problem}\nBunker did not start. To run without the DNS server, \
+                     set dns.enabled: false."
+                )
+                .into());
             }
         }
     }
