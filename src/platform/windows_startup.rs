@@ -234,9 +234,20 @@ pub fn install_startup(config_path: Option<&str>) -> CmdResult {
 
     // At login nobody sees what Bunker prints before it exits, so check the
     // config now, while someone is watching.
+    // The same checks `bunker run` makes, settling the paths that depend on
+    // where the file is (a log_dir in the config's own folder is refused
+    // there) before validating.
     match load_config(config_abs.as_deref())? {
-        Some(config) => {
-            if let Err(problem) = config.validate() {
+        Some(mut config) => {
+            let config_file = config_abs
+                .as_deref()
+                .map(std::path::PathBuf::from)
+                .or_else(crate::config::user_config_path);
+            let anchored = match &config_file {
+                Some(file) => config.anchor_to_config_file(file),
+                None => Ok(()),
+            };
+            if let Err(problem) = anchored.and_then(|()| config.validate()) {
                 return Err(format!(
                     "invalid configuration: {problem}\nThe startup entry was not changed."
                 )
