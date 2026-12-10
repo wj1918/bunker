@@ -236,7 +236,6 @@ impl Proxy {
             max_requests_per_conn: self.max_requests_per_conn,
             max_connections: 0,
             max_connections_per_client: 0,
-            max_connections_per_local_client: 0,
             log_requests: false,
             welcome: self.welcome_page.then_some(WelcomeConfig {
                 listen: addr,

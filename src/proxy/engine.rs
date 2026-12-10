@@ -21,7 +21,7 @@ use crate::proxy::framing::{
 use crate::proxy::request_log::{record, Event};
 use crate::proxy::welcome::{self, WelcomeConfig};
 use crate::security::{
-    is_blocked_target, is_own_address, is_source_ip_allowed, resolved_addrs_blocked, RateLimiter,
+    is_blocked_target, is_source_ip_allowed, resolved_addrs_blocked, RateLimiter,
 };
 use bytes::{Buf, Bytes, BytesMut};
 use std::cell::RefCell;
@@ -76,9 +76,6 @@ pub struct EngineConfig {
     pub max_connections: usize,
     /// Max concurrent connections from one client address; 0 = unlimited.
     pub max_connections_per_client: usize,
-    /// The same for the proxy host's own addresses (loopback and its
-    /// interfaces); 0 = no cap of its own.
-    pub max_connections_per_local_client: usize,
     /// Count requests for the minute summary (INFO) and write a DEBUG line
     /// per HTTP forward and CONNECT tunnel. (`logging.log_requests`.)
     pub log_requests: bool,
@@ -755,20 +752,6 @@ fn admit(cfg: &EngineConfig, adm: &Arc<Admission>, peer: IpAddr) -> AdmitDecisio
     admit_at(cfg, adm, peer, std::time::Instant::now())
 }
 
-/// The per-client cap that applies to `client`, and the setting it comes
-/// from. Programs on the proxy host all share its address, so when the host
-/// uses Bunker as its own proxy they need room for many connections.
-fn per_client_limit(cfg: &EngineConfig, client: &IpAddr) -> (usize, &'static str) {
-    if is_own_address(client) {
-        (
-            cfg.max_connections_per_local_client,
-            "max_connections_per_local_client",
-        )
-    } else {
-        (cfg.max_connections_per_client, "max_connections_per_client")
-    }
-}
-
 /// Log a refused connection; `suppressed` is how many such refusals of
 /// this client were not logged since the previous line.
 fn warn_refused(setting: &'static str, peer: IpAddr, limit: usize, held: usize, suppressed: u64) {
@@ -842,7 +825,8 @@ fn admit_at(
 
     // The global cap alone let one client hold every slot (idle CONNECT
     // tunnels cost it nothing), locking everyone else out with 503s.
-    let (limit, setting) = per_client_limit(cfg, &client);
+    let limit = cfg.max_connections_per_client;
+    let setting = "max_connections_per_client";
     {
         let mut per_client = adm
             .per_client
@@ -3049,17 +3033,15 @@ pub enum Backend {
     Uring,
 }
 
-/// How often the host's own addresses are re-read.
+/// How often the host's own addresses are re-read for the blocked set.
 const LOCAL_ADDRESS_REFRESH: Duration = Duration::from_secs(60);
 
-/// Load the proxy host's own addresses now, and keep them current: addresses
-/// come and go (DHCP, IPv6 privacy addresses, VPNs). They are blocked as
-/// targets (with `block_private_ips`), and connections from them get
-/// `max_connections_per_local_client` (always), so they are read either way.
+/// Load the proxy host's own addresses into the blocked set now, and keep
+/// them current: addresses come and go (DHCP, IPv6 privacy addresses, VPNs).
 fn spawn_local_address_refresh() {
     match crate::security::refresh_local_addresses() {
-        Ok(held) => debug!(blocks = held, "Read the proxy host's own addresses"),
-        Err(e) => warn!(error = %e, "Could not list this host's addresses"),
+        Ok(held) => debug!(blocks = held, "Blocking the proxy host's own addresses"),
+        Err(e) => warn!(error = %e, "Could not list this host's addresses to block them"),
     }
     let _ = std::thread::Builder::new()
         .name("local-addresses".into())
@@ -3081,7 +3063,9 @@ pub fn run_forward(
     threads: usize,
     backend: Backend,
 ) -> std::io::Result<()> {
-    spawn_local_address_refresh();
+    if cfg.security.block_private_ips {
+        spawn_local_address_refresh();
+    }
     if cfg.log_requests {
         crate::proxy::request_log::spawn_summary();
     }
@@ -3504,7 +3488,6 @@ mod tests {
             max_requests_per_conn: 0,
             max_connections: 0,
             max_connections_per_client: 0,
-            max_connections_per_local_client: 0,
             log_requests: false,
             welcome: None,
         }
@@ -3599,71 +3582,6 @@ mod tests {
         drop(held);
         assert_eq!(adm.open(), 0);
         assert!(adm.per_client.lock().unwrap().is_empty());
-    }
-
-    /// Regression: when the proxy host used Bunker as its own system proxy,
-    /// all its programs counted as one client, and Windows Update downloads
-    /// were refused at `max_connections_per_client` while the browser held
-    /// a hundred connections.
-    #[test]
-    fn the_proxy_host_itself_gets_its_own_per_client_cap() {
-        let cfg = EngineConfig {
-            max_connections_per_client: 2,
-            max_connections_per_local_client: 4,
-            ..forward_test_engine_config()
-        };
-        let adm = Admission::new(cfg.rate_limit.clone());
-        // Loopback is always the host itself, in either spelling.
-        let local: IpAddr = "127.0.0.1".parse().unwrap();
-        let local_v6: IpAddr = "::1".parse().unwrap();
-        let remote: IpAddr = "203.0.113.20".parse().unwrap();
-        let mut held = Vec::new();
-        for peer in [local, local, local, local] {
-            match admit(&cfg, &adm, peer) {
-                AdmitDecision::Allowed(guard) => held.push(guard),
-                _ => panic!("a local client gets max_connections_per_local_client"),
-            }
-        }
-        assert!(matches!(
-            admit(&cfg, &adm, local),
-            AdmitDecision::Reject(RESP_429_CLIENT_CONNS)
-        ));
-        // ::1 is a different address, counted on its own.
-        assert!(matches!(
-            admit(&cfg, &adm, local_v6),
-            AdmitDecision::Allowed(_)
-        ));
-        // A remote client keeps the normal cap.
-        for _ in 0..2 {
-            match admit(&cfg, &adm, remote) {
-                AdmitDecision::Allowed(guard) => held.push(guard),
-                _ => panic!("within max_connections_per_client"),
-            }
-        }
-        assert!(matches!(
-            admit(&cfg, &adm, remote),
-            AdmitDecision::Reject(RESP_429_CLIENT_CONNS)
-        ));
-
-        // 0: no cap of its own, only max_connections.
-        let open = EngineConfig {
-            max_connections: 10,
-            max_connections_per_client: 1,
-            max_connections_per_local_client: 0,
-            ..forward_test_engine_config()
-        };
-        let adm = Admission::new(open.rate_limit.clone());
-        let mut held = Vec::new();
-        for _ in 0..10 {
-            match admit(&open, &adm, local) {
-                AdmitDecision::Allowed(guard) => held.push(guard),
-                _ => panic!("only max_connections applies"),
-            }
-        }
-        assert!(matches!(
-            admit(&open, &adm, local),
-            AdmitDecision::Reject(crate::helpers::ACCEPT_CAPACITY_RESP)
-        ));
     }
 
     /// Regression: each refusal at a connection limit wrote its own WARN

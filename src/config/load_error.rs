@@ -19,7 +19,7 @@
 //! Did you mean `max_connections`?
 //! Valid keys in proxy.security: block_private_ips, blocked_hosts, allowed_ports,
 //! allowed_source_ips, rate_limit, max_connections, max_connections_per_client,
-//! max_connections_per_local_client, and 6 more     (one line)
+//! max_request_body_bytes, and 5 more     (one line)
 //! ```
 
 use std::fmt;

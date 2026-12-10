@@ -265,12 +265,7 @@ async fn serve(cli: &Cli) -> Result<(), BoxError> {
     #[cfg(windows)]
     let tray_rx = if config.app.tray_enabled {
         let (tx, rx) = mpsc::channel::<TrayMessage>();
-        // Absolute, so "Open config" finds the file whatever folder the
-        // tray thread's shell call starts from.
-        let tray_config = config_file
-            .as_deref()
-            .and_then(|f| std::path::absolute(f).ok());
-        if let Err(e) = setup_tray(tx, tray_config) {
+        if let Err(e) = setup_tray(tx) {
             logging::warning(&format!("failed to set up the system tray: {e}"));
             None
         } else {
@@ -538,7 +533,6 @@ async fn serve(cli: &Cli) -> Result<(), BoxError> {
         max_requests_per_conn: sec.max_requests_per_connection,
         max_connections: sec.max_connections,
         max_connections_per_client: sec.max_connections_per_client,
-        max_connections_per_local_client: sec.max_connections_per_local_client,
         log_requests: config.logging.log_requests,
         welcome: proxy::welcome::WelcomeConfig::from_config(&config),
     });

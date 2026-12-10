@@ -333,18 +333,6 @@ impl Config {
                     .to_string(),
             );
         }
-        let sec = &self.proxy.security;
-        if sec.max_connections_per_local_client != 0
-            && sec.max_connections_per_client != 0
-            && sec.max_connections_per_local_client < sec.max_connections_per_client
-        {
-            out.push(format!(
-                "proxy.security.max_connections_per_local_client ({}) is below \
-                 max_connections_per_client ({}): programs on this host get fewer \
-                 connections than any other client",
-                sec.max_connections_per_local_client, sec.max_connections_per_client
-            ));
-        }
         let reachable = |listen: &str| {
             listen
                 .parse::<std::net::SocketAddr>()
@@ -788,14 +776,6 @@ pub struct SecurityConfig {
     /// NAT router, a host running VMs).
     #[serde(default = "default_max_connections_per_client")]
     pub max_connections_per_client: usize,
-    /// The same cap for connections from the proxy host itself: loopback
-    /// and the host's own addresses (0 = no cap of its own; only
-    /// `max_connections` applies; default 512). When the host uses Bunker as
-    /// its system proxy, all its programs count as one client: a browser
-    /// alone can hold 100 connections, and Windows Update downloads were
-    /// refused at 128.
-    #[serde(default = "default_max_connections_per_local_client")]
-    pub max_connections_per_local_client: usize,
     /// Maximum request body size in bytes (0 = unlimited, default 10MB)
     #[serde(default = "default_max_request_body_bytes")]
     pub max_request_body_bytes: u64,
@@ -872,12 +852,6 @@ fn default_max_connections_per_client() -> usize {
     128 // 0 = unlimited
 }
 
-/// Half of the default `max_connections`, so the host's own programs can't
-/// take every slot from the LAN's clients.
-fn default_max_connections_per_local_client() -> usize {
-    512
-}
-
 fn default_block_private_ips() -> bool {
     true
 }
@@ -892,7 +866,6 @@ impl Default for SecurityConfig {
             rate_limit: RateLimitConfig::default(),
             max_connections: default_max_connections(),
             max_connections_per_client: default_max_connections_per_client(),
-            max_connections_per_local_client: default_max_connections_per_local_client(),
             max_request_body_bytes: default_max_request_body_bytes(),
             header_read_timeout_seconds: default_header_read_timeout_seconds(),
             upstream_read_timeout_seconds: default_upstream_read_timeout_seconds(),
@@ -1737,25 +1710,6 @@ proxy:
 "#;
         let config: Config = serde_yaml_ng::from_str(yaml).unwrap();
         assert_eq!(config.proxy.security.max_connections, 500);
-    }
-
-    #[test]
-    fn local_clients_have_a_per_client_cap_of_their_own() {
-        let config = SecurityConfig::default();
-        assert_eq!(config.max_connections_per_local_client, 512);
-        let parse = |yaml: &str| serde_yaml_ng::from_str::<Config>(yaml).unwrap();
-        let config = parse("proxy:\n  security:\n    max_connections_per_local_client: 2000\n");
-        assert_eq!(config.proxy.security.max_connections_per_local_client, 2000);
-        assert!(config
-            .warnings()
-            .iter()
-            .all(|w| !w.contains("local_client")));
-        // Below the cap for other clients: legal, but surely not meant.
-        let config = parse("proxy:\n  security:\n    max_connections_per_local_client: 16\n");
-        assert!(config
-            .warnings()
-            .iter()
-            .any(|w| w.contains("max_connections_per_local_client (16)")));
     }
 
     #[test]
