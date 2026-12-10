@@ -181,7 +181,7 @@ pub fn points_at_this_machine(ips: &[IpAddr]) -> bool {
 
 /// Whether `ip` is this machine: loopback, unspecified, or an address of one
 /// of its interfaces.
-pub(crate) fn is_this_machine(ip: &IpAddr) -> bool {
+fn is_this_machine(ip: &IpAddr) -> bool {
     let ip = match ip {
         IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(*ip, IpAddr::V4),
         v4 => *v4,

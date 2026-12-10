@@ -16,8 +16,6 @@ pub use cache::{CacheKey, DnsCache};
 pub use client::{set_resolver_runtime, DnsClient};
 #[allow(unused_imports)]
 pub use server::{bind_dns_socket, run_dns_server, run_dns_server_on};
-// The welcome page asks the same question of addresses in requests.
-pub(crate) use os::is_this_machine;
 
 use std::net::IpAddr;
 use std::sync::Arc;

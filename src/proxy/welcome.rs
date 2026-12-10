@@ -135,7 +135,8 @@ pub struct Visit {
     /// The request came in absolute form: the browser is set to use the proxy.
     pub proxied: bool,
     pub os: Os,
-    /// The address the client reached Bunker on.
+    /// Bunker's address as this client uses it: from the URL, for a direct
+    /// visit; the address the connection came in on, through the proxy.
     pub local: SocketAddr,
 }
 
@@ -210,21 +211,33 @@ fn classify_with<'a>(
         return None;
     }
     let (host, port) = split_host_port(authority);
-    let port = port.unwrap_or(80);
-    if port != cfg.listen.port() {
-        return None;
+    // No port, or one that isn't a number: the URL's default.
+    let port = port.filter(|&p| p != 0).unwrap_or(80);
+    // Only an IP address, as the browser has it in its address bar. Names
+    // are never taken (a machine name, `localhost`, ...): a name can be
+    // registered by someone else, or pointed at Bunker by DNS rebinding,
+    // so a page that asked for it would be served something it shouldn't
+    // read.
+    let ip = normalize_ip(&host.trim_end_matches('.').parse::<IpAddr>().ok()?);
+    if proxied {
+        // Through the proxy, the URL could name any server: only Bunker's
+        // own port, on the very address this connection came in on, is
+        // Bunker. (Any address of this machine was taken before, so with
+        // the proxy on 0.0.0.0 a client could learn which addresses the
+        // machine has, from which URLs got the page.)
+        if port != cfg.listen.port() {
+            return None;
+        }
+        let local = local()?;
+        if ip != normalize_ip(&local.ip()) {
+            return None;
+        }
     }
-    let host = host.trim_end_matches('.');
-    // The page is served only for an IP address the listener accepts on:
-    // the address a client is given for the proxy. Names are never taken
-    // (a machine name, `localhost`, ...): a name can be registered by
-    // someone else, or pointed at Bunker by DNS rebinding, so a page that
-    // asked for it would be served something it shouldn't read.
-    let ip = normalize_ip(&host.parse::<IpAddr>().ok()?);
-    let local = local()?;
-    if !listener_accepts(ip, local, cfg.listen) {
-        return None;
-    }
+    // A direct visit reached Bunker whatever the URL says, so the URL's
+    // address and port are the ones this device uses for Bunker, even
+    // behind port forwarding or NAT, where the connection's own local
+    // address is not what the user typed.
+    let local = SocketAddr::new(ip, port);
 
     let path = path.split(['?', '#']).next().unwrap_or("");
     let page = if !(method == "GET" || method == "HEAD") {
@@ -249,21 +262,6 @@ fn classify_with<'a>(
 fn strip_http_scheme(target: &str) -> Option<&str> {
     let head = target.get(..7)?;
     head.eq_ignore_ascii_case("http://").then(|| &target[7..])
-}
-
-/// Whether the proxy listener takes connections to `ip`: the address the
-/// client came in on, the listen address itself, or, for a listener on all
-/// addresses, any of this machine's addresses in the listener's family.
-fn listener_accepts(ip: IpAddr, local: SocketAddr, listen: SocketAddr) -> bool {
-    if ip == normalize_ip(&local.ip()) || ip == normalize_ip(&listen.ip()) {
-        return true;
-    }
-    match listen.ip() {
-        // A [::] listener may take IPv4 as well (dual stack), so any family.
-        IpAddr::V6(v6) if v6.is_unspecified() => crate::dns::is_this_machine(&ip),
-        IpAddr::V4(v4) if v4.is_unspecified() => ip.is_ipv4() && crate::dns::is_this_machine(&ip),
-        _ => false,
-    }
 }
 
 /// Build the whole HTTP response for a visit. `close` adds `Connection: close`.
@@ -336,7 +334,7 @@ impl Addresses {
         let dns = cfg.dns.map(|dns| (ip, dns.port()));
         Addresses {
             ip,
-            port: cfg.listen.port(),
+            port: local.port(),
             dns,
         }
     }
@@ -533,10 +531,9 @@ mod tests {
         assert!(visit_for("GET", "http://192.0.2.1:18080/", None).is_none());
         assert!(visit_for("GET", "http://example.com/", None).is_none());
         assert!(visit_for("GET", "/", Some("example.com")).is_none());
-        // Bunker's address, another port.
+        // Through the proxy: Bunker's address, another port.
         assert!(visit_for("GET", "http://127.0.0.1:18081/", None).is_none());
         assert!(visit_for("GET", "http://127.0.0.1/", None).is_none());
-        assert!(visit_for("GET", "/", Some("127.0.0.1")).is_none());
         // https:// and user names are the proxy's to refuse.
         assert!(visit_for("GET", "https://127.0.0.1:18080/", None).is_none());
         assert!(visit_for("GET", "http://u@127.0.0.1:18080/", None).is_none());
@@ -605,9 +602,47 @@ mod tests {
             assert!(check(req).is_none(), "{req}");
         }
         assert_eq!(asked.get(), 0, "no local address read for proxied requests");
+        // A direct visit needs none either: the address is the URL's.
         let req = "GET / HTTP/1.1\r\nHost: 127.0.0.1:18080\r\n\r\n";
         assert_eq!(check(req).unwrap().page, Page::Home);
+        assert_eq!(asked.get(), 0);
+        // Through the proxy to Bunker's own port: one read, to compare.
+        let req = "GET http://127.0.0.1:18080/ HTTP/1.1\r\nHost: 127.0.0.1:18080\r\n\r\n";
+        assert_eq!(check(req).unwrap().page, Page::Home);
         assert_eq!(asked.get(), 1);
+    }
+
+    /// A direct visit takes Bunker's address and port from the URL: what
+    /// the user typed, which is right even where the connection's local
+    /// address is not (port forwarding, NAT, a container).
+    #[test]
+    fn a_direct_visit_uses_the_address_and_port_in_the_url() {
+        let c = cfg("0.0.0.0:8080", None);
+        let local: SocketAddr = "172.17.0.2:8080".parse().unwrap();
+        let host = |h: &'static str| -> Vec<(&'static [u8], &'static [u8])> {
+            vec![(b"Host".as_slice(), h.as_bytes())]
+        };
+        for (h, want) in [
+            ("192.168.1.5:8080", "192.168.1.5:8080"),
+            ("192.168.1.5:80", "192.168.1.5:80"),
+            ("192.168.1.5", "192.168.1.5:80"),
+            ("[2001:db8::5]:9000", "[2001:db8::5]:9000"),
+            ("192.168.1.5.:8080", "192.168.1.5:8080"),
+        ] {
+            let v = classify("GET", "/", &host(h), local, &c).unwrap();
+            assert_eq!(v.local, want.parse().unwrap(), "{h}");
+            assert!(!v.proxied);
+        }
+        let v = classify("GET", "/", &host("192.168.1.5:9000"), local, &c).unwrap();
+        let page =
+            String::from_utf8(respond(&v, &c, "192.168.1.23".parse().unwrap(), false)).unwrap();
+        assert!(page.contains("http://192.168.1.5:9000/proxy.pac"));
+        assert!(
+            !page.contains("172.17.0.2"),
+            "the connection's own address is not shown"
+        );
+        // Names are still never taken.
+        assert!(classify("GET", "/", &host("bunker.lan:8080"), local, &c).is_none());
     }
 
     #[test]
@@ -641,11 +676,18 @@ mod tests {
         let local: SocketAddr = "192.0.2.10:8080".parse().unwrap();
         assert!(classify("GET", "http://127.0.0.1:8080/", &[], local, &c).is_none());
         assert!(classify("GET", "http://192.0.2.10:8080/", &[], local, &c).is_some());
-        // An all-addresses listener takes loopback too.
+        // An all-addresses listener: through the proxy, only the address
+        // this connection came in on is Bunker, not every address of this
+        // machine (which a client could otherwise probe for, one URL at a
+        // time).
         let c = cfg("0.0.0.0:8080", None);
         let local: SocketAddr = "127.0.0.1:8080".parse().unwrap();
         assert!(classify("GET", "http://127.0.0.1:8080/", &[], local, &c).is_some());
         assert!(classify("GET", "http://[::1]:8080/", &[], local, &c).is_none());
+        let local: SocketAddr = "192.168.1.5:8080".parse().unwrap();
+        assert!(classify("GET", "http://192.168.1.5:8080/", &[], local, &c).is_some());
+        assert!(classify("GET", "http://127.0.0.1:8080/", &[], local, &c).is_none());
+        assert!(classify("GET", "http://10.8.0.2:8080/", &[], local, &c).is_none());
     }
 
     #[test]
