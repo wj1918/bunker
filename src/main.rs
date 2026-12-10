@@ -470,8 +470,8 @@ async fn serve(cli: &Cli) -> Result<(), BoxError> {
             );
         }
         logging::status_logged_as(
-            &report::ready_summary(None, &dns_state, &allowed, None),
-            &report::ready_log_line(None, &dns_state, &allowed, None),
+            &report::ready_summary(None, &dns_state, &allowed, None, false),
+            &report::ready_log_line(None, &dns_state, &allowed, None, false),
         );
         std::future::pending::<()>().await;
         unreachable!();
@@ -549,8 +549,20 @@ async fn serve(cli: &Cli) -> Result<(), BoxError> {
         .then(|| lan_address(listen_addr.is_ipv6()))
         .flatten();
     logging::status_logged_as(
-        &report::ready_summary(Some(listen_addr), &dns_state, &allowed, lan),
-        &report::ready_log_line(Some(listen_addr), &dns_state, &allowed, lan),
+        &report::ready_summary(
+            Some(listen_addr),
+            &dns_state,
+            &allowed,
+            lan,
+            config.proxy.welcome_page,
+        ),
+        &report::ready_log_line(
+            Some(listen_addr),
+            &dns_state,
+            &allowed,
+            lan,
+            config.proxy.welcome_page,
+        ),
     );
     tokio::task::block_in_place(|| {
         proxy::engine::run_forward(listen_addr, engine_cfg, threads, backend)

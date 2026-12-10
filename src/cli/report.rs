@@ -47,12 +47,13 @@ pub enum DnsState {
 
 /// The block printed once Bunker is serving. `proxy` is the listen address
 /// (`None` with the proxy off); `lan` is this machine's LAN address, for a
-/// listener on 0.0.0.0 or `::`.
+/// listener on 0.0.0.0 or `::`; `welcome`: the welcome page is on.
 pub fn ready_summary(
     proxy: Option<SocketAddr>,
     dns: &DnsState,
     allowed: &str,
     lan: Option<IpAddr>,
+    welcome: bool,
 ) -> String {
     let mut out = String::from("\nBunker is ready.\n");
     let mut row = |label: &str, value: String| {
@@ -80,7 +81,9 @@ pub fn ready_summary(
     if let Some(listen) = proxy {
         let reach = client_address(listen, lan);
         // The welcome page: a client opens this for its setup instructions.
-        row("Welcome page:", format!("http://{reach}/"));
+        if welcome {
+            row("Welcome page:", format!("http://{reach}/"));
+        }
         row(
             "Try it:",
             format!("curl -x http://{reach} https://example.com"),
@@ -96,12 +99,14 @@ pub fn ready_log_line(
     dns: &DnsState,
     allowed: &str,
     lan: Option<IpAddr>,
+    welcome: bool,
 ) -> String {
     let proxy = match proxy {
-        Some(listen) => format!(
+        Some(listen) if welcome => format!(
             "proxy http://{listen}, welcome page http://{}/",
             client_address(listen, lan)
         ),
+        Some(listen) => format!("proxy http://{listen}"),
         None => "proxy off".to_string(),
     };
     let dns = match dns {
@@ -445,6 +450,7 @@ mod tests {
             &DnsState::Off,
             "127.0.0.1, ::1",
             None,
+            true,
         );
         assert!(
             out.contains("Proxy:           http://127.0.0.1:18080\n"),
@@ -467,6 +473,7 @@ mod tests {
             &DnsState::Listening("0.0.0.0:53".parse().unwrap()),
             "192.168.1.0/24",
             lan,
+            true,
         );
         assert!(
             out.contains("from other machines: http://192.168.1.5:8080"),
@@ -475,17 +482,36 @@ mod tests {
         assert!(out.contains("Welcome page:    http://192.168.1.5:8080/"));
         assert!(out.contains("DNS server:      0.0.0.0:53"));
         // No LAN address: loopback, which works on this machine at least.
-        let out = ready_summary(Some("[::]:8080".parse().unwrap()), &DnsState::Off, "", None);
+        let out = ready_summary(
+            Some("[::]:8080".parse().unwrap()),
+            &DnsState::Off,
+            "",
+            None,
+            true,
+        );
         assert!(out.contains("http://[::1]:8080/"), "{out}");
     }
 
     #[test]
     fn ready_with_dns_only() {
         let dns: SocketAddr = "127.0.0.1:5353".parse().unwrap();
-        let out = ready_summary(None, &DnsState::Listening(dns), "x", None);
+        let out = ready_summary(None, &DnsState::Listening(dns), "x", None, true);
         assert!(out.contains("Proxy:           off"));
         assert!(out.contains("DNS server:      127.0.0.1:5353"));
         assert!(!out.contains("Welcome page"));
+    }
+
+    /// Regression: the "Welcome page:" row was printed with the page off,
+    /// pointing at a URL that is refused.
+    #[test]
+    fn ready_leaves_out_the_welcome_page_when_it_is_off() {
+        let listen = Some("127.0.0.1:18080".parse().unwrap());
+        let out = ready_summary(listen, &DnsState::Off, "127.0.0.1", None, false);
+        assert!(!out.contains("Welcome page"), "{out}");
+        assert!(out.contains("curl -x http://127.0.0.1:18080 https://example.com"));
+        let line = ready_log_line(listen, &DnsState::Off, "127.0.0.1", None, false);
+        assert!(!line.contains("welcome"), "{line}");
+        assert!(line.starts_with("Ready: proxy http://127.0.0.1:18080, DNS server off"));
     }
 
     #[test]
@@ -495,6 +521,7 @@ mod tests {
             &DnsState::Off,
             "192.168.1.0/24",
             Some("192.168.1.5".parse().unwrap()),
+            true,
         );
         assert_eq!(
             line,
