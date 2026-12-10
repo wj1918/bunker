@@ -18,7 +18,6 @@ use crate::proxy::framing::{
     head_may_be_complete, is_connection_auth, scan_response_head, BodyFraming, ChunkProgress,
     ChunkedTracker, MessageError, MessageMetadata, ResponseBody, ResponseHead,
 };
-use crate::proxy::request_log::{record, Event};
 use crate::proxy::welcome::{self, WelcomeConfig};
 use crate::security::{
     is_blocked_target, is_source_ip_allowed, resolved_addrs_blocked, RateLimiter,
@@ -76,8 +75,8 @@ pub struct EngineConfig {
     pub max_connections: usize,
     /// Max concurrent connections from one client address; 0 = unlimited.
     pub max_connections_per_client: usize,
-    /// Count requests for the minute summary (INFO) and write a DEBUG line
-    /// per HTTP forward and CONNECT tunnel. (`logging.log_requests`.)
+    /// Write a DEBUG line per HTTP forward and CONNECT tunnel.
+    /// (`logging.log_requests`.)
     pub log_requests: bool,
     /// The welcome page for requests addressed to Bunker itself; `None` =
     /// off, and such requests are refused as before (`proxy.welcome_page`).
@@ -1118,7 +1117,6 @@ pub async fn proxy_forward<K: Connect>(
                             target = %format_args!("{}:{}", target.host, target.port),
                             "CONNECT tunnel"
                         );
-                        record(client_ip, &target.host, Event::Tunnel);
                     }
                     // Release any pooled HTTP upstream we were holding.
                     if let Some(held) = current.take() {
@@ -1185,7 +1183,6 @@ pub async fn proxy_forward<K: Connect>(
                 port = target.port,
                 "HTTP forward"
             );
-            record(client_ip, &target.host, Event::Request);
         }
 
         // What the response framing and the retry policy need to know about
@@ -1478,7 +1475,6 @@ const REBINDING: &str = "resolved to a private/internal address";
 /// A request the security policy refused. Always logged, whatever
 /// `log_requests` says: refusals are the audit trail of an egress proxy.
 fn log_blocked(client: IpAddr, target: &Target, reason: &str) {
-    record(client, &target.host, Event::Blocked);
     warn!(
         client = %client,
         target = %format_args!("{}:{}", target.host, target.port),
@@ -1492,7 +1488,6 @@ fn log_upstream_failure(client: IpAddr, target: &Target, reason: &str) {
     // Covers failures that never reach a connect, such as a lookup that
     // could not get out either.
     crate::platform::outbound_block::upstream_failed();
-    record(client, &target.host, Event::Failed);
     warn!(
         client = %client,
         target = %format_args!("{}:{}", target.host, target.port),
@@ -3065,9 +3060,6 @@ pub fn run_forward(
 ) -> std::io::Result<()> {
     if cfg.security.block_private_ips {
         spawn_local_address_refresh();
-    }
-    if cfg.log_requests {
-        crate::proxy::request_log::spawn_summary();
     }
     let resolved = match backend {
         Backend::Auto => {

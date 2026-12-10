@@ -62,23 +62,15 @@ fn default_level(log_requests: bool) -> &'static str {
 
 /// Initialize the logging system based on configuration.
 /// Returns a guard that must be kept alive for file logging to work.
-///
-/// `cli_level` comes from `-v`, `-q` or `--log-level`, and replaces
-/// `logging.level` for this run.
-pub fn init_logging(config: &LoggingConfig, cli_level: Option<&str>) -> LogGuard {
-    // Precedence: RUST_LOG env var (ad-hoc debugging) > command line >
-    // logging.level config > built-in default. A malformed config value is
+pub fn init_logging(config: &LoggingConfig) -> LogGuard {
+    // Precedence: RUST_LOG env var (ad-hoc debugging) > logging.level config
+    // > built-in default. A malformed config value is
     // logged-and-fallen-back rather than panicked at startup so a typo in YAML
     // doesn't take the proxy down.
     let fallback = default_level(config.log_requests);
     let env_filter = if let Ok(env) = std::env::var("RUST_LOG") {
         EnvFilter::try_new(&env).unwrap_or_else(|_| {
             eprintln!("WARNING: invalid RUST_LOG ({env:?}), falling back to '{fallback}'");
-            EnvFilter::new(fallback)
-        })
-    } else if let Some(level) = cli_level {
-        EnvFilter::try_new(level).unwrap_or_else(|_| {
-            eprintln!("WARNING: invalid --log-level ({level:?}), falling back to '{fallback}'");
             EnvFilter::new(fallback)
         })
     } else if let Some(cfg_level) = config

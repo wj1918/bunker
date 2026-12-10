@@ -7,8 +7,7 @@
 //! parser makes awkward.
 //!
 //! Runtime settings come from the YAML file only. `--listen`, `--dns` and
-//! `--dns-upstream` shape the file `init` writes and are refused elsewhere;
-//! `-v`, `-q` and `--log-level` change logging for one run.
+//! `--dns-upstream` shape the file `init` writes and are refused elsewhere.
 
 pub mod client;
 pub mod report;
@@ -147,9 +146,6 @@ impl Topic {
 pub struct Cli {
     pub command: Command,
     pub config_path: Option<String>,
-    /// From `-v`, `-q` or `--log-level`: replaces `logging.level` for this
-    /// run. `RUST_LOG` still wins.
-    pub log_level: Option<String>,
     pub listen: Option<String>,
     pub dns: Option<String>,
     /// Repeatable: each `--dns-upstream` adds one entry to `dns.upstreams`.
@@ -236,18 +232,13 @@ impl Pending {
 }
 
 /// Every option, for "did you mean". The internal ones are left out.
-const OPTIONS: [&str; 18] = [
+const OPTIONS: [&str; 13] = [
     "-c",
     "--config",
     "-h",
     "--help",
     "-V",
     "--version",
-    "-v",
-    "--verbose",
-    "-q",
-    "--quiet",
-    "--log-level",
     "--listen",
     "--dns",
     "--dns-upstream",
@@ -261,7 +252,6 @@ const OPTIONS: [&str; 18] = [
 pub fn parse(args: &[String]) -> Result<Parsed, CliError> {
     let mut pending: Option<(Pending, bool)> = None;
     let mut config_path = None;
-    let mut log_level = None;
     let mut listen = None;
     let mut dns = None;
     let mut dns_upstreams = Vec::new();
@@ -305,9 +295,6 @@ pub fn parse(args: &[String]) -> Result<Parsed, CliError> {
             "--dns-upstream" => dns_upstreams.push(value(&mut i)?),
             "-h" | "--help" => help = true,
             "-V" | "--version" => version = true,
-            "-v" | "--verbose" => log_level = Some("debug".to_string()),
-            "-q" | "--quiet" => log_level = Some("warn".to_string()),
-            "--log-level" => log_level = Some(value(&mut i)?),
             "--elevated" => elevated = true,
             "--expect-rules" => expect_rules = Some(value(&mut i)?),
             "--init" => {
@@ -456,7 +443,6 @@ pub fn parse(args: &[String]) -> Result<Parsed, CliError> {
     Ok(Parsed::Run(Cli {
         command,
         config_path,
-        log_level,
         listen,
         dns,
         dns_upstreams,
@@ -713,11 +699,6 @@ Commands:
 
 Options:
   -c, --config <path>     Config file (default: ~/.bunker/config.yaml)
-  -v, --verbose           Log at debug level for this run
-  -q, --quiet             Log only warnings and errors for this run
-      --log-level <filter>
-                          Log filter for this run, e.g. \"warn,bunker::dns=debug\"
-                          (replaces logging.level; RUST_LOG still wins)
   -h, --help              Show help (after a command: help for that command)
   -V, --version           Print version and exit
 
@@ -748,23 +729,17 @@ Examples:
 }
 
 const RUN_HELP: &str = "\
-Usage: bunker [run] [-c <path>] [-v | -q | --log-level <filter>]
+Usage: bunker [run] [-c <path>]
 
 Start the proxy, and the DNS server when the config turns it on. A bare
 `bunker` does the same. Stop with Ctrl+C.
 
 Options:
   -c, --config <path>     Config file (default: ~/.bunker/config.yaml)
-  -v, --verbose           Log at debug level for this run
-  -q, --quiet             Log only warnings and errors for this run
-      --log-level <filter>
-                          Any log filter, e.g. \"info,bunker::dns=debug\".
-                          These replace logging.level for this run only;
-                          the RUST_LOG environment variable still wins.
 
 Examples:
   bunker
-  bunker run -c /path/to/config.yaml -v
+  bunker run -c /path/to/config.yaml
 ";
 
 const INIT_HELP: &str = "\
@@ -1070,13 +1045,7 @@ mod tests {
             assert!(help(topic).starts_with("Usage: bunker"), "{topic:?}");
         }
         let main = help(Topic::Main);
-        for word in [
-            "run",
-            "init [mode]",
-            "dryrun",
-            "client [target]",
-            "--log-level",
-        ] {
+        for word in ["run", "init [mode]", "dryrun", "client [target]"] {
             assert!(main.contains(word), "{word}");
         }
         // Every command line is indented the same (a `\` line continuation
@@ -1097,28 +1066,12 @@ mod tests {
     }
 
     #[test]
-    fn log_level_options() {
-        assert_eq!(run("-v").log_level.as_deref(), Some("debug"));
-        assert_eq!(run("run --verbose").log_level.as_deref(), Some("debug"));
-        assert_eq!(run("-q").log_level.as_deref(), Some("warn"));
-        assert_eq!(
-            run("--log-level info,bunker::dns=debug")
-                .log_level
-                .as_deref(),
-            Some("info,bunker::dns=debug")
-        );
-        assert_eq!(run("").log_level, None);
-        // The last one given wins.
-        assert_eq!(run("-v -q").log_level.as_deref(), Some("warn"));
-    }
-
-    #[test]
     fn typos_get_a_suggestion() {
         assert!(error("fierwall add").contains("Did you mean `firewall`?"));
         assert!(error("dryrn").contains("Did you mean `dryrun`?"));
         assert!(error("strtup add").contains("Did you mean `startup`?"));
         assert!(error("--confg x").contains("Did you mean `--config`?"));
-        assert!(error("--verbse").contains("Did you mean `--verbose`?"));
+        assert!(error("--versin").contains("Did you mean `--version`?"));
         assert!(error("init lna").contains("Did you mean `lan`?"));
         assert!(error("firewall ad").contains("Did you mean `add`?"));
         assert!(error("client linx").contains("Did you mean `linux`?"));

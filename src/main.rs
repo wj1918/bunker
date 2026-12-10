@@ -215,7 +215,7 @@ async fn serve(cli: &Cli) -> Result<(), BoxError> {
     let (config, config_file) = load_checked(cli.config_path.as_deref(), true)?;
 
     // Initialize logging system
-    let _log_guard = logging::init_logging(&config.logging, cli.log_level.as_deref());
+    let _log_guard = logging::init_logging(&config.logging);
 
     for warning in config.warnings() {
         logging::warning(&warning);

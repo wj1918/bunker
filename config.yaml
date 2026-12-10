@@ -151,21 +151,15 @@ dns:
 # Logging (cross-cutting - used by both proxy and DNS)
 # ============================================================
 logging:
-  log_requests: true                  # true = a summary line per client and host
-                                      # each minute at info (requests, tunnels,
-                                      # blocked, failed), and a line per request
-                                      # at debug. false = only warnings and errors
-                                      # are logged (refused requests, failures);
-                                      # "level" is ignored
+  log_requests: true                  # false = only warnings and errors are logged
+                                      # (refused requests, failures); "level" is ignored
   format: text                        # "text" or "json". Applies to the console,
                                       # and to the log file unless file.format
                                       # below says otherwise.
   level: info                         # EnvFilter expr - bare level or per-module
                                       # ("warn,bunker::dns=debug"). Default: info.
-                                      # "info" shows the minute summary of
-                                      # requests; per-request traces (CONNECT/
-                                      # HTTP/DNS) are DEBUG: set "debug" to see
-                                      # them too (a busy download writes many).
+                                      # Per-request traces (CONNECT/HTTP/DNS) are
+                                      # DEBUG; set "debug" to see them at runtime.
                                       # RUST_LOG env var overrides this field.
 
   # File logging (uncomment to enable - by default, logs go to stdout/stderr).

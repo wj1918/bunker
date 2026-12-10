@@ -31,7 +31,7 @@ The config in `%USERPROFILE%\.bunker\` lives outside any package-managed directo
 bunker --config C:\path\to\config.yaml
 ```
 
-At runtime, all configuration comes from the YAML file — there are no CLI overrides, except `-v`, `-q` and `--log-level` for logging (see [Command line](#command-line)). To change the bind address, allowlist, or DNS settings, edit the file (or regenerate it with `bunker init [mode] ...`) and restart. If no config file exists, bunker says where it looked and prints the `bunker init` command that creates one.
+At runtime, all configuration comes from the YAML file — there are no CLI overrides. To change the bind address, allowlist, or DNS settings, edit the file (or regenerate it with `bunker init [mode] ...`) and restart. If no config file exists, bunker says where it looked and prints the `bunker init` command that creates one.
 
 Once started, Bunker prints a short "Ready" block: the proxy URL, the DNS server, the allowed clients, the welcome page URL and an example `curl` line. For each client, `bunker client` prints ready-to-paste settings (see [Linux Client Setup](#linux-client-setup)).
 
@@ -47,7 +47,7 @@ Once started, Bunker prints a short "Ready" block: the proxy URL, the DNS server
 | `bunker startup add\|remove\|status` | Windows: start Bunker at login (see [Step 4](#step-4-run-bunker)) |
 | `bunker help [command]` | Help; `bunker <command> --help` works too |
 
-Every command takes `-c <path>` (`--config`) for a config file other than `~/.bunker/config.yaml`. For one run, `-v` (`--verbose`) logs at debug level, `-q` (`--quiet`) logs only warnings and errors, and `--log-level <filter>` takes any filter such as `info,bunker::dns=debug`; each replaces `logging.level`, and the `RUST_LOG` environment variable still takes precedence. A mistyped command or option gets a "did you mean …" suggestion.
+Every command takes `-c <path>` (`--config`) for a config file other than `~/.bunker/config.yaml`. A mistyped command or option gets a "did you mean …" suggestion.
 
 The older flag forms still work as before: `--init [mode]`, `--firewall <action>`, `--startup <action>`, `--install` and `--uninstall`. They print a one-line note naming the new form, on stderr, so scripts reading stdout are not affected.
 
@@ -232,13 +232,9 @@ dns:
 
 # Logging (cross-cutting)
 logging:
-  # true: at info, one line per client and host each minute, e.g.
-  #   Requests in the last minute: client=192.168.1.23 host=example.com requests=12 tunnels=3
-  # and at debug, a line per request as well. false: only warnings and
-  # errors (refused requests, failures) are logged, and "level" is ignored.
   log_requests: true
-  # "info" keeps the log to the minute summary; "debug" adds a line for
-  # every request, which a busy download writes many times a second.
+  # Per-request lines are written at DEBUG; the default level (info) hides
+  # them. Use "debug" to record every request.
   level: info
   format: text
   # A relative log_dir is taken from the config file's folder, so "logs"
@@ -717,7 +713,7 @@ The isolated zone is a separate broadcast domain: a dedicated unmanaged switch, 
 **Why this layout:**
 - **Lab / IoT containment** — noisy or untrusted devices can still reach package mirrors, Git, container registries, and DNS, but only via Bunker, which logs every request and enforces the allowlist plus rate limit.
 - **No accidental WAN exposure** — devices without a default route can't be reached by, and can't reach, anything off the isolated subnet directly. The only listener that talks to both sides is Bunker.
-- **Auditable egress** — everything Bunker refuses or fails to deliver (blocked targets, rate limiting, malformed requests, unreachable upstreams) is logged at the default level in the `log_dir` folder. With `logging.log_requests: true` (the default), allowed requests are summed up once a minute per client and host at the default level; to record every request, set `logging.level: debug` as well; per-request lines are written at DEBUG.
+- **Auditable egress** — everything Bunker refuses or fails to deliver (blocked targets, rate limiting, malformed requests, unreachable upstreams) is logged at the default level in the `log_dir` folder. To record every request, allowed ones included, set `logging.log_requests: true` and `logging.level: debug`; per-request lines are written at DEBUG.
 
 **Bunker `%USERPROFILE%\.bunker\config.yaml` (excerpt):**
 
