@@ -175,9 +175,10 @@ pub fn classify_request(
 /// asks for. `None` means "not for Bunker": proxy it as usual.
 ///
 /// For Bunker: an origin-form request whose Host, or an absolute-form
-/// `http://` request whose authority, names one of Bunker's own addresses or
-/// names on the proxy's port. CONNECT never is: a tunnel to Bunker's own
-/// address stays refused.
+/// `http://` request whose authority, is an IP address the proxy listener
+/// accepts on, with the proxy's port. Host names never are, except a
+/// DNS-check name asking for the check image. CONNECT never is: a tunnel to
+/// Bunker's own address stays refused.
 pub fn classify(
     method: &str,
     target: &str,
@@ -209,7 +210,21 @@ pub fn classify(
     }
     let (host, port) = split_host_port(authority);
     let port = port.unwrap_or(80);
-    if port != cfg.listen.port() || !is_own_host(host, local, cfg.listen) {
+    if port != cfg.listen.port() {
+        return None;
+    }
+    let host = host.trim_end_matches('.');
+    // The page is served only for an IP address the listener accepts on:
+    // the address a client is given for the proxy. Names are never taken
+    // (a machine name, `localhost`, ...): a name can be registered by
+    // someone else, or pointed at Bunker by DNS rebinding, so a page that
+    // asked for it would be served something it shouldn't read.
+    let by_address = host
+        .parse::<IpAddr>()
+        .is_ok_and(|ip| listener_accepts(normalize_ip(&ip), local, cfg.listen));
+    // A DNS-check name gets the check image and nothing else.
+    let check_name = !by_address && is_dns_check_name(host);
+    if !by_address && !check_name {
         return None;
     }
 
@@ -224,6 +239,9 @@ pub fn classify(
             _ => Page::NotFound,
         }
     };
+    if check_name && page != Page::DnsCheck {
+        return None;
+    }
     Some(Visit {
         page,
         head_only: method == "HEAD",
@@ -239,26 +257,13 @@ fn strip_http_scheme(target: &str) -> Option<&str> {
     head.eq_ignore_ascii_case("http://").then(|| &target[7..])
 }
 
-/// Whether `host` (from a request, port already split off) names Bunker: an
-/// address the proxy listener accepts on, `localhost` when it listens on
-/// loopback, this machine's name, or a DNS-check name.
-fn is_own_host(host: &str, local: SocketAddr, listen: SocketAddr) -> bool {
-    let host = host.trim_end_matches('.');
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return listener_accepts(normalize_ip(&ip), local, listen);
-    }
-    let host = host.to_ascii_lowercase();
-    if host == "localhost" || host.ends_with(".localhost") {
-        return listener_accepts(IpAddr::from([127, 0, 0, 1]), local, listen)
-            || listener_accepts(IpAddr::from(std::net::Ipv6Addr::LOCALHOST), local, listen);
-    }
-    if host
-        .strip_suffix(DNS_CHECK_DOMAIN)
-        .is_some_and(|rest| rest.ends_with('.'))
-    {
-        return true;
-    }
-    is_machine_name(&host)
+/// Whether `host` (port and trailing dot already removed) is a DNS-check
+/// name: `<something>.bunker-check`, any case.
+fn is_dns_check_name(host: &str) -> bool {
+    host.len() > DNS_CHECK_DOMAIN.len() + 1
+        && host
+            .get(host.len() - DNS_CHECK_DOMAIN.len() - 1..)
+            .is_some_and(|tail| tail.eq_ignore_ascii_case(".bunker-check"))
 }
 
 /// Whether the proxy listener takes connections to `ip`: the address the
@@ -274,41 +279,6 @@ fn listener_accepts(ip: IpAddr, local: SocketAddr, listen: SocketAddr) -> bool {
         IpAddr::V4(v4) if v4.is_unspecified() => ip.is_ipv4() && crate::dns::is_this_machine(&ip),
         _ => false,
     }
-}
-
-/// Whether `host` (lowercase) is this machine's name, bare or with a
-/// one-label suffix (`mybox.local`, `mybox.lan`, `mybox.home`): the names a
-/// home network gives a machine. A longer suffix is not taken, so a name
-/// under someone else's domain can't be made to look like this machine.
-fn is_machine_name(host: &str) -> bool {
-    let Some(name) = machine_name() else {
-        return false;
-    };
-    match host.strip_prefix(name) {
-        Some("") => true,
-        Some(rest) => rest
-            .strip_prefix('.')
-            .is_some_and(|suffix| !suffix.is_empty() && !suffix.contains('.')),
-        None => false,
-    }
-}
-
-/// This machine's name, lowercase, read once. `None` where it can't be read
-/// without a system call std doesn't offer (macOS).
-fn machine_name() -> Option<&'static str> {
-    static NAME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    NAME.get_or_init(|| {
-        let name = if cfg!(windows) {
-            std::env::var("COMPUTERNAME").ok()
-        } else {
-            std::fs::read_to_string("/proc/sys/kernel/hostname")
-                .ok()
-                .or_else(|| std::env::var("HOSTNAME").ok())
-        }?;
-        let name = name.trim().to_ascii_lowercase();
-        (!name.is_empty() && name != "localhost").then_some(name)
-    })
-    .as_deref()
 }
 
 /// Build the whole HTTP response for a visit. `close` adds `Connection: close`.
@@ -615,7 +585,7 @@ mod tests {
         assert_eq!(v.page, Page::Home);
         assert!(!v.proxied, "a direct visit does not use the proxy");
         assert!(!v.head_only);
-        let v = visit_for("GET", "/proxy.pac", Some("localhost:18080")).unwrap();
+        let v = visit_for("GET", "/proxy.pac", Some("127.0.0.1:18080")).unwrap();
         assert_eq!(v.page, Page::Pac);
         let v = visit_for("HEAD", "/", Some("127.0.0.1:18080")).unwrap();
         assert!(v.head_only);
@@ -650,6 +620,37 @@ mod tests {
         assert!(visit_for("GET", "/", None).is_none());
         // A name under someone else's domain is not this machine.
         assert!(visit_for("GET", "/", Some("localhost.example.com:18080")).is_none());
+    }
+
+    /// Regression: the page was also served for `localhost` and for this
+    /// machine's name with any one-label ending, so `<name>.com` (a domain
+    /// anyone can register, and point at Bunker by DNS rebinding) got it
+    /// too. Only an IP address the listener accepts on gets the page now.
+    #[test]
+    fn names_never_get_the_page() {
+        for host in [
+            "localhost:18080",
+            "LOCALHOST:18080",
+            "app.localhost:18080",
+            "ubuntu:18080",
+            "ubuntu.com:18080",
+            "desktop-abc123.lan:18080",
+        ] {
+            assert!(visit_for("GET", "/", Some(host)).is_none(), "{host}");
+            assert!(
+                visit_for("GET", &format!("http://{host}/"), None).is_none(),
+                "{host}"
+            );
+        }
+        if let Ok(name) = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")) {
+            let name = name.to_ascii_lowercase();
+            for host in [format!("{name}:18080"), format!("{name}.com:18080")] {
+                assert!(visit_for("GET", "/", Some(&host)).is_none(), "{host}");
+            }
+        }
+        // The address itself, with a trailing dot or not.
+        assert!(visit_for("GET", "/", Some("127.0.0.1:18080")).is_some());
+        assert!(visit_for("GET", "/", Some("127.0.0.1.:18080")).is_some());
     }
 
     #[test]
@@ -701,6 +702,13 @@ mod tests {
         assert_eq!(v.page, Page::DnsCheck);
         assert!(visit_for("GET", "/", Some("bunker-check:18080")).is_none());
         assert!(visit_for("GET", "/", Some("xbunker-check:18080")).is_none());
+        // A check name gets the image only, never the page or the PAC file.
+        for path in ["/", "/proxy.pac", "/other"] {
+            assert!(
+                visit_for("GET", path, Some("ab12.127-0-0-1.bunker-check:18080")).is_none(),
+                "{path}"
+            );
+        }
     }
 
     #[test]
