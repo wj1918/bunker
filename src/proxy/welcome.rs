@@ -13,20 +13,12 @@
 //! the proxy's own connections, after the allowlist and the rate limit.
 //!
 //! This module is pure (no I/O): it decides whether a request is for Bunker
-//! and builds the response bytes. The engine does the one thing that needs
-//! the network, the outbound check behind `/check`.
+//! and builds the response bytes.
 
 use crate::config::Config;
 use crate::proxy::framing::MessageMetadata;
 use crate::security::{normalize_ip, split_host_port};
 use std::net::{IpAddr, SocketAddr};
-
-/// The host `/check` connects to, through the same resolver, blocklist and
-/// outbound path the proxy uses for clients. A name that is stable, widely
-/// reachable and harmless to contact.
-pub const CHECK_HOST: &str = "example.com";
-/// The port `/check` connects to: HTTPS, which is what most clients need.
-pub const CHECK_PORT: u16 = 443;
 
 /// The reserved top-level name Bunker's DNS server answers for the page's DNS
 /// check: `<random>.<address label>.bunker-check` points at Bunker. It is not
@@ -46,7 +38,7 @@ const PIXEL_GIF: &[u8] = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xf
 /// outside Bunker; inline script and style are the page's own. The DNS check
 /// loads its image from a `*.bunker-check` name that points at Bunker.
 const CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; \
-                   img-src 'self' http://*.bunker-check:*; connect-src 'self'; base-uri 'none'; \
+                   img-src 'self' http://*.bunker-check:*; connect-src 'none'; base-uri 'none'; \
                    form-action 'none'; frame-ancestors 'none'";
 
 /// What the welcome page needs from the config. `None` in the engine config
@@ -141,8 +133,6 @@ pub enum Page {
     Home,
     /// `/proxy.pac`: the proxy auto-config file.
     Pac,
-    /// `/check`: the outbound check, as JSON.
-    Check,
     /// `/dns-check.gif`: the image the DNS check loads.
     DnsCheck,
     /// Any other path.
@@ -230,7 +220,6 @@ pub fn classify(
         match path {
             "" | "/" => Page::Home,
             "/proxy.pac" => Page::Pac,
-            "/check" => Page::Check,
             "/dns-check.gif" => Page::DnsCheck,
             _ => Page::NotFound,
         }
@@ -322,18 +311,8 @@ fn machine_name() -> Option<&'static str> {
     .as_deref()
 }
 
-/// The result of the outbound check: `Ok` if Bunker connected, else why not.
-pub type CheckResult = Result<(), &'static str>;
-
-/// Build the whole HTTP response for a visit. `check` is the outbound check's
-/// result, for `Page::Check`. `close` adds `Connection: close`.
-pub fn respond(
-    visit: &Visit,
-    cfg: &WelcomeConfig,
-    client: IpAddr,
-    check: Option<CheckResult>,
-    close: bool,
-) -> Vec<u8> {
+/// Build the whole HTTP response for a visit. `close` adds `Connection: close`.
+pub fn respond(visit: &Visit, cfg: &WelcomeConfig, client: IpAddr, close: bool) -> Vec<u8> {
     let addr = Addresses::new(visit.local, cfg);
     let (status, content_type, body): (&str, &str, Vec<u8>) = match visit.page {
         Page::Home => (
@@ -345,11 +324,6 @@ pub fn respond(
             "200 OK",
             "application/x-ns-proxy-autoconfig",
             pac_file(&addr).into_bytes(),
-        ),
-        Page::Check => (
-            "200 OK",
-            "application/json",
-            check_json(check.unwrap_or(Err("the check did not run"))).into_bytes(),
         ),
         Page::DnsCheck => ("200 OK", "image/gif", PIXEL_GIF.to_vec()),
         Page::NotFound => (
@@ -467,8 +441,6 @@ fn render_page(visit: &Visit, addr: &Addresses, client: IpAddr) -> String {
             "PROXY_HOST_PORT" => addr.host_port(),
             "PROXY_URL" => addr.url(),
             "PAC_URL" => format!("{}/proxy.pac", addr.url()),
-            "CHECK_HOST" => CHECK_HOST.to_string(),
-            "CHECK_TARGET" => format!("{CHECK_HOST}:{CHECK_PORT}"),
             "DNS_IP" => dns_ip.clone(),
             "DNS_PORT" => dns_port.clone(),
             "SHOW_IF_PROXIED" => show(visit.proxied).to_string(),
@@ -578,22 +550,6 @@ fn pac_file(addr: &Addresses) -> String {
          }}\n"
     )
 }
-
-/// The JSON `/check` answers with: whether Bunker reached the check host,
-/// and a sentence saying so.
-fn check_json(result: CheckResult) -> String {
-    let target = format!("{CHECK_HOST}:{CHECK_PORT}");
-    let (ok, message) = match result {
-        Ok(()) => (true, format!("Bunker reached {target}.")),
-        Err(why) => (false, format!("Bunker could not reach {target}: {why}.")),
-    };
-    format!(
-        "{{\"ok\":{ok},\"target\":{},\"message\":{}}}",
-        json_string(&target),
-        json_string(&message)
-    )
-}
-
 /// The DNS check's answer for `name`, as asked by `client`: `None` if the name
 /// isn't a DNS-check name (answer it as usual), `Some(None)` if it is one
 /// but names no address of this machine (no such name), and `Some(Some(ip))`
@@ -661,8 +617,6 @@ mod tests {
         assert!(!v.head_only);
         let v = visit_for("GET", "/proxy.pac", Some("localhost:18080")).unwrap();
         assert_eq!(v.page, Page::Pac);
-        let v = visit_for("GET", "/check?x=1", Some("127.0.0.1:18080")).unwrap();
-        assert_eq!(v.page, Page::Check);
         let v = visit_for("HEAD", "/", Some("127.0.0.1:18080")).unwrap();
         assert!(v.head_only);
     }
@@ -713,7 +667,6 @@ mod tests {
                 &v,
                 &cfg(LOCAL, None),
                 "127.0.0.1".parse().unwrap(),
-                None,
                 false,
             ))
             .unwrap();
@@ -797,7 +750,6 @@ mod tests {
             &v,
             &cfg(LOCAL, None),
             "127.0.0.1".parse().unwrap(),
-            None,
             false,
         ))
         .unwrap();
@@ -837,7 +789,7 @@ mod tests {
             os: Os::Linux,
             local: local.parse().unwrap(),
         };
-        let out = respond(&v, &c, "::ffff:192.0.2.23".parse().unwrap(), None, false);
+        let out = respond(&v, &c, "::ffff:192.0.2.23".parse().unwrap(), false);
         String::from_utf8(out).unwrap()
     }
 
@@ -883,13 +835,7 @@ mod tests {
     #[test]
     fn responses_carry_the_security_headers() {
         let c = cfg(LOCAL, None);
-        for p in [
-            Page::Home,
-            Page::Pac,
-            Page::Check,
-            Page::DnsCheck,
-            Page::NotFound,
-        ] {
+        for p in [Page::Home, Page::Pac, Page::DnsCheck, Page::NotFound] {
             let v = Visit {
                 page: p,
                 head_only: false,
@@ -897,7 +843,7 @@ mod tests {
                 os: Os::Unknown,
                 local: LOCAL.parse().unwrap(),
             };
-            let out = respond(&v, &c, "127.0.0.1".parse().unwrap(), Some(Ok(())), true);
+            let out = respond(&v, &c, "127.0.0.1".parse().unwrap(), true);
             let head = String::from_utf8_lossy(&out);
             for h in [
                 "\r\nCache-Control: no-store\r\n",
@@ -920,9 +866,9 @@ mod tests {
             os: Os::Unknown,
             local: LOCAL.parse().unwrap(),
         };
-        let get = respond(&v, &c, "127.0.0.1".parse().unwrap(), None, false);
+        let get = respond(&v, &c, "127.0.0.1".parse().unwrap(), false);
         v.head_only = true;
-        let head = respond(&v, &c, "127.0.0.1".parse().unwrap(), None, false);
+        let head = respond(&v, &c, "127.0.0.1".parse().unwrap(), false);
         let head_end = get.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
         assert_eq!(head, get[..head_end]);
     }
@@ -944,21 +890,8 @@ mod tests {
             os: Os::Unknown,
             local: "192.0.2.5:18080".parse().unwrap(),
         };
-        let out =
-            String::from_utf8(respond(&v, &c, "192.0.2.9".parse().unwrap(), None, false)).unwrap();
+        let out = String::from_utf8(respond(&v, &c, "192.0.2.9".parse().unwrap(), false)).unwrap();
         assert!(out.contains("\r\nContent-Type: application/x-ns-proxy-autoconfig\r\n"));
-    }
-
-    #[test]
-    fn check_reports_pass_and_fail_as_json() {
-        assert_eq!(
-            check_json(Ok(())),
-            r#"{"ok":true,"target":"example.com:443","message":"Bunker reached example.com:443."}"#
-        );
-        assert_eq!(
-            check_json(Err("DNS lookup failed")),
-            r#"{"ok":false,"target":"example.com:443","message":"Bunker could not reach example.com:443: DNS lookup failed."}"#
-        );
     }
 
     #[test]

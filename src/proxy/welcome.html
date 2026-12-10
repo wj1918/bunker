@@ -60,14 +60,9 @@ footer { margin-top: 36px; font-size: 13px; }
   <p id="direct" {{SHOW_IF_DIRECT}}>This browser does not use the proxy yet: it opened this page directly. The settings for your system are below.</p>
 </div>
 
-<div class="card">
+<div class="card" {{SHOW_IF_DNS}}>
   <h2>Check</h2>
-  <p>Can Bunker reach the internet? <button id="check-button" type="button" hidden>Run the check</button></p>
-  <p id="check-out" class="muted">Bunker connects to {{CHECK_TARGET}} the way it would for you, and says what happened.</p>
-  <noscript><p>Open <a href="/check">/check</a> to run it.</p></noscript>
-  <div {{SHOW_IF_DNS}}>
-    <p>Does this device use Bunker's DNS server? <span id="dns-out" class="muted">Testing needs JavaScript.</span></p>
-  </div>
+  <p>Does this device use Bunker's DNS server? <span id="dns-out" class="muted">Testing needs JavaScript.</span></p>
 </div>
 
 <h2>Set up this device</h2>
@@ -204,7 +199,7 @@ npm config set https-proxy {{PROXY_URL}}</pre></div>
 <h3>pip</h3>
 <div class="snip"><pre>pip config set global.proxy {{PROXY_URL}}</pre></div>
 <h3>curl</h3>
-<div class="snip"><pre>curl -x {{PROXY_URL}} -I https://{{CHECK_HOST}}/</pre></div>
+<div class="snip"><pre>curl -x {{PROXY_URL}} -I https://example.com/</pre></div>
 <p class="muted">apt and Docker are under Linux; Docker Desktop under Windows and macOS.</p>
 
 <section id="dns" {{SHOW_IF_DNS}}>
@@ -212,7 +207,7 @@ npm config set https-proxy {{PROXY_URL}}</pre></div>
   <p>Bunker's DNS server: <code>{{DNS_IP}}</code>, port <code>{{DNS_PORT}}</code>.</p>
   <p id="dns-port" {{SHOW_IF_DNS_PORT_NOT_53}} class="bad">This DNS server is not on port 53, and most systems can only use port 53. The system settings above will not work with it; programs that let you choose the port can.</p>
   <p>Test it from a terminal:</p>
-  <div class="snip"><pre>nslookup -port={{DNS_PORT}} {{CHECK_HOST}} {{DNS_IP}}</pre></div>
+  <div class="snip"><pre>nslookup -port={{DNS_PORT}} example.com {{DNS_IP}}</pre></div>
 </section>
 
 <footer class="muted">
@@ -293,23 +288,6 @@ npm config set https-proxy {{PROXY_URL}}</pre></div>
       snip.appendChild(button);
     })(snips[s]);
   }
-
-  // The outbound check, on request.
-  var checkButton = document.getElementById("check-button");
-  var checkOut = document.getElementById("check-out");
-  checkButton.hidden = false;
-  checkButton.addEventListener("click", function () {
-    checkButton.disabled = true;
-    say(checkOut, "Checking…", "muted");
-    fetch("/check", { cache: "no-store" })
-      .then(function (r) { return r.json(); })
-      .then(function (result) {
-        say(checkOut, String(result.message), result.ok === true ? "ok" : "bad");
-      }, function () {
-        say(checkOut, "No answer from Bunker.", "bad");
-      })
-      .then(function () { checkButton.disabled = false; });
-  });
 
   // DNS check: load an image from a random name only Bunker's DNS server
   // answers. If it loads, this device looks names up through Bunker.

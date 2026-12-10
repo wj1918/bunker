@@ -399,7 +399,6 @@ On each client, open the proxy's address in a browser, for example `http://192.1
 
 - **Status:** the address the client connects from, and whether this browser already uses the proxy.
 - **Settings for its system,** opened on the right tab (Windows, macOS, Linux, Android, iOS): system proxy, environment variables, git, npm, pip, apt, Docker and curl, each with a copy button, and Bunker's DNS server if DNS is on.
-- **A check:** one click and Bunker connects to `example.com:443` the way it would for the client, and says whether that worked and why not.
 - **A DNS check** (DNS on only): the page looks up a test name that only Bunker's DNS server answers (`<random>.<address>.bunker-check`), and says whether this device uses Bunker's DNS.
 
 `http://<address>:<port>/proxy.pac` is a proxy auto-config file for "Use setup script" (Windows) or "Automatic proxy configuration" (macOS, iOS, Android).

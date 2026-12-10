@@ -760,14 +760,12 @@ fn welcome_page_is_served_on_the_proxy_port() {
         let pac = String::from_utf8(body).unwrap();
         assert!(pac.contains(&format!("return \"PROXY {proxy}\";")), "{pac}");
 
-        // The check answers in JSON whether or not this machine is online.
+        // There is no outbound check: Bunker opens no connection for the page.
         client
             .write_all(format!("GET /check HTTP/1.1\r\nHost: {proxy}\r\n\r\n").as_bytes())
             .unwrap();
-        let (head, body) = read_sized_response(&mut client);
-        assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
-        assert_eq!(header(&head, "content-type"), Some("application/json"));
-        assert!(body.starts_with(b"{\"ok\":"), "{body:?}");
+        let (head, _) = read_sized_response(&mut client);
+        assert!(head.starts_with("HTTP/1.1 404 "), "{head}");
 
         // HEAD: the head only. Then other methods: 405.
         client
