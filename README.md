@@ -33,7 +33,7 @@ bunker --config C:\path\to\config.yaml
 
 At runtime, all configuration comes from the YAML file — there are no CLI overrides. To change the bind address, allowlist, or DNS settings, edit the file (or regenerate it with `bunker init [mode] ...`) and restart. If no config file exists, bunker says where it looked and prints the `bunker init` command that creates one.
 
-Once started, Bunker prints a short "Ready" block: the proxy URL, the DNS server, the allowed clients, the welcome page URL and an example `curl` line. For each client, `bunker client` prints ready-to-paste settings (see [Linux Client Setup](#linux-client-setup)).
+Once started, Bunker prints a short "Ready" block: the proxy URL, the DNS server, the allowed clients, the [welcome page](#welcome-page) URL and an example `curl` line. For each client, `bunker client` prints ready-to-paste settings (see [Linux Client Setup](#linux-client-setup)).
 
 ### Command line
 
@@ -179,7 +179,7 @@ proxy:
   # for a home or small office and uses less memory.
   # worker_threads: 4
   # Setup page at http://<listen address>/ for allowed clients (see
-  # "Client Setup: the Welcome Page"). false = off.
+  # "Welcome Page"). false = off.
   welcome_page: true
 
   security:
@@ -395,15 +395,47 @@ nslookup google.com 192.168.1.1
 
 ---
 
-## Client Setup: the Welcome Page
+## Welcome Page
 
-On each client, open the proxy's address in a browser, for example `http://192.168.1.1:8080/`. Bunker answers with setup instructions for that client, built from the running config and the address in the browser's address bar:
+A setup page for clients, served by Bunker itself. On each client, open the proxy's address in a browser, for example `http://192.168.1.1:8080/`. Startup prints the link in the "Ready" block (`Welcome page:`). It is on by default.
 
-- **Settings for its system,** opened on the right tab (Windows, macOS, Linux, Android, iOS), laid out like [Linux Client Setup](#linux-client-setup) below: proxy configuration, per-application settings (Git over SSH, package managers, Docker), DNS configuration when DNS is on, and commands to verify. Each box has a copy button, the addresses come from the browser's address bar, and `no_proxy` adds the network around that address (a /24, or /64 for IPv6).
+```yaml
+proxy:
+  welcome_page: true   # false = off
+```
 
-`http://<address>:<port>/proxy.pac` is a proxy auto-config file for "Use setup script" (Windows) or "Automatic proxy configuration" (macOS, iOS, Android).
+### What it shows
 
-The page is served on the proxy port itself, so it needs no new port or firewall rule, and only clients in `allowed_source_ips` (within the rate limit) see it. It is one static page built into Bunker: it loads nothing from the internet, changes nothing, and shows only Bunker's address and ports. Set `proxy.welcome_page: false` to turn it off; requests to Bunker's own address are then refused as before. Proxy traffic, including CONNECT, is not affected either way.
+- **A tab for each system** (Windows, macOS, Linux, Android, iOS), opened on the client's own system as its browser reports it.
+- **On each tab, the same parts as [Linux Client Setup](#linux-client-setup)**, adapted to that system:
+  - **Proxy configuration:** system proxy settings, and the proxy variables for terminals.
+  - **Per-application settings:** Git over SSH, the package managers (apt, yum/dnf, winget, Scoop) and Docker.
+  - **DNS configuration:** shown only when the DNS server is on.
+  - **Verify:** commands to test the proxy and DNS.
+- **A copy button** on each command.
+- **A DNS server note:** the server's address and port, with a warning when the port isn't 53.
+
+Every address on the page is the one in the browser's address bar, so it is one that works from that client, even through port forwarding or NAT. `no_proxy` lists `localhost,127.0.0.1,::1` plus the network around that address: a /24 for IPv4 (for example `192.168.1.0/24`) or a /64 for IPv6. For an exact list from the config's allowed networks, run `bunker client` on the Bunker machine.
+
+`http://<address>:<port>/proxy.pac` is a proxy auto-config file. Use it for "Use setup script" (Windows) or "Automatic proxy configuration" (macOS, iOS, Android).
+
+### When it is served
+
+- **On the proxy port itself,** so it needs no new port or firewall rule.
+- **Only to clients in `allowed_source_ips`,** within the rate limit. Others are dropped as usual.
+- **Only for Bunker's IP address in the URL,** never a name. `http://localhost:8080/` or `http://<machine-name>:8080/` don't get the page, so a website can't reach it through DNS tricks.
+- **Through the proxy as well:** a browser that already uses Bunker as its proxy also gets the page, for Bunker's own address and port. Every other request is proxied as before, CONNECT included.
+
+### Safety
+
+The page is one static page built into Bunker:
+
+- It loads nothing from the internet and opens no connection of its own.
+- It answers only GET and HEAD, and changes nothing.
+- It shows only Bunker's address and ports.
+- Every response has a strict Content-Security-Policy, and other sites can't put the page in a frame.
+
+With `proxy.welcome_page: false`, requests to Bunker's own address are refused as before 0.2.0.
 
 ## Linux Client Setup
 
