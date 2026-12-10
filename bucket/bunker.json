@@ -4,11 +4,11 @@
   "homepage": "https://github.com/wj1918/bunker",
   "license": "Apache-2.0",
   "notes": [
-    "First-time setup: run 'bunker --init' to create %USERPROFILE%\\.bunker\\config.yaml, then edit it.",
-    "Run with 'bunker' (auto-loads %USERPROFILE%\\.bunker\\config.yaml).",
-    "To start Bunker at Windows login, run: bunker --startup add (remove with: bunker --startup remove)",
-    "To open Windows Firewall for your config, run: bunker --firewall add",
-    "Each update installs into a new folder: run 'bunker --firewall add' again afterwards."
+    "First-time setup: run 'bunker init' to create %USERPROFILE%\\.bunker\\config.yaml, then edit it.",
+    "Check it with 'bunker dryrun', then run with 'bunker' (auto-loads %USERPROFILE%\\.bunker\\config.yaml).",
+    "To start Bunker at Windows login, run: bunker startup add (remove with: bunker startup remove)",
+    "To open Windows Firewall for your config, run: bunker firewall add",
+    "Each update installs into a new folder: run 'bunker firewall add' again afterwards."
   ],
   "architecture": {
     "64bit": {
