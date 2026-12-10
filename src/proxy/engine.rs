@@ -1059,14 +1059,15 @@ pub async fn proxy_forward<K: Connect>(
             }
             let check = match visit.page {
                 welcome::Page::Check => Some(
-                    outbound_check(
-                        &connector,
-                        security,
-                        dns_client,
-                        welcome::CHECK_HOST,
-                        welcome::CHECK_PORT,
-                    )
-                    .await,
+                    LAST_CHECK
+                        .get_or_run(outbound_check(
+                            &connector,
+                            security,
+                            dns_client,
+                            welcome::CHECK_HOST,
+                            welcome::CHECK_PORT,
+                        ))
+                        .await,
                 ),
                 _ => None,
             };
@@ -1400,6 +1401,45 @@ pub async fn proxy_forward<K: Connect>(
     // Return the live upstream (if any) to the pool for cross-connection reuse.
     if let Some(held) = current {
         park(&pool, held);
+    }
+}
+
+/// How long one `/check` result answers every client.
+const CHECK_REUSE: Duration = Duration::from_secs(10);
+
+/// The last `/check` result, shared by every client and worker. Without it
+/// each request opened an outbound connection, and any web page a client's
+/// browser loads can request `/check` (an image tag is enough) as often as
+/// it likes. Now one check runs at a time, and its result is reused for
+/// `CHECK_REUSE`: requests that arrive meanwhile wait for it.
+static LAST_CHECK: CheckCache = CheckCache::new();
+
+struct CheckCache {
+    last: tokio::sync::Mutex<Option<(std::time::Instant, welcome::CheckResult)>>,
+}
+
+impl CheckCache {
+    const fn new() -> Self {
+        CheckCache {
+            last: tokio::sync::Mutex::const_new(None),
+        }
+    }
+
+    /// The last result if it is recent, else `check`'s. The lock is held
+    /// while `check` runs, so concurrent callers share the one in flight.
+    async fn get_or_run(
+        &self,
+        check: impl std::future::Future<Output = welcome::CheckResult>,
+    ) -> welcome::CheckResult {
+        let mut last = self.last.lock().await;
+        if let Some((at, result)) = *last {
+            if at.elapsed() < CHECK_REUSE {
+                return result;
+            }
+        }
+        let result = check.await;
+        *last = Some((std::time::Instant::now(), result));
+        result
     }
 }
 
@@ -4981,6 +5021,60 @@ mod tests {
     /// connector that must never be touched. Silence the unused-struct warning.
     #[allow(dead_code)]
     fn _ensure_panic_connect_lives(_pc: PanicConnect) {}
+
+    /// Regression: every `/check` request opened an outbound connection, so
+    /// a page looping `/check` in a client's browser had Bunker connect out
+    /// as fast as it asked. Concurrent and repeated checks now share one.
+    #[tokio::test]
+    async fn checks_share_one_result_for_a_while() {
+        use std::sync::atomic::AtomicUsize;
+        let cache = CheckCache::new();
+        let runs = AtomicUsize::new(0);
+        let check = || async {
+            runs.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            Err("refused")
+        };
+        // Ten at once: one runs, the rest wait for its result.
+        let results = futures_join_all(
+            (0..10)
+                .map(|_| cache.get_or_run(check()))
+                .collect::<Vec<_>>(),
+        )
+        .await;
+        assert!(results.iter().all(|r| *r == Err("refused")));
+        // And later ones within CHECK_REUSE get it too.
+        assert_eq!(cache.get_or_run(check()).await, Err("refused"));
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        // Once it is older than that, the next request checks again.
+        cache.last.lock().await.as_mut().unwrap().0 -= CHECK_REUSE;
+        cache.get_or_run(check()).await.unwrap_err();
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+    }
+
+    /// Run futures concurrently on the current task and collect their output.
+    async fn futures_join_all<F: std::future::Future>(futures: Vec<F>) -> Vec<F::Output> {
+        let mut futures: Vec<_> = futures.into_iter().map(Box::pin).collect();
+        let mut out: Vec<Option<F::Output>> = futures.iter().map(|_| None).collect();
+        std::future::poll_fn(|cx| {
+            let mut pending = false;
+            for (f, slot) in futures.iter_mut().zip(out.iter_mut()) {
+                if slot.is_none() {
+                    match f.as_mut().poll(cx) {
+                        std::task::Poll::Ready(v) => *slot = Some(v),
+                        std::task::Poll::Pending => pending = true,
+                    }
+                }
+            }
+            if pending {
+                std::task::Poll::Pending
+            } else {
+                std::task::Poll::Ready(())
+            }
+        })
+        .await;
+        out.into_iter().map(Option::unwrap).collect()
+    }
 
     /// The welcome page's check reports a connection, a refusal by the
     /// blocklist, and a failed connect, each as such. A local listener
