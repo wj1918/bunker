@@ -238,8 +238,8 @@ impl Proxy {
             max_connections_per_client: 0,
             log_requests: false,
             welcome: self.welcome_page.then_some(WelcomeConfig {
-                listen: addr,
-                dns: None,
+                port: addr.port(),
+                dns_port: None,
             }),
         });
         // The engine serves until the process exits; the thread is left running.

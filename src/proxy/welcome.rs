@@ -28,15 +28,18 @@ const PAGE: &str = include_str!("welcome.html");
 const CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; \
                    base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
-/// What the welcome page needs from the config. `None` in the engine config
-/// means the page is off (`proxy.welcome_page: false`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What the welcome page needs from the config: two ports. Addresses come
+/// from each request (the URL, or the connection), never from the config.
+/// `None` in the engine config means the page is off
+/// (`proxy.welcome_page: false`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WelcomeConfig {
-    /// The proxy's listen address. Requests for this port, to an address the
-    /// listener accepts on, are Bunker's own.
-    pub listen: SocketAddr,
-    /// The DNS server's listen address, when the DNS server is on.
-    pub dns: Option<SocketAddr>,
+    /// The proxy's port. A request through the proxy for another port is
+    /// for another program, and is proxied.
+    pub port: u16,
+    /// The DNS server's port, when the DNS server is on. It listens on the
+    /// proxy's IP address (config validation sees to that).
+    pub dns_port: Option<u16>,
 }
 
 impl WelcomeConfig {
@@ -45,13 +48,15 @@ impl WelcomeConfig {
         if !config.proxy.welcome_page {
             return None;
         }
-        let listen = config.proxy.listen.parse().ok()?;
-        let dns = config
-            .dns
-            .as_ref()
-            .filter(|d| d.enabled)
-            .and_then(|d| d.listen.parse().ok());
-        Some(WelcomeConfig { listen, dns })
+        let port = |listen: &str| listen.parse::<SocketAddr>().ok().map(|a| a.port());
+        Some(WelcomeConfig {
+            port: port(&config.proxy.listen)?,
+            dns_port: config
+                .dns
+                .as_ref()
+                .filter(|d| d.enabled)
+                .and_then(|d| port(&d.listen)),
+        })
     }
 }
 
@@ -225,7 +230,7 @@ fn classify_with<'a>(
         // Bunker. (Any address of this machine was taken before, so with
         // the proxy on 0.0.0.0 a client could learn which addresses the
         // machine has, from which URLs got the page.)
-        if port != cfg.listen.port() {
+        if port != cfg.port {
             return None;
         }
         let local = local()?;
@@ -331,7 +336,7 @@ impl Addresses {
         // to reach Bunker at. The DNS listen address itself can be a
         // wildcard (0.0.0.0, ::), which is no address to give a client, or
         // of the other IP family than the client's.
-        let dns = cfg.dns.map(|dns| (ip, dns.port()));
+        let dns = cfg.dns_port.map(|dns_port| (ip, dns_port));
         Addresses {
             ip,
             port: local.port(),
@@ -482,9 +487,10 @@ mod tests {
     const LOCAL: &str = "127.0.0.1:18080";
 
     fn cfg(listen: &str, dns: Option<&str>) -> WelcomeConfig {
+        let port = |a: &str| a.parse::<SocketAddr>().unwrap().port();
         WelcomeConfig {
-            listen: listen.parse().unwrap(),
-            dns: dns.map(|d| d.parse().unwrap()),
+            port: port(listen),
+            dns_port: dns.map(port),
         }
     }
 
