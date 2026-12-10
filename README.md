@@ -395,7 +395,11 @@ nslookup google.com 192.168.1.1
 
 ---
 
-## Welcome Page
+## Client Setup
+
+Set up each client from the [Welcome Page](#welcome-page) Bunker serves, or by hand as in [Linux Client Setup](#linux-client-setup). On the Bunker machine, `bunker client [target]` prints the same settings for pasting.
+
+### Welcome Page
 
 A setup page for clients, served by Bunker itself. On each client, open the proxy's address in a browser, for example `http://192.168.1.1:8080/`. Startup prints the link in the "Ready" block (`Welcome page:`). It is on by default.
 
@@ -404,7 +408,7 @@ proxy:
   welcome_page: true   # false = off
 ```
 
-### What it shows
+#### What it shows
 
 - **A tab for each system** (Windows, macOS, Linux, Android, iOS), opened on the client's own system as its browser reports it.
 - **On each tab, the same parts as [Linux Client Setup](#linux-client-setup)**, adapted to that system:
@@ -419,14 +423,14 @@ Every address on the page is the one in the browser's address bar, so it is one 
 
 `http://<address>:<port>/proxy.pac` is a proxy auto-config file. Use it for "Use setup script" (Windows) or "Automatic proxy configuration" (macOS, iOS, Android).
 
-### When it is served
+#### When it is served
 
 - **On the proxy port itself,** so it needs no new port or firewall rule.
 - **Only to clients in `allowed_source_ips`,** within the rate limit. Others are dropped as usual.
 - **Only for Bunker's IP address in the URL,** never a name. `http://localhost:8080/` or `http://<machine-name>:8080/` don't get the page, so a website can't reach it through DNS tricks.
 - **Through the proxy as well:** a browser that already uses Bunker as its proxy also gets the page, for Bunker's own address and port. Every other request is proxied as before, CONNECT included.
 
-### Safety
+#### Safety
 
 The page is one static page built into Bunker:
 
@@ -437,13 +441,13 @@ The page is one static page built into Bunker:
 
 With `proxy.welcome_page: false`, requests to Bunker's own address are refused as before 0.2.0.
 
-## Linux Client Setup
+### Linux Client Setup
 
 Configure Linux machines to use the Bunker proxy server running on Windows.
 
 On the Bunker machine, `bunker client linux` prints the settings below with your config's real addresses filled in; `bunker client` lists the other targets (`windows`, `macos`, `env`, `git`, `npm`, `pip`, `apt`, `docker`). When Bunker listens on `0.0.0.0`, they use the machine's LAN address. The examples here use `192.168.1.1:8080`.
 
-### Proxy Configuration
+#### Proxy Configuration
 
 Add to `~/.bashrc` or `~/.zshrc`, then run `source ~/.bashrc`:
 
@@ -507,7 +511,7 @@ proxy=http://192.168.1.1:8080
 
 </details>
 
-### DNS Configuration
+#### DNS Configuration
 
 Point your Linux DNS to the Bunker server.
 
@@ -533,7 +537,7 @@ nmcli con down "Wired connection 1" && nmcli con up "Wired connection 1"
 sudo sh -c 'echo "nameserver 192.168.1.1" > /etc/resolv.conf'
 ```
 
-### Verify Client
+#### Verify Client
 
 ```bash
 # Test proxy
