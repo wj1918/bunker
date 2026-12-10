@@ -1,5 +1,8 @@
 //! Configuration types and loading for the proxy.
 
+mod load_error;
+
+pub use load_error::ConfigLoadError;
 use serde::Deserialize;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1257,8 +1260,10 @@ pub fn load_config(
     for config_path in config_paths {
         if config_path.exists() {
             println!("Loading config from: {}", config_path.display());
-            let content = fs::read_to_string(&config_path)?;
-            let config: Config = serde_yaml_ng::from_str(&content)?;
+            let content = fs::read_to_string(&config_path)
+                .map_err(|e| ConfigLoadError::unreadable(&config_path, &e))?;
+            let config: Config = serde_yaml_ng::from_str(&content)
+                .map_err(|e| ConfigLoadError::parse(&config_path, &content, &e))?;
             return Ok(Some(config));
         }
     }
