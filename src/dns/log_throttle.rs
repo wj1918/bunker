@@ -6,6 +6,9 @@
 //! reach the port writes the log at the rate they send. Each such line is
 //! now written at most once per [`INTERVAL`] per kind and client, with the
 //! number of lines left out since the last one.
+//!
+//! The proxy's connection refusals (`proxy::engine`) are throttled the same
+//! way, each `Admission` with a throttle of its own.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv6Addr};
@@ -50,7 +53,7 @@ impl LogThrottle {
         self.allow_at(what, who, Instant::now())
     }
 
-    fn allow_at(&self, what: &'static str, who: IpAddr, now: Instant) -> Option<u64> {
+    pub(crate) fn allow_at(&self, what: &'static str, who: IpAddr, now: Instant) -> Option<u64> {
         let mut seen = self.seen.lock().unwrap_or_else(|p| p.into_inner());
         let interval = self.interval;
         let mut key = (what, who);

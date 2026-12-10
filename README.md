@@ -168,6 +168,10 @@ proxy:
     # Connections one client address may hold at once, so no single client
     # can take them all. Raise it for an address shared by many machines.
     max_connections_per_client: 128
+    # The same for programs on the proxy host itself (loopback and its own
+    # addresses): when it uses Bunker as its system proxy they all share one
+    # address. 0 = only max_connections applies.
+    max_connections_per_local_client: 512
     # Raise above 30 if you tunnel over high-latency links
     # and see slowloris-style timeouts on legitimate POSTs.
     header_read_timeout_seconds: 30
@@ -541,7 +545,7 @@ Check the log. Each refusal is recorded with the client address and the reason:
 | `Request blocked` | The target is a private or special-purpose address, a blocked host, or a port outside `allowed_ports` (403) |
 | `Connection refused: rate limit exceeded` | The client opened too many connections in the window (429) |
 | `Connection refused: max_connections reached` | The proxy is at its connection limit (503) |
-| `Connection refused: max_connections_per_client reached` | This client already holds `max_connections_per_client` connections (429) |
+| `Connection refused: max_connections_per_client reached` | This client already holds `max_connections_per_client` connections (429); `held` is how many. For programs on the proxy host itself the line names `max_connections_per_local_client`. Each of these refusal lines is logged at most once a minute per client; `suppressed` counts the refusals in between |
 | `Request rejected` / `Malformed request rejected` | The request was not a valid proxy request (400) |
 | `Upstream request failed` | DNS lookup, connect or the origin's response failed (502), or the origin was silent past `upstream_read_timeout_seconds` (504) |
 

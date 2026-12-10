@@ -10,6 +10,7 @@
 //! everywhere, and monoio on Linux when the `engine-uring` feature is built.
 
 use crate::config::{RateLimitConfig, SecurityConfig};
+use crate::dns::log_throttle::LogThrottle;
 use crate::proxy::forward::{
     parse_connect_target, rewrite_forward_with_metadata, ForwardError, Target,
 };
@@ -18,7 +19,7 @@ use crate::proxy::framing::{
     ChunkedTracker, MessageError, MessageMetadata, ResponseBody, ResponseHead,
 };
 use crate::security::{
-    is_blocked_target, is_source_ip_allowed, resolved_addrs_blocked, RateLimiter,
+    is_blocked_target, is_own_address, is_source_ip_allowed, resolved_addrs_blocked, RateLimiter,
 };
 use bytes::{Buf, Bytes, BytesMut};
 use std::cell::RefCell;
@@ -73,6 +74,9 @@ pub struct EngineConfig {
     pub max_connections: usize,
     /// Max concurrent connections from one client address; 0 = unlimited.
     pub max_connections_per_client: usize,
+    /// The same for the proxy host's own addresses (loopback and its
+    /// interfaces); 0 = no cap of its own.
+    pub max_connections_per_local_client: usize,
     /// Emit per-request INFO logs for HTTP forwards and CONNECT tunnels.
     /// (`logging.log_requests`.)
     pub log_requests: bool,
@@ -677,13 +681,16 @@ const RESP_429_CLIENT_CONNS: &[u8] = b"HTTP/1.1 429 Too Many Requests\r\nContent
 Connection: close\r\nRetry-After: 1\r\n\r\n";
 
 /// Admission state shared by every worker: the per-IP rate limiter, the
-/// connection counts (in total and per client), and the throttle for the
-/// "not in the allowlist" log line.
+/// connection counts (in total and per client), and the throttles for the
+/// "not in the allowlist" and "connection refused" log lines.
 pub struct Admission {
     limiter: Mutex<RateLimiter>,
     conns: AtomicUsize,
     per_client: Mutex<HashMap<IpAddr, usize>>,
     dropped: DropLog,
+    /// A client at its limit retries at once, and every refusal wrote its
+    /// own WARN line: one line per minute per client and kind of refusal.
+    refused: LogThrottle,
 }
 
 impl Admission {
@@ -693,7 +700,19 @@ impl Admission {
             conns: AtomicUsize::new(0),
             per_client: Mutex::new(HashMap::new()),
             dropped: DropLog::default(),
+            refused: LogThrottle::new(crate::dns::log_throttle::INTERVAL),
         })
+    }
+
+    /// Whether to log a refusal of this kind for `peer` now; if so, how many
+    /// were refused without a line since the last one.
+    fn refusal_to_log(
+        &self,
+        kind: &'static str,
+        peer: IpAddr,
+        now: std::time::Instant,
+    ) -> Option<u64> {
+        self.refused.allow_at(kind, peer, now)
     }
 
     /// Connections currently admitted (and not yet finished).
@@ -722,11 +741,44 @@ pub enum AdmitDecision {
 /// source-IP allowlist, global connection cap, per-client connection cap,
 /// per-IP rate limit (checked once per connection, not per request).
 fn admit(cfg: &EngineConfig, adm: &Arc<Admission>, peer: IpAddr) -> AdmitDecision {
+    admit_at(cfg, adm, peer, std::time::Instant::now())
+}
+
+/// The per-client cap that applies to `client`, and the setting it comes
+/// from. Programs on the proxy host all share its address, so when the host
+/// uses Bunker as its own proxy they need room for many connections.
+fn per_client_limit(cfg: &EngineConfig, client: &IpAddr) -> (usize, &'static str) {
+    if is_own_address(client) {
+        (
+            cfg.max_connections_per_local_client,
+            "max_connections_per_local_client",
+        )
+    } else {
+        (cfg.max_connections_per_client, "max_connections_per_client")
+    }
+}
+
+/// Log a refused connection; `suppressed` is how many such refusals of
+/// this client were not logged since the previous line.
+fn warn_refused(setting: &'static str, peer: IpAddr, limit: usize, held: usize, suppressed: u64) {
+    if suppressed > 0 {
+        warn!(client = %peer, limit, held, suppressed, "Connection refused: {setting} reached");
+    } else {
+        warn!(client = %peer, limit, held, "Connection refused: {setting} reached");
+    }
+}
+
+fn admit_at(
+    cfg: &EngineConfig,
+    adm: &Arc<Admission>,
+    peer: IpAddr,
+    now: std::time::Instant,
+) -> AdmitDecision {
     let allow = &cfg.security.allowed_source_ips;
     if !allow.is_empty() && !is_source_ip_allowed(&peer, allow) {
         // Anyone who can reach the port can trigger this, as fast as they
         // can connect, so it is logged once a minute per address at most.
-        if let Some(suppressed) = adm.dropped.should_log(peer, std::time::Instant::now()) {
+        if let Some(suppressed) = adm.dropped.should_log(peer, now) {
             if suppressed > 0 {
                 // `suppressed`: drops from this address not logged since
                 // the previous line.
@@ -737,6 +789,8 @@ fn admit(cfg: &EngineConfig, adm: &Arc<Admission>, peer: IpAddr) -> AdmitDecisio
         }
         return AdmitDecision::SilentDrop;
     }
+    // The same client spelled as an IPv4-mapped IPv6 address counts as one.
+    let client = crate::security::normalize_ip(&peer);
     // Reserve a connection slot atomically. Previously a Relaxed load + later
     // fetch_add allowed N concurrent admits (across N worker threads) to all
     // pass the cap check before any incremented the counter — letting the
@@ -748,7 +802,15 @@ fn admit(cfg: &EngineConfig, adm: &Arc<Admission>, peer: IpAddr) -> AdmitDecisio
         let mut cur = conns.load(Ordering::Acquire);
         loop {
             if cur >= cfg.max_connections {
-                warn!(client = %peer, limit = cfg.max_connections, "Connection refused: max_connections reached");
+                if let Some(suppressed) = adm.refusal_to_log("max_connections", client, now) {
+                    warn_refused(
+                        "max_connections",
+                        peer,
+                        cfg.max_connections,
+                        cur,
+                        suppressed,
+                    );
+                }
                 return AdmitDecision::Reject(crate::helpers::ACCEPT_CAPACITY_RESP);
             }
             match conns.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
@@ -769,19 +831,22 @@ fn admit(cfg: &EngineConfig, adm: &Arc<Admission>, peer: IpAddr) -> AdmitDecisio
 
     // The global cap alone let one client hold every slot (idle CONNECT
     // tunnels cost it nothing), locking everyone else out with 503s.
-    let client = crate::security::normalize_ip(&peer);
+    let (limit, setting) = per_client_limit(cfg, &client);
     {
         let mut per_client = adm
             .per_client
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let held = per_client.entry(client).or_insert(0);
-        if cfg.max_connections_per_client > 0 && *held >= cfg.max_connections_per_client {
-            if *held == 0 {
+        if limit > 0 && *held >= limit {
+            let holding = *held;
+            if holding == 0 {
                 per_client.remove(&client);
             }
             drop(per_client);
-            warn!(client = %peer, limit = cfg.max_connections_per_client, "Connection refused: max_connections_per_client reached");
+            if let Some(suppressed) = adm.refusal_to_log(setting, client, now) {
+                warn_refused(setting, peer, limit, holding, suppressed);
+            }
             return AdmitDecision::Reject(RESP_429_CLIENT_CONNS);
         }
         *held += 1;
@@ -799,7 +864,13 @@ fn admit(cfg: &EngineConfig, adm: &Arc<Admission>, peer: IpAddr) -> AdmitDecisio
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .is_allowed(peer);
     if !allowed {
-        warn!(client = %peer, "Connection refused: rate limit exceeded");
+        match adm.refusal_to_log("rate_limit", client, now) {
+            Some(0) => warn!(client = %peer, "Connection refused: rate limit exceeded"),
+            Some(suppressed) => {
+                warn!(client = %peer, suppressed, "Connection refused: rate limit exceeded")
+            }
+            None => {}
+        }
         return AdmitDecision::Reject(crate::helpers::ACCEPT_RATELIMIT_RESP);
     }
     AdmitDecision::Allowed(guard)
@@ -2894,15 +2965,17 @@ pub enum Backend {
     Uring,
 }
 
-/// How often the host's own addresses are re-read for the blocked set.
+/// How often the host's own addresses are re-read.
 const LOCAL_ADDRESS_REFRESH: Duration = Duration::from_secs(60);
 
-/// Load the proxy host's own addresses into the blocked set now, and keep
-/// them current: addresses come and go (DHCP, IPv6 privacy addresses, VPNs).
+/// Load the proxy host's own addresses now, and keep them current: addresses
+/// come and go (DHCP, IPv6 privacy addresses, VPNs). They are blocked as
+/// targets (with `block_private_ips`), and connections from them get
+/// `max_connections_per_local_client` (always), so they are read either way.
 fn spawn_local_address_refresh() {
     match crate::security::refresh_local_addresses() {
-        Ok(held) => debug!(blocks = held, "Blocking the proxy host's own addresses"),
-        Err(e) => warn!(error = %e, "Could not list this host's addresses to block them"),
+        Ok(held) => debug!(blocks = held, "Read the proxy host's own addresses"),
+        Err(e) => warn!(error = %e, "Could not list this host's addresses"),
     }
     let _ = std::thread::Builder::new()
         .name("local-addresses".into())
@@ -2924,9 +2997,7 @@ pub fn run_forward(
     threads: usize,
     backend: Backend,
 ) -> std::io::Result<()> {
-    if cfg.security.block_private_ips {
-        spawn_local_address_refresh();
-    }
+    spawn_local_address_refresh();
     let resolved = match backend {
         Backend::Auto => {
             if cfg!(all(feature = "engine-uring", target_os = "linux")) {
@@ -3346,6 +3417,7 @@ mod tests {
             max_requests_per_conn: 0,
             max_connections: 0,
             max_connections_per_client: 0,
+            max_connections_per_local_client: 0,
             log_requests: false,
         }
     }
@@ -3439,6 +3511,104 @@ mod tests {
         drop(held);
         assert_eq!(adm.open(), 0);
         assert!(adm.per_client.lock().unwrap().is_empty());
+    }
+
+    /// Regression: when the proxy host used Bunker as its own system proxy,
+    /// all its programs counted as one client, and Windows Update downloads
+    /// were refused at `max_connections_per_client` while the browser held
+    /// a hundred connections.
+    #[test]
+    fn the_proxy_host_itself_gets_its_own_per_client_cap() {
+        let cfg = EngineConfig {
+            max_connections_per_client: 2,
+            max_connections_per_local_client: 4,
+            ..forward_test_engine_config()
+        };
+        let adm = Admission::new(cfg.rate_limit.clone());
+        // Loopback is always the host itself, in either spelling.
+        let local: IpAddr = "127.0.0.1".parse().unwrap();
+        let local_v6: IpAddr = "::1".parse().unwrap();
+        let remote: IpAddr = "203.0.113.20".parse().unwrap();
+        let mut held = Vec::new();
+        for peer in [local, local, local, local] {
+            match admit(&cfg, &adm, peer) {
+                AdmitDecision::Allowed(guard) => held.push(guard),
+                _ => panic!("a local client gets max_connections_per_local_client"),
+            }
+        }
+        assert!(matches!(
+            admit(&cfg, &adm, local),
+            AdmitDecision::Reject(RESP_429_CLIENT_CONNS)
+        ));
+        // ::1 is a different address, counted on its own.
+        assert!(matches!(
+            admit(&cfg, &adm, local_v6),
+            AdmitDecision::Allowed(_)
+        ));
+        // A remote client keeps the normal cap.
+        for _ in 0..2 {
+            match admit(&cfg, &adm, remote) {
+                AdmitDecision::Allowed(guard) => held.push(guard),
+                _ => panic!("within max_connections_per_client"),
+            }
+        }
+        assert!(matches!(
+            admit(&cfg, &adm, remote),
+            AdmitDecision::Reject(RESP_429_CLIENT_CONNS)
+        ));
+
+        // 0: no cap of its own, only max_connections.
+        let open = EngineConfig {
+            max_connections: 10,
+            max_connections_per_client: 1,
+            max_connections_per_local_client: 0,
+            ..forward_test_engine_config()
+        };
+        let adm = Admission::new(open.rate_limit.clone());
+        let mut held = Vec::new();
+        for _ in 0..10 {
+            match admit(&open, &adm, local) {
+                AdmitDecision::Allowed(guard) => held.push(guard),
+                _ => panic!("only max_connections applies"),
+            }
+        }
+        assert!(matches!(
+            admit(&open, &adm, local),
+            AdmitDecision::Reject(crate::helpers::ACCEPT_CAPACITY_RESP)
+        ));
+    }
+
+    /// Regression: each refusal at a connection limit wrote its own WARN
+    /// line, so a client retrying at once filled the log.
+    #[test]
+    fn connection_refusals_are_logged_once_a_minute_with_a_count() {
+        let cfg = EngineConfig {
+            max_connections_per_client: 1,
+            ..forward_test_engine_config()
+        };
+        let adm = Admission::new(cfg.rate_limit.clone());
+        let a: IpAddr = "203.0.113.30".parse().unwrap();
+        let b: IpAddr = "203.0.113.31".parse().unwrap();
+        let t0 = std::time::Instant::now();
+        let at = |s| t0 + Duration::from_secs(s);
+        let _held_a = admit_at(&cfg, &adm, a, at(0));
+        let _held_b = admit_at(&cfg, &adm, b, at(0));
+        // The first refusal is logged; the next ones within the minute are
+        // counted, per client.
+        for s in 1..=5 {
+            assert!(matches!(
+                admit_at(&cfg, &adm, a, at(s)),
+                AdmitDecision::Reject(_)
+            ));
+        }
+        let kind = "max_connections_per_client";
+        // Still within the minute: held back too (the fifth since the line).
+        assert_eq!(adm.refusal_to_log(kind, a, at(30)), None);
+        // Another client has its own allowance.
+        assert_eq!(adm.refusal_to_log(kind, b, at(30)), Some(0));
+        // A minute after the first line, the next one carries the count.
+        assert_eq!(adm.refusal_to_log(kind, a, at(61)), Some(5));
+        assert_eq!(adm.refusal_to_log(kind, a, at(62)), None);
     }
 
     /// Regression: every connection from outside the allowlist was logged,
