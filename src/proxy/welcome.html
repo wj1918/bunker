@@ -63,90 +63,158 @@ footer { margin-top: 36px; font-size: 13px; }
 
 <section class="panel" data-panel="windows">
   <h2 class="os-name">Windows</h2>
-  <h3>Browsers and most apps</h3>
-  <ol>
-    <li>Open Settings &gt; Network &amp; internet &gt; Proxy.</li>
-    <li>Next to "Use a proxy server", select Set up. Turn it on, and enter address <code>{{PROXY_IP}}</code> and port <code>{{PROXY_PORT}}</code>. Save.</li>
-  </ol>
-  <p>Or, under "Use setup script", enter this script address:</p>
+  <h3>Proxy configuration</h3>
+  <p>For browsers and most apps: open Settings &gt; Network &amp; internet &gt; Proxy. Next to "Use a proxy server", select Set up, turn it on, and enter address <code>{{PROXY_IP}}</code> and port <code>{{PROXY_PORT}}</code>. Or, under "Use setup script", enter:</p>
   <div class="snip"><pre>{{PAC_URL}}</pre></div>
-
-  <h3>PowerShell, this window</h3>
-  <div class="snip"><pre>$env:HTTP_PROXY = "{{PROXY_URL}}"; $env:HTTPS_PROXY = "{{PROXY_URL}}"; $env:NO_PROXY = "localhost,127.0.0.1"</pre></div>
-  <h3>Every new terminal (your account)</h3>
+  <p>For command-line tools, run once in PowerShell, then open a new terminal:</p>
   <div class="snip"><pre>setx HTTP_PROXY {{PROXY_URL}}
 setx HTTPS_PROXY {{PROXY_URL}}
-setx NO_PROXY localhost,127.0.0.1</pre></div>
-  <h3>Windows services and winget (as administrator)</h3>
+setx NO_PROXY {{NO_PROXY}}</pre></div>
+  <p>This covers most command-line tools (curl, git, pip, npm, etc).</p>
+  <p class="muted"><b>Note:</b> Windows services and programs that run as SYSTEM don't see your variables or your proxy setting. Set the machine-wide proxy for them, in PowerShell as administrator:</p>
   <div class="snip"><pre>netsh winhttp set proxy proxy-server="{{PROXY_HOST_PORT}}" bypass-list="&lt;local&gt;"</pre></div>
-  <h3>Docker Desktop</h3>
-  <p>Settings &gt; Resources &gt; Proxies: turn on manual configuration and enter <code>{{PROXY_URL}}</code> for both HTTP and HTTPS.</p>
+
+  <h3>Per-application proxy settings</h3>
+    <p><b>Git SSH (via CONNECT tunnel)</b>: add to <code>%USERPROFILE%\.ssh\config</code> (<code>connect</code> comes with Git for Windows):</p>
+    <div class="snip"><pre>Host github.com gitlab.com bitbucket.org
+    ProxyCommand connect -H {{PROXY_HOST_PORT}} %h %p</pre></div>
+    <p><b>winget</b> (as administrator):</p>
+    <div class="snip"><pre>winget settings set DefaultProxy {{PROXY_URL}}</pre></div>
+    <p><b>Scoop:</b></p>
+    <div class="snip"><pre>scoop config proxy {{PROXY_HOST_PORT}}</pre></div>
+    <p><b>Docker Desktop</b>: Settings &gt; Resources &gt; Proxies, turn on manual configuration and enter <code>{{PROXY_URL}}</code> for HTTP and HTTPS. For containers and builds, add to <code>%USERPROFILE%\.docker\config.json</code>:</p>
+    <div class="snip"><pre>{
+  "proxies": {
+    "default": {
+      "httpProxy": "{{PROXY_URL}}",
+      "httpsProxy": "{{PROXY_URL}}",
+      "noProxy": "{{NO_PROXY}}"
+    }
+  }
+}</pre></div>
+
   <div {{SHOW_IF_DNS}}>
-    <h3>DNS (as administrator)</h3>
-    <p>Find your connection's name with <code>Get-NetAdapter</code>, then:</p>
+    <h3>DNS configuration</h3>
+    <p>Point Windows DNS to the Bunker server. In PowerShell as administrator, find your connection's name with <code>Get-NetAdapter</code>, then:</p>
     <div class="snip"><pre>Set-DnsClientServerAddress -InterfaceAlias "Wi-Fi" -ServerAddresses {{DNS_IP}}</pre></div>
+    <p class="muted">To undo: <code>Set-DnsClientServerAddress -InterfaceAlias "Wi-Fi" -ResetServerAddresses</code></p>
   </div>
-  <h3>Check your terminal's proxy settings</h3>
-  <div class="snip"><pre>Get-ChildItem env: | Where-Object Name -match '_proxy$'</pre></div>
-  <p class="muted">In cmd.exe: <code>set | findstr /i _proxy</code></p>
+
+  <h3>Verify</h3>
+  <div class="snip"><pre># Test proxy
+curl.exe -x {{PROXY_URL}} https://httpbin.org/ip</pre></div>
+  <div {{SHOW_IF_DNS}} class="snip"><pre># Test DNS
+nslookup -port={{DNS_PORT}} google.com {{DNS_IP}}</pre></div>
 </section>
 
 <section class="panel" data-panel="macos">
   <h2 class="os-name">macOS</h2>
-  <h3>Browsers and most apps</h3>
-  <ol>
-    <li>Open System Settings &gt; Network, select your connection, then Details &gt; Proxies.</li>
-    <li>Turn on "Web proxy (HTTP)" and "Secure web proxy (HTTPS)". For each, enter server <code>{{PROXY_IP}}</code> and port <code>{{PROXY_PORT}}</code>. Select OK.</li>
-  </ol>
-  <p>Or turn on "Automatic proxy configuration" with this URL:</p>
-  <div class="snip"><pre>{{PAC_URL}}</pre></div>
-  <p>The same from Terminal (for Wi-Fi):</p>
+  <h3>Proxy configuration</h3>
+  <p>For browsers and most apps: open System Settings &gt; Network, select your connection, then Details &gt; Proxies. Turn on "Web proxy (HTTP)" and "Secure web proxy (HTTPS)" with server <code>{{PROXY_IP}}</code> and port <code>{{PROXY_PORT}}</code>. Or from Terminal (for Wi-Fi):</p>
   <div class="snip"><pre>networksetup -setwebproxy "Wi-Fi" {{PROXY_IP}} {{PROXY_PORT}}
 networksetup -setsecurewebproxy "Wi-Fi" {{PROXY_IP}} {{PROXY_PORT}}</pre></div>
-  <h3>Terminal (add to ~/.zshrc for every new terminal)</h3>
-  <div class="snip"><pre>export http_proxy={{PROXY_URL}} https_proxy={{PROXY_URL}} HTTP_PROXY={{PROXY_URL}} HTTPS_PROXY={{PROXY_URL}} no_proxy=localhost,127.0.0.1</pre></div>
-  <h3>Docker Desktop</h3>
-  <p>Settings &gt; Resources &gt; Proxies: turn on manual configuration and enter <code>{{PROXY_URL}}</code> for both HTTP and HTTPS.</p>
+  <p class="muted">Or use "Automatic proxy configuration" with <code>{{PAC_URL}}</code>.</p>
+  <p>For command-line tools, add to <code>~/.zshrc</code>, then run <code>source ~/.zshrc</code>:</p>
+  <div class="snip"><pre>export http_proxy={{PROXY_URL}}
+export https_proxy={{PROXY_URL}}
+export HTTP_PROXY={{PROXY_URL}}
+export HTTPS_PROXY={{PROXY_URL}}
+export no_proxy={{NO_PROXY}}
+export NO_PROXY={{NO_PROXY}}</pre></div>
+  <p>This covers most command-line tools (curl, git, pip, Homebrew, etc).</p>
+  <p class="muted"><b>Note:</b> <code>sudo</code> clears the environment by default, so <code>sudo curl …</code> won't see the proxy variables above. Use <code>sudo -E</code> to keep them. To make it permanent, add this line with <code>sudo visudo</code>:</p>
+  <div class="snip"><pre>Defaults env_keep += "http_proxy https_proxy HTTP_PROXY HTTPS_PROXY no_proxy NO_PROXY"</pre></div>
+
+  <h3>Per-application proxy settings</h3>
+    <p><b>Git SSH (via CONNECT tunnel)</b>: add to <code>~/.ssh/config</code>:</p>
+    <div class="snip"><pre>Host github.com gitlab.com bitbucket.org
+    ProxyCommand nc -X connect -x {{PROXY_HOST_PORT}} %h %p</pre></div>
+    <p><b>Docker Desktop</b>: Settings &gt; Resources &gt; Proxies, turn on manual configuration and enter <code>{{PROXY_URL}}</code> for HTTP and HTTPS. For containers and builds, add to <code>~/.docker/config.json</code>:</p>
+    <div class="snip"><pre>{
+  "proxies": {
+    "default": {
+      "httpProxy": "{{PROXY_URL}}",
+      "httpsProxy": "{{PROXY_URL}}",
+      "noProxy": "{{NO_PROXY}}"
+    }
+  }
+}</pre></div>
+
   <div {{SHOW_IF_DNS}}>
-    <h3>DNS</h3>
+    <h3>DNS configuration</h3>
+    <p>Point macOS DNS to the Bunker server (for Wi-Fi):</p>
     <div class="snip"><pre>sudo networksetup -setdnsservers "Wi-Fi" {{DNS_IP}}</pre></div>
+    <p class="muted">To undo: <code>sudo networksetup -setdnsservers "Wi-Fi" empty</code></p>
   </div>
-  <h3>Check your terminal's proxy settings</h3>
-  <div class="snip"><pre>env | grep -i '_proxy=' || echo "No proxy variables set"</pre></div>
+
+  <h3>Verify</h3>
+  <div class="snip"><pre># Test proxy
+curl -x {{PROXY_URL}} https://httpbin.org/ip</pre></div>
+  <div {{SHOW_IF_DNS}} class="snip"><pre># Test DNS
+dig -p {{DNS_PORT}} @{{DNS_IP}} google.com</pre></div>
 </section>
 
 <section class="panel" data-panel="linux">
   <h2 class="os-name">Linux</h2>
-  <h3>Terminal (add to ~/.bashrc for every new terminal)</h3>
-  <div class="snip"><pre>export http_proxy={{PROXY_URL}} https_proxy={{PROXY_URL}} HTTP_PROXY={{PROXY_URL}} HTTPS_PROXY={{PROXY_URL}} no_proxy=localhost,127.0.0.1</pre></div>
-  <h3>Desktop (GNOME)</h3>
-  <div class="snip"><pre>gsettings set org.gnome.system.proxy mode 'manual'
-gsettings set org.gnome.system.proxy.http host '{{PROXY_IP}}'
-gsettings set org.gnome.system.proxy.http port {{PROXY_PORT}}
-gsettings set org.gnome.system.proxy.https host '{{PROXY_IP}}'
-gsettings set org.gnome.system.proxy.https port {{PROXY_PORT}}</pre></div>
-  <p class="muted">Or use the setup script <code>{{PAC_URL}}</code> under Settings &gt; Network &gt; Proxy &gt; Automatic.</p>
-  <h3>apt</h3>
-  <div class="snip"><pre>echo 'Acquire::http::Proxy "{{PROXY_URL}}"; Acquire::https::Proxy "{{PROXY_URL}}";' | sudo tee /etc/apt/apt.conf.d/95bunker-proxy</pre></div>
-  <h3>Docker: image pulls (the daemon)</h3>
-  <div class="snip"><pre>sudo mkdir -p /etc/systemd/system/docker.service.d
-printf '[Service]\nEnvironment="HTTP_PROXY={{PROXY_URL}}" "HTTPS_PROXY={{PROXY_URL}}" "NO_PROXY=localhost,127.0.0.1"\n' | sudo tee /etc/systemd/system/docker.service.d/http-proxy.conf
-sudo systemctl daemon-reload &amp;&amp; sudo systemctl restart docker</pre></div>
-  <h3>Docker: builds and containers (~/.docker/config.json)</h3>
-  <div class="snip"><pre>{ "proxies": { "default": { "httpProxy": "{{PROXY_URL}}", "httpsProxy": "{{PROXY_URL}}", "noProxy": "localhost,127.0.0.1" } } }</pre></div>
+  <h3>Proxy configuration</h3>
+  <p>Add to <code>~/.bashrc</code> or <code>~/.zshrc</code>, then run <code>source ~/.bashrc</code>:</p>
+  <div class="snip"><pre>export http_proxy={{PROXY_URL}}
+export https_proxy={{PROXY_URL}}
+export HTTP_PROXY={{PROXY_URL}}
+export HTTPS_PROXY={{PROXY_URL}}
+export no_proxy={{NO_PROXY}}
+export NO_PROXY={{NO_PROXY}}</pre></div>
+  <p>This covers most command-line tools (curl, wget, git, pip, etc).</p>
+  <p class="muted"><b>Note:</b> <code>sudo</code> clears the environment by default, so <code>sudo apt update</code>, <code>sudo curl …</code>, etc. won't see the proxy variables above. Use <code>sudo -E</code> to keep them, for example <code>sudo -E apt update</code>. To make it permanent, add this line to <code>/etc/sudoers</code> with <code>sudo visudo</code>:</p>
+  <div class="snip"><pre>Defaults env_keep += "http_proxy https_proxy HTTP_PROXY HTTPS_PROXY no_proxy NO_PROXY"</pre></div>
+
+  <h3>Per-application proxy settings</h3>
+    <p><b>Git SSH (via CONNECT tunnel)</b>: add to <code>~/.ssh/config</code>:</p>
+    <div class="snip"><pre>Host github.com gitlab.com bitbucket.org
+    ProxyCommand nc -X connect -x {{PROXY_HOST_PORT}} %h %p</pre></div>
+    <p><b>apt (Debian/Ubuntu):</b></p>
+    <div class="snip"><pre>sudo tee /etc/apt/apt.conf.d/proxy.conf &lt;&lt; 'EOF'
+Acquire::http::Proxy "{{PROXY_URL}}";
+Acquire::https::Proxy "{{PROXY_URL}}";
+EOF</pre></div>
+    <p><b>yum/dnf</b>: add to <code>/etc/yum.conf</code> or <code>/etc/dnf/dnf.conf</code>:</p>
+    <div class="snip"><pre>proxy={{PROXY_URL}}</pre></div>
+    <p><b>Docker</b>: add to <code>~/.docker/config.json</code>:</p>
+    <div class="snip"><pre>{
+  "proxies": {
+    "default": {
+      "httpProxy": "{{PROXY_URL}}",
+      "httpsProxy": "{{PROXY_URL}}",
+      "noProxy": "{{NO_PROXY}}"
+    }
+  }
+}</pre></div>
+
   <div {{SHOW_IF_DNS}}>
-    <h3>DNS (systemd-resolved)</h3>
-    <div class="snip"><pre>sudo mkdir -p /etc/systemd/resolved.conf.d
-printf '[Resolve]\nDNS={{DNS_IP}}\nDomains=~.\n' | sudo tee /etc/systemd/resolved.conf.d/bunker.conf
+    <h3>DNS configuration</h3>
+    <p>Point your Linux DNS to the Bunker server.</p>
+    <p><b>systemd-resolved (Ubuntu 18+, Fedora, Arch):</b></p>
+    <div class="snip"><pre># Edit /etc/systemd/resolved.conf
+sudo sed -i 's/^#\?DNS=.*/DNS={{DNS_IP}}/' /etc/systemd/resolved.conf
 sudo systemctl restart systemd-resolved</pre></div>
-    <p class="muted">Without systemd-resolved: put <code>nameserver {{DNS_IP}}</code> in /etc/resolv.conf.</p>
+    <p><b>NetworkManager</b> (your connection's name is in <code>nmcli con</code>):</p>
+    <div class="snip"><pre>nmcli con mod "Wired connection 1" ipv4.dns "{{DNS_IP}}"
+nmcli con mod "Wired connection 1" ipv4.ignore-auto-dns yes
+nmcli con down "Wired connection 1" &amp;&amp; nmcli con up "Wired connection 1"</pre></div>
+    <p><b>Manual (temporary):</b></p>
+    <div class="snip"><pre>sudo sh -c 'echo "nameserver {{DNS_IP}}" &gt; /etc/resolv.conf'</pre></div>
   </div>
-  <h3>Check your terminal's proxy settings</h3>
-  <div class="snip"><pre>env | grep -i '_proxy=' || echo "No proxy variables set"</pre></div>
+
+  <h3>Verify</h3>
+  <div class="snip"><pre># Test proxy
+curl -x {{PROXY_URL}} https://httpbin.org/ip</pre></div>
+  <div {{SHOW_IF_DNS}} class="snip"><pre># Test DNS
+dig -p {{DNS_PORT}} @{{DNS_IP}} google.com</pre></div>
 </section>
 
 <section class="panel" data-panel="android">
   <h2 class="os-name">Android</h2>
+  <h3>Proxy configuration</h3>
   <ol>
     <li>Open Settings &gt; Network &amp; internet &gt; Internet (or Wi-Fi), and tap the gear next to your network.</li>
     <li>Tap Edit (the pencil), then Advanced options.</li>
@@ -156,13 +224,16 @@ sudo systemctl restart systemd-resolved</pre></div>
   <div class="snip"><pre>{{PAC_URL}}</pre></div>
   <p class="muted">The browser and most apps follow this setting; some apps ignore it.</p>
   <div {{SHOW_IF_DNS}}>
-    <h3>DNS</h3>
+    <h3>DNS configuration</h3>
     <p>On the same screen, set IP settings to Static and DNS 1 to <code>{{DNS_IP}}</code>. Private DNS (Settings &gt; Network &amp; internet) must be Off or Automatic.</p>
   </div>
+  <h3>Verify</h3>
+  <p>Open <code>https://httpbin.org/ip</code> in the browser. If it loads, the proxy works.</p>
 </section>
 
 <section class="panel" data-panel="ios">
   <h2 class="os-name">iOS and iPadOS</h2>
+  <h3>Proxy configuration</h3>
   <ol>
     <li>Open Settings &gt; Wi-Fi, and tap the (i) next to your network.</li>
     <li>Tap Configure Proxy &gt; Manual. Enter server <code>{{PROXY_IP}}</code> and port <code>{{PROXY_PORT}}</code>. Save.</li>
@@ -170,30 +241,17 @@ sudo systemctl restart systemd-resolved</pre></div>
   <p>Or choose Automatic with this URL:</p>
   <div class="snip"><pre>{{PAC_URL}}</pre></div>
   <div {{SHOW_IF_DNS}}>
-    <h3>DNS</h3>
+    <h3>DNS configuration</h3>
     <p>On the same screen, tap Configure DNS &gt; Manual, add the server <code>{{DNS_IP}}</code>, and delete the others.</p>
   </div>
+  <h3>Verify</h3>
+  <p>Open <code>https://httpbin.org/ip</code> in Safari. If it loads, the proxy works.</p>
 </section>
-
-<h2>Developer tools</h2>
-<p class="muted">The same on every system. Most tools also follow the proxy variables above.</p>
-<h3>git</h3>
-<div class="snip"><pre>git config --global http.proxy {{PROXY_URL}}</pre></div>
-<h3>npm</h3>
-<div class="snip"><pre>npm config set proxy {{PROXY_URL}}
-npm config set https-proxy {{PROXY_URL}}</pre></div>
-<h3>pip</h3>
-<div class="snip"><pre>pip config set global.proxy {{PROXY_URL}}</pre></div>
-<h3>curl</h3>
-<div class="snip"><pre>curl -x {{PROXY_URL}} -I https://example.com/</pre></div>
-<p class="muted">apt and Docker are under Linux; Docker Desktop under Windows and macOS.</p>
 
 <section id="dns" {{SHOW_IF_DNS}}>
   <h2>DNS server</h2>
   <p>Bunker's DNS server: <code>{{DNS_IP}}</code>, port <code>{{DNS_PORT}}</code>.</p>
-  <p id="dns-port" {{SHOW_IF_DNS_PORT_NOT_53}} class="bad">This DNS server is not on port 53, and most systems can only use port 53. The system settings above will not work with it; programs that let you choose the port can.</p>
-  <p>Test it from a terminal:</p>
-  <div class="snip"><pre>nslookup -port={{DNS_PORT}} example.com {{DNS_IP}}</pre></div>
+  <p id="dns-port" {{SHOW_IF_DNS_PORT_NOT_53}} class="bad">This DNS server is not on port 53, and most systems can only use port 53. The system DNS settings above will not work with it; programs that let you choose the port can.</p>
 </section>
 
 <footer class="muted">

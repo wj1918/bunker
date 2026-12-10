@@ -399,7 +399,7 @@ nslookup google.com 192.168.1.1
 
 On each client, open the proxy's address in a browser, for example `http://192.168.1.1:8080/`. Bunker answers with setup instructions for that client, built from the running config and the address in the browser's address bar:
 
-- **Settings for its system,** opened on the right tab (Windows, macOS, Linux, Android, iOS): system proxy, environment variables, git, npm, pip, apt, Docker and curl, each with a copy button, and Bunker's DNS server if DNS is on.
+- **Settings for its system,** opened on the right tab (Windows, macOS, Linux, Android, iOS), laid out like [Linux Client Setup](#linux-client-setup) below: proxy configuration, per-application settings (Git over SSH, package managers, Docker), DNS configuration when DNS is on, and commands to verify. Each box has a copy button, and the addresses and `no_proxy` list are this Bunker's own.
 
 `http://<address>:<port>/proxy.pac` is a proxy auto-config file for "Use setup script" (Windows) or "Automatic proxy configuration" (macOS, iOS, Android).
 
@@ -483,7 +483,7 @@ Point your Linux DNS to the Bunker server.
 
 ```bash
 # Edit /etc/systemd/resolved.conf
-sudo sed -i 's/^#DNS=.*/DNS=192.168.1.1/' /etc/systemd/resolved.conf
+sudo sed -i 's/^#\?DNS=.*/DNS=192.168.1.1/' /etc/systemd/resolved.conf
 sudo systemctl restart systemd-resolved
 ```
 

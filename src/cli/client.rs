@@ -159,23 +159,8 @@ impl Settings {
             ));
         }
 
-        // Local names, plus the LAN networks the allowlist names: traffic to
-        // those stays on the LAN.
-        let mut no_proxy: Vec<String> = ["localhost", "127.0.0.1", "::1"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        for entry in &config.proxy.security.allowed_source_ips {
-            let wide = entry.ends_with("/0");
-            let loopback = entry
-                .split('/')
-                .next()
-                .and_then(|ip| ip.parse::<IpAddr>().ok())
-                .is_some_and(|ip| ip.is_loopback());
-            if !wide && !loopback && !no_proxy.contains(entry) {
-                no_proxy.push(entry.clone());
-            }
-        }
+        // Local names, plus the LAN networks the allowlist names.
+        let no_proxy = config.no_proxy_list();
 
         Ok(Settings {
             proxy: format!("{proxy_host}:{}", listen.port()),

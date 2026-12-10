@@ -203,6 +203,29 @@ fn check_allowlist_entry(entry: &str) -> Result<(), String> {
 }
 
 impl Config {
+    /// What clients should reach without the proxy (`no_proxy`): local
+    /// names, plus the networks the allowlist names, whose traffic stays on
+    /// the LAN. Catch-all entries (`/0`) and loopback ones are left out.
+    /// Used by `bunker client` and the welcome page alike.
+    pub fn no_proxy_list(&self) -> Vec<String> {
+        let mut no_proxy: Vec<String> = ["localhost", "127.0.0.1", "::1"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        for entry in &self.proxy.security.allowed_source_ips {
+            let wide = entry.ends_with("/0");
+            let loopback = entry
+                .split('/')
+                .next()
+                .and_then(|ip| ip.parse::<std::net::IpAddr>().ok())
+                .is_some_and(|ip| ip.is_loopback());
+            if !wide && !loopback && !no_proxy.contains(entry) {
+                no_proxy.push(entry.clone());
+            }
+        }
+        no_proxy
+    }
+
     /// Reject settings that cannot work, at startup. Each of these used to be
     /// accepted and then quietly ignored at run time — an allowlist entry with
     /// a typo simply never matched, leaving its clients locked out (or, for

@@ -28,11 +28,11 @@ const PAGE: &str = include_str!("welcome.html");
 const CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; \
                    base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
-/// What the welcome page needs from the config: two ports. Addresses come
-/// from each request (the URL, or the connection), never from the config.
-/// `None` in the engine config means the page is off
-/// (`proxy.welcome_page: false`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What the welcome page needs from the config: two ports and the
+/// `no_proxy` list. Addresses come from each request (the URL, or the
+/// connection), never from the config. `None` in the engine config means the
+/// page is off (`proxy.welcome_page: false`).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WelcomeConfig {
     /// The proxy's port. A request through the proxy for another port is
     /// for another program, and is proxied.
@@ -40,6 +40,9 @@ pub struct WelcomeConfig {
     /// The DNS server's port, when the DNS server is on. It listens on the
     /// proxy's IP address (config validation sees to that).
     pub dns_port: Option<u16>,
+    /// What clients reach without the proxy, comma-separated: the same list
+    /// `bunker client` gives (`Config::no_proxy_list`).
+    pub no_proxy: String,
 }
 
 impl WelcomeConfig {
@@ -56,6 +59,7 @@ impl WelcomeConfig {
                 .as_ref()
                 .filter(|d| d.enabled)
                 .and_then(|d| port(&d.listen)),
+            no_proxy: config.no_proxy_list().join(","),
         })
     }
 }
@@ -273,7 +277,7 @@ pub fn respond(visit: &Visit, cfg: &WelcomeConfig, close: bool) -> Vec<u8> {
         Page::Home => (
             "200 OK",
             "text/html; charset=utf-8",
-            render_page(visit, &addr).into_bytes(),
+            render_page(visit, &addr, &cfg.no_proxy).into_bytes(),
         ),
         Page::Pac => (
             "200 OK",
@@ -352,7 +356,7 @@ impl Addresses {
 }
 
 /// Fill the page's `{{NAME}}` placeholders. Every value is HTML-escaped.
-fn render_page(visit: &Visit, addr: &Addresses) -> String {
+fn render_page(visit: &Visit, addr: &Addresses, no_proxy: &str) -> String {
     let show = |on: bool| if on { "" } else { "hidden" };
     let (dns_ip, dns_port) = addr
         .dns
@@ -366,6 +370,7 @@ fn render_page(visit: &Visit, addr: &Addresses) -> String {
             "PROXY_HOST_PORT" => addr.host_port(),
             "PROXY_URL" => addr.url(),
             "PAC_URL" => format!("{}/proxy.pac", addr.url()),
+            "NO_PROXY" => no_proxy.to_string(),
             "DNS_IP" => dns_ip.clone(),
             "DNS_PORT" => dns_port.clone(),
             "SHOW_IF_DNS" => show(addr.dns.is_some()).to_string(),
@@ -485,6 +490,7 @@ mod tests {
         WelcomeConfig {
             port: port(listen),
             dns_port: dns.map(port),
+            no_proxy: "localhost,127.0.0.1,::1,192.0.2.0/24".to_string(),
         }
     }
 
@@ -769,10 +775,62 @@ mod tests {
         assert!(out.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(!out.contains("{{"), "a placeholder was left unfilled");
         assert!(out.contains("http://192.0.2.5:18080/proxy.pac"));
-        assert!(out.contains("git config --global http.proxy http://192.0.2.5:18080"));
+        assert!(out.contains("export https_proxy=http://192.0.2.5:18080\n"));
+        assert!(out.contains("ProxyCommand nc -X connect -x 192.0.2.5:18080 %h %p"));
+        assert!(out.contains("ProxyCommand connect -H 192.0.2.5:18080 %h %p"));
+        assert!(out.contains("curl -x http://192.0.2.5:18080 https://httpbin.org/ip"));
         // IPv6: brackets in URLs, none in host fields.
         let out = page(None, "[2001:db8::5]:18080");
         assert!(out.contains("http://[2001:db8::5]:18080"));
+    }
+
+    /// Every system follows the README's Linux Client Setup: proxy
+    /// configuration, per-application settings (desktop systems), DNS
+    /// configuration and a check; `no_proxy` is the same list
+    /// `bunker client` gives, LAN networks included.
+    #[test]
+    fn each_system_follows_the_readme_layout() {
+        let out = page(Some("0.0.0.0:53"), "192.0.2.5:18080");
+        let panel = |os: &str| {
+            let start = out
+                .find(&format!("data-panel=\"{os}\""))
+                .unwrap_or_else(|| panic!("{os}"));
+            let end = out[start..].find("</section>").unwrap() + start;
+            out[start..end].to_string()
+        };
+        for os in ["windows", "macos", "linux", "android", "ios"] {
+            let p = panel(os);
+            for heading in ["Proxy configuration", "DNS configuration", "Verify"] {
+                assert!(
+                    p.contains(&format!("<h3>{heading}</h3>")),
+                    "{os}: {heading}"
+                );
+            }
+        }
+        for os in ["windows", "macos", "linux"] {
+            let p = panel(os);
+            assert!(
+                p.contains("<h3>Per-application proxy settings</h3>"),
+                "{os}"
+            );
+            assert!(
+                p.contains("\"noProxy\": \"localhost,127.0.0.1,::1,192.0.2.0/24\""),
+                "{os}"
+            );
+        }
+        let linux = panel("linux");
+        for line in [
+            "export no_proxy=localhost,127.0.0.1,::1,192.0.2.0/24\n",
+            "sudo -E apt update",
+            "/etc/apt/apt.conf.d/proxy.conf &lt;&lt; 'EOF'",
+            "proxy=http://192.0.2.5:18080",
+            "sed -i 's/^#\\?DNS=.*/DNS=192.0.2.5/'",
+            "nmcli con mod \"Wired connection 1\" ipv4.dns \"192.0.2.5\"",
+            "dig -p 53 @192.0.2.5 google.com",
+        ] {
+            assert!(linux.contains(line), "{line}");
+        }
+        assert!(panel("windows").contains("setx NO_PROXY localhost,127.0.0.1,::1,192.0.2.0/24"));
     }
 
     #[test]
@@ -781,10 +839,10 @@ mod tests {
         assert!(off.contains("<section id=\"dns\" hidden"));
         let on = page(Some("0.0.0.0:53"), "192.0.2.5:18080");
         assert!(on.contains("<section id=\"dns\" >"));
-        assert!(on.contains("nslookup -port=53 example.com 192.0.2.5"));
+        assert!(on.contains("nslookup -port=53 google.com 192.0.2.5"));
         assert!(on.contains("id=\"dns-port\" hidden"));
         let odd_port = page(Some("192.0.2.5:5353"), "192.0.2.5:18080");
-        assert!(odd_port.contains("nslookup -port=5353 example.com 192.0.2.5"));
+        assert!(odd_port.contains("nslookup -port=5353 google.com 192.0.2.5"));
         assert!(!odd_port.contains("id=\"dns-port\" hidden"));
     }
 
@@ -803,7 +861,7 @@ mod tests {
         ] {
             let out = page(Some(dns), local);
             assert!(
-                out.contains(&format!("nslookup -port=53 example.com {want}")),
+                out.contains(&format!("nslookup -port=53 google.com {want}")),
                 "dns {dns}, client reached {local}"
             );
             assert!(
