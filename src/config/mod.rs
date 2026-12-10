@@ -415,6 +415,12 @@ pub struct ProxyConfig {
     /// is busy or not.
     #[serde(default)]
     pub worker_threads: Option<usize>,
+    /// Answer requests addressed to Bunker itself (`http://<proxy address>/`)
+    /// with a setup page for the client, a PAC file and a connection check
+    /// (default true). Only clients the proxy admits see it. `false` refuses
+    /// such requests, as before.
+    #[serde(default = "default_welcome_page")]
+    pub welcome_page: bool,
     /// Accepted so existing config files keep loading; it no longer selects
     /// anything. `false` used to switch to an older proxy implementation,
     /// which has been removed — it now only produces a startup warning.
@@ -438,6 +444,10 @@ fn default_forwarded_for() -> bool {
     true
 }
 
+fn default_welcome_page() -> bool {
+    true
+}
+
 pub fn default_proxy_listen() -> String {
     "127.0.0.1:8080".to_string()
 }
@@ -453,6 +463,7 @@ impl Default for ProxyConfig {
             preserve_header_case: default_preserve_header_case(),
             forwarded_for: default_forwarded_for(),
             worker_threads: None,
+            welcome_page: default_welcome_page(),
             engine: default_engine(),
         }
     }
