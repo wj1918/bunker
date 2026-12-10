@@ -1,4 +1,4 @@
-//! `bunker --startup add|remove|status`: Bunker's value in the per-user
+//! `bunker startup add|remove|status`: Bunker's value in the per-user
 //! registry Run key, which Windows starts at login.
 
 use super::windows_util::{strip_verbatim, to_wide};
@@ -124,7 +124,7 @@ fn startup_exe_path(command: &str) -> Option<&str> {
 pub fn startup_status() -> CmdResult {
     let Some(command) = read_startup_entry() else {
         println!("Bunker is not in Windows startup.");
-        println!("Run `bunker --startup add` to start it at login.");
+        println!("Run `bunker startup add` to start it at login.");
         return Ok(());
     };
     println!("Bunker is in Windows startup.");
@@ -136,21 +136,21 @@ pub fn startup_status() -> CmdResult {
         let this_exe = std::env::current_exe().ok();
         if !std::path::Path::new(exe).exists() {
             println!("WARNING: {exe} no longer exists.");
-            println!("Run `bunker --startup add` to point the entry at this bunker.exe.");
+            println!("Run `bunker startup add` to point the entry at this bunker.exe.");
         } else if let Some(this_exe) = this_exe {
             if real(std::path::Path::new(exe)) != real(&this_exe) {
                 println!(
                     "Note: that is a different bunker.exe from the one you just ran ({}).",
                     strip_verbatim(&this_exe.to_string_lossy())
                 );
-                println!("Run `bunker --startup add` from this one to switch the entry to it.");
+                println!("Run `bunker startup add` from this one to switch the entry to it.");
             }
         }
     }
     if is_cmd_entry(&command) {
         println!("Note: this entry was made by an older Bunker and starts it through cmd.");
         println!(
-            "Run `bunker --startup add` to replace it with one that starts bunker.exe directly."
+            "Run `bunker startup add` to replace it with one that starts bunker.exe directly."
         );
     }
     Ok(())
@@ -245,7 +245,7 @@ pub fn install_startup(config_path: Option<&str>) -> CmdResult {
         }
         None => {
             eprintln!("WARNING: no config file found. Bunker will stop right after login");
-            eprintln!("until you create one with `bunker --init`.");
+            eprintln!("until you create one with `bunker init`.");
         }
     }
 

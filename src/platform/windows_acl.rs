@@ -322,7 +322,7 @@ fn folder_warning_for(exe: &Path, writers: &[String]) -> String {
     format!(
         "WARNING: other accounts can change the folder Bunker runs from ({}): {}. \
          They could replace bunker.exe, which the startup entry runs, or add a DLL that \
-         runs with administrator rights at the next `bunker --firewall` UAC prompt. \
+         runs with administrator rights at the next `bunker firewall` UAC prompt. \
          Move bunker.exe to a folder only you can change, such as \
          %LOCALAPPDATA%\\Programs\\Bunker, or restrict this one (see the README).",
         super::windows_util::strip_verbatim(&folder.to_string_lossy()),
