@@ -139,21 +139,25 @@ pub struct Visit {
     pub local: SocketAddr,
 }
 
-/// `classify` for a request the engine has already framed.
+/// `classify` for a request the engine has already framed. Runs on every
+/// proxied request, so it allocates nothing, and asks for the connection's
+/// local address (a system call) only for a request that names an IP
+/// address on the proxy's port.
 pub fn classify_request(
     req: &[u8],
     meta: &MessageMetadata,
-    local: SocketAddr,
+    local: impl FnOnce() -> Option<SocketAddr>,
     cfg: &WelcomeConfig,
 ) -> Option<Visit> {
     let method = std::str::from_utf8(&req[meta.method.clone()]).ok()?;
     let target = std::str::from_utf8(&req[meta.path.clone()]).ok()?;
-    let headers: Vec<(&[u8], &[u8])> = meta
-        .headers
-        .iter()
-        .map(|h| (&req[h.name.clone()], &req[h.value.clone()]))
-        .collect();
-    classify(method, target, &headers, local, cfg)
+    let header = |name: &[u8]| {
+        meta.headers
+            .iter()
+            .find(|h| req[h.name.clone()].eq_ignore_ascii_case(name))
+            .and_then(|h| std::str::from_utf8(&req[h.value.clone()]).ok())
+    };
+    classify_with(method, target, header, local, cfg)
 }
 
 /// Decide whether a request is addressed to Bunker itself, and if so what it
@@ -163,6 +167,7 @@ pub fn classify_request(
 /// `http://` request whose authority, is an IP address the proxy listener
 /// accepts on, with the proxy's port. Host names never are. CONNECT never
 /// is: a tunnel to Bunker's own address stays refused.
+#[cfg(test)]
 pub fn classify(
     method: &str,
     target: &str,
@@ -170,15 +175,27 @@ pub fn classify(
     local: SocketAddr,
     cfg: &WelcomeConfig,
 ) -> Option<Visit> {
-    if method.eq_ignore_ascii_case("CONNECT") {
-        return None;
-    }
     let header = |name: &[u8]| {
         headers
             .iter()
             .find(|(n, _)| n.eq_ignore_ascii_case(name))
             .and_then(|(_, v)| std::str::from_utf8(v).ok())
     };
+    classify_with(method, target, header, || Some(local), cfg)
+}
+
+/// `classify`, with the headers looked up by `header` and the local address
+/// read by `local` only once the cheap checks pass.
+fn classify_with<'a>(
+    method: &str,
+    target: &'a str,
+    header: impl Fn(&[u8]) -> Option<&'a str>,
+    local: impl FnOnce() -> Option<SocketAddr>,
+    cfg: &WelcomeConfig,
+) -> Option<Visit> {
+    if method.eq_ignore_ascii_case("CONNECT") {
+        return None;
+    }
     let (authority, path, proxied) = match strip_http_scheme(target) {
         Some(rest) => {
             let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
@@ -203,10 +220,9 @@ pub fn classify(
     // (a machine name, `localhost`, ...): a name can be registered by
     // someone else, or pointed at Bunker by DNS rebinding, so a page that
     // asked for it would be served something it shouldn't read.
-    let by_address = host
-        .parse::<IpAddr>()
-        .is_ok_and(|ip| listener_accepts(normalize_ip(&ip), local, cfg.listen));
-    if !by_address {
+    let ip = normalize_ip(&host.parse::<IpAddr>().ok()?);
+    let local = local()?;
+    if !listener_accepts(ip, local, cfg.listen) {
         return None;
     }
 
@@ -560,6 +576,38 @@ mod tests {
         // The address itself, with a trailing dot or not.
         assert!(visit_for("GET", "/", Some("127.0.0.1:18080")).is_some());
         assert!(visit_for("GET", "/", Some("127.0.0.1.:18080")).is_some());
+    }
+
+    /// Every proxied request passes through `classify_request`, so the
+    /// local address (a system call) is read only for a request that names
+    /// an IP address on the proxy's port.
+    #[test]
+    fn ordinary_requests_cost_no_system_call() {
+        use crate::proxy::framing::{parse_request_head, RequestHead};
+        let c = cfg(LOCAL, None);
+        let asked = std::cell::Cell::new(0);
+        let local = || {
+            asked.set(asked.get() + 1);
+            Some(LOCAL.parse().unwrap())
+        };
+        let mut check = |req: &str| {
+            let RequestHead::Complete { meta, .. } = parse_request_head(req.as_bytes(), 0) else {
+                panic!("{req}");
+            };
+            classify_request(req.as_bytes(), &meta, local, &c)
+        };
+        for req in [
+            "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n",
+            "GET http://example.com:18080/ HTTP/1.1\r\nHost: example.com:18080\r\n\r\n",
+            "GET http://192.0.2.1/ HTTP/1.1\r\nHost: 192.0.2.1\r\n\r\n",
+            "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n",
+        ] {
+            assert!(check(req).is_none(), "{req}");
+        }
+        assert_eq!(asked.get(), 0, "no local address read for proxied requests");
+        let req = "GET / HTTP/1.1\r\nHost: 127.0.0.1:18080\r\n\r\n";
+        assert_eq!(check(req).unwrap().page, Page::Home);
+        assert_eq!(asked.get(), 1);
     }
 
     #[test]
