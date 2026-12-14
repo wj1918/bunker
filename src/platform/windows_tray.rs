@@ -477,7 +477,7 @@ mod tests {
     fn test_tray_message_quit() {
         let msg = TrayMessage::Quit;
         match msg {
-            TrayMessage::Quit => assert!(true),
+            TrayMessage::Quit => {}
             _ => panic!("Wrong message type"),
         }
     }
@@ -486,7 +486,7 @@ mod tests {
     fn test_tray_message_minimize() {
         let msg = TrayMessage::Minimize;
         match msg {
-            TrayMessage::Minimize => assert!(true),
+            TrayMessage::Minimize => {}
             _ => panic!("Wrong message type"),
         }
     }
@@ -495,7 +495,7 @@ mod tests {
     fn test_tray_message_bring_to_front() {
         let msg = TrayMessage::BringToFront;
         match msg {
-            TrayMessage::BringToFront => assert!(true),
+            TrayMessage::BringToFront => {}
             _ => panic!("Wrong message type"),
         }
     }
@@ -505,7 +505,7 @@ mod tests {
         let msg = TrayMessage::Quit;
         let cloned = msg.clone();
         match cloned {
-            TrayMessage::Quit => assert!(true),
+            TrayMessage::Quit => {}
             _ => panic!("Clone failed"),
         }
     }
