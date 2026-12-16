@@ -950,6 +950,7 @@ fn spawn_admission_cleanup(adm: Arc<Admission>) {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .cleanup();
             adm.dropped.cleanup(std::time::Instant::now());
+            adm.refused.cleanup();
         });
 }
 

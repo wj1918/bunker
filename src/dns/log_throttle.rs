@@ -58,11 +58,10 @@ impl LogThrottle {
         let interval = self.interval;
         let mut key = (what, who);
         if !seen.contains_key(&key) && seen.len() >= MAX_TRACKED {
-            // Forget clients that have been quiet for a whole interval; if
-            // that frees nothing, this client shares the overflow allowance.
-            seen.retain(|_, (at, left_out)| {
-                now.saturating_duration_since(*at) < interval || *left_out > 0
-            });
+            // Forget clients last logged a whole interval ago (their next
+            // line is due anyway); if that frees nothing, this client shares
+            // the overflow allowance.
+            seen.retain(|_, (at, _)| now.saturating_duration_since(*at) < interval);
             if seen.len() >= MAX_TRACKED {
                 key = (what, IpAddr::V6(Ipv6Addr::UNSPECIFIED));
             }
@@ -84,11 +83,56 @@ impl LogThrottle {
             }
         }
     }
+
+    /// Forget clients last logged a whole interval ago. Their next line is
+    /// written anyway; only a count of lines left out since is lost. Run
+    /// now and then, so clients that came once do not stay until the table
+    /// is full, where every new client would sweep it under the lock.
+    pub fn cleanup(&self) {
+        self.cleanup_at(Instant::now());
+    }
+
+    pub(crate) fn cleanup_at(&self, now: Instant) {
+        let interval = self.interval;
+        self.seen
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|_, (at, _)| now.saturating_duration_since(*at) < interval);
+    }
+
+    #[cfg(test)]
+    fn tracked(&self) -> usize {
+        self.seen.lock().unwrap().len()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Regression: entries with lines left out were kept forever, so
+    /// clients refused once stayed until the table was full, and from then
+    /// on every new client swept 1024 entries under the lock.
+    #[test]
+    fn cleanup_forgets_clients_logged_an_interval_ago() {
+        let throttle = LogThrottle::new(Duration::from_secs(60));
+        let t0 = Instant::now();
+        let at = |s| t0 + Duration::from_secs(s);
+        let a: IpAddr = "192.0.2.1".parse().unwrap();
+        let b: IpAddr = "192.0.2.2".parse().unwrap();
+        assert_eq!(throttle.allow_at("refused", a, at(0)), Some(0));
+        assert_eq!(throttle.allow_at("refused", a, at(1)), None); // left out
+        assert_eq!(throttle.allow_at("refused", b, at(30)), Some(0));
+        throttle.cleanup_at(at(59));
+        assert_eq!(throttle.tracked(), 2);
+        // a was logged 60 s ago (with one line left out since): forgotten.
+        throttle.cleanup_at(at(60));
+        assert_eq!(throttle.tracked(), 1);
+        throttle.cleanup_at(at(90));
+        assert_eq!(throttle.tracked(), 0);
+        // Forgotten clients are logged at once next time.
+        assert_eq!(throttle.allow_at("refused", a, at(91)), Some(0));
+    }
 
     /// Regression: one log line per rate-limited, malformed or refused
     /// packet let any client write the log as fast as it could send.
