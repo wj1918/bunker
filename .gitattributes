@@ -1,0 +1,3 @@
+# Embedded into the binary with include_str!: keep LF on every checkout, so
+# Windows (core.autocrlf) builds embed the same page as Linux and macOS.
+src/proxy/welcome.html text eol=lf
