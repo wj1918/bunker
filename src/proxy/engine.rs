@@ -1005,6 +1005,10 @@ pub async fn proxy_forward<K: Connect>(
     let read_timeout = (!cfg.upstream_read_timeout.is_zero()).then_some(cfg.upstream_read_timeout);
     let client_timeout = (!cfg.client_idle_timeout.is_zero()).then_some(cfg.client_idle_timeout);
     let tunnel_idle = (!cfg.tunnel_idle_timeout.is_zero()).then_some(cfg.tunnel_idle_timeout);
+    // The address this connection reached Bunker on, for the welcome page:
+    // read once, when a request first needs it. Reading it per request was a
+    // system call on every request to an IP-address URL.
+    let mut local_addr: Option<Option<SocketAddr>> = None;
 
     loop {
         // Read the head and — unless the body is large — the whole request.
@@ -1051,7 +1055,9 @@ pub async fn proxy_forward<K: Connect>(
         // A request addressed to Bunker itself gets the welcome page instead
         // of being proxied (to Bunker again, or refused). CONNECT never does.
         if let Some((welcome, visit)) = cfg.welcome.as_ref().and_then(|w| {
-            let visit = welcome::classify_request(&req, &meta, || client.local_addr())?;
+            let visit = welcome::classify_request(&req, &meta, || {
+                *local_addr.get_or_insert_with(|| client.local_addr())
+            })?;
             Some((w, visit))
         }) {
             if cfg.log_requests {
@@ -3274,6 +3280,9 @@ mod tests {
         /// bytes the watched one had been sent so far is appended to `seen`.
         watch: Option<Rc<std::cell::RefCell<MockConn>>>,
         seen: Vec<usize>,
+        /// What `local_addr()` reports, and how many times it was asked.
+        local_addr: Option<SocketAddr>,
+        local_addr_reads: usize,
     }
     impl SharedConn {
         fn new(chunks: Vec<&[u8]>) -> Self {
@@ -3318,6 +3327,13 @@ mod tests {
         fn seen(&self) -> Vec<usize> {
             self.opts.borrow().seen.clone()
         }
+        fn with_local_addr(self, addr: SocketAddr) -> Self {
+            self.opts.borrow_mut().local_addr = Some(addr);
+            self
+        }
+        fn local_addr_reads(&self) -> usize {
+            self.opts.borrow().local_addr_reads
+        }
     }
     impl ProxyIo for SharedConn {
         async fn read_append(&mut self, acc: &mut bytes::BytesMut) -> std::io::Result<usize> {
@@ -3361,6 +3377,11 @@ mod tests {
         }
         fn stale(&self) -> bool {
             self.opts.borrow().stale_when_unread && !self.conn.borrow().reads.is_empty()
+        }
+        fn local_addr(&self) -> Option<SocketAddr> {
+            let mut opts = self.opts.borrow_mut();
+            opts.local_addr_reads += 1;
+            opts.local_addr
         }
         /// These connections are never "slow": an operation either completes
         /// at once or never does. So one poll decides — pending means the
@@ -4074,6 +4095,33 @@ mod tests {
         ));
         assert_eq!(client.written().as_bytes(), OK_2);
         assert_eq!(connector.connects(), 1);
+    }
+
+    /// Regression: the welcome page check read the connection's local address
+    /// (a system call) for every request to an IP-address URL. It is read
+    /// once per connection, and the page still answers on that connection.
+    #[test]
+    fn local_address_is_read_once_per_connection() {
+        let cfg = Arc::new(EngineConfig {
+            welcome: Some(welcome::WelcomeConfig { dns_port: None }),
+            ..forward_test_engine_config()
+        });
+        let to_bunker: &[u8] =
+            b"GET http://192.0.2.10:8080/ HTTP/1.1\r\nHost: 192.0.2.10:8080\r\n\r\n";
+        let client = SharedConn::new(vec![GET, GET, GET, to_bunker])
+            .with_local_addr("192.0.2.10:8080".parse().unwrap());
+        let upstream = SharedConn::new(vec![OK_2, OK_2, OK_2]);
+        let (written, connector) = run_forward_cfg(client.clone(), &[upstream], cfg);
+        // Three requests proxied on one upstream connection, then the page.
+        assert!(written
+            .starts_with(&String::from_utf8_lossy(&[OK_2, OK_2, OK_2].concat()).into_owned()));
+        assert!(
+            written[3 * OK_2.len()..].starts_with("HTTP/1.1 200 OK\r\n"),
+            "{written}"
+        );
+        assert!(written.contains("text/html"), "{written}");
+        assert_eq!(connector.connects(), 1);
+        assert_eq!(client.local_addr_reads(), 1);
     }
 
     /// Regression: after a GET carrying a body, the upstream connection was
