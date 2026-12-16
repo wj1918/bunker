@@ -30,7 +30,7 @@ use platform::net_discovery::{
 
 use std::env;
 use std::net::{IpAddr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use tracing::error;
@@ -103,7 +103,56 @@ async fn run() -> Result<(), BoxError> {
             print!("{}", cli::client::render(target, &settings));
             Ok(())
         }
-        Command::Run => serve(&cli).await,
+        Command::Run => {
+            let result = serve(&cli).await;
+            if let Err(e) = &result {
+                // Started at login, the console is gone at once and the
+                // error printed to it with it. Without a log file it would
+                // leave no trace at all.
+                if !logging::file_logging_active() {
+                    if let Some(file) = startup_error_file(config_path) {
+                        write_startup_error(&file, &e.to_string());
+                    }
+                }
+            }
+            result
+        }
+    }
+}
+
+/// Where a failed start is recorded when there is no log file:
+/// `startup-error.txt` beside the config file (`-c`), or in the per-user
+/// config folder (`~/.bunker`).
+fn startup_error_file(config_path: Option<&str>) -> Option<PathBuf> {
+    let config = config_path.map(PathBuf::from).or_else(user_config_path)?;
+    let dir = config.parent()?;
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    Some(dir.join("startup-error.txt"))
+}
+
+/// Record why Bunker did not start. Best effort: a folder that cannot be
+/// written (or does not exist) leaves only the console message.
+fn write_startup_error(file: &Path, message: &str) {
+    if !file.parent().is_some_and(Path::is_dir) {
+        return;
+    }
+    let text = format!(
+        "{} Bunker did not start:\n{message}\n\n\
+         This file is written at each failed start and removed at the next \
+         successful one.\n",
+        chrono::Local::now().format("%Y-%m-%d %H:%M:%S %z")
+    );
+    let _ = std::fs::write(file, text);
+}
+
+/// A successful start: an earlier failure's record no longer applies.
+fn clear_startup_error(config_path: Option<&str>) {
+    if let Some(file) = startup_error_file(config_path) {
+        let _ = std::fs::remove_file(file);
     }
 }
 
@@ -469,6 +518,7 @@ async fn serve(cli: &Cli) -> Result<(), BoxError> {
                     .into(),
             );
         }
+        clear_startup_error(cli.config_path.as_deref());
         logging::status_logged_as(
             &report::ready_summary(None, &dns_state, &allowed, None, false),
             &report::ready_log_line(None, &dns_state, &allowed, None, false),
@@ -548,6 +598,7 @@ async fn serve(cli: &Cli) -> Result<(), BoxError> {
         .is_unspecified()
         .then(|| lan_address(listen_addr.is_ipv6()))
         .flatten();
+    clear_startup_error(cli.config_path.as_deref());
     logging::status_logged_as(
         &report::ready_summary(
             Some(listen_addr),
@@ -975,6 +1026,36 @@ fn run_windows_command(cli: &Cli) -> Result<(), BoxError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A failed start without a log file leaves startup-error.txt beside
+    /// the config; the next successful start removes it.
+    #[test]
+    fn a_failed_start_is_recorded_beside_the_config() {
+        let dir = std::env::temp_dir().join(format!("bunker-startup-error-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("config.yaml");
+        let config = config.to_str().unwrap();
+        let file = startup_error_file(Some(config)).unwrap();
+        assert_eq!(file, dir.join("startup-error.txt"));
+        write_startup_error(&file, "invalid configuration: something");
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(
+            text.contains("Bunker did not start:\ninvalid configuration: something\n"),
+            "{text}"
+        );
+        clear_startup_error(Some(config));
+        assert!(!file.exists());
+        // A missing folder: nothing is written, and nothing panics.
+        let missing = dir.join("no-such-folder").join("startup-error.txt");
+        write_startup_error(&missing, "x");
+        assert!(!missing.exists());
+        // A bare file name: the current folder.
+        assert_eq!(
+            startup_error_file(Some("config.yaml")).unwrap(),
+            Path::new(".").join("startup-error.txt")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn check(listen: &str, dns: &str) -> Result<(), String> {
         same_ip_for_proxy_and_dns(listen.parse().unwrap(), dns.parse().unwrap())

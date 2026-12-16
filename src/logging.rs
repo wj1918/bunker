@@ -183,6 +183,11 @@ fn console_colour(is_terminal: bool, no_color: Option<std::ffi::OsString>) -> bo
 /// it. The cleanup task has nothing to do otherwise.
 static FILE_LOGGING: AtomicBool = AtomicBool::new(false);
 
+/// Whether `init_logging` opened a log file (errors then reach it).
+pub fn file_logging_active() -> bool {
+    FILE_LOGGING.load(Ordering::Relaxed)
+}
+
 /// Where a log layer writes.
 #[derive(Clone, Copy, PartialEq)]
 enum Target {
