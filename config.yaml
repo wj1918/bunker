@@ -25,8 +25,8 @@ proxy:
   # worker_threads: 4
 
   # Setup page for clients: open http://<listen address>/ in a browser on a
-  # client for its proxy settings, a PAC file (/proxy.pac) and a connection
-  # check. Only clients in allowed_source_ips see it. false = off.
+  # client for its proxy settings and a PAC file (/proxy.pac). Only clients
+  # in allowed_source_ips see it. false = off.
   welcome_page: true
 
   # ---- access control & SSRF protection ----

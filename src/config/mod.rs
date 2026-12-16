@@ -476,8 +476,8 @@ pub struct ProxyConfig {
     #[serde(default)]
     pub worker_threads: Option<usize>,
     /// Answer requests addressed to Bunker itself (`http://<proxy address>/`)
-    /// with a setup page for the client, a PAC file and a connection check
-    /// (default true). Only clients the proxy admits see it. `false` refuses
+    /// with a setup page for the client and a PAC file (default true). Only
+    /// clients the proxy admits see it. `false` refuses
     /// such requests, as before.
     #[serde(default = "default_welcome_page")]
     pub welcome_page: bool,
