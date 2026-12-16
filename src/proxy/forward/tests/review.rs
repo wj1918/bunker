@@ -199,3 +199,49 @@ fn backslash_before_an_at_sign_is_not_routed() {
     let routed = rewrite_forward_with_metadata(&req, Some(ip()), None);
     assert!(routed.is_err(), "{:?}", routed.map(|(t, _, _)| t));
 }
+
+/// The hand-written decimal and IPv4 formatting used for `Host` and
+/// `X-Forwarded-For` writes exactly what `Display` does.
+#[test]
+fn hand_formatted_numbers_and_addresses_match_display() {
+    for n in [
+        0u32,
+        1,
+        9,
+        10,
+        80,
+        99,
+        100,
+        255,
+        443,
+        1000,
+        8080,
+        9999,
+        10000,
+        65535,
+        u32::MAX,
+    ] {
+        let mut out = Vec::new();
+        push_decimal(&mut out, n);
+        assert_eq!(out, n.to_string().as_bytes(), "{n}");
+    }
+    let mut seed: u32 = 0x1234_5678;
+    let mut addrs: Vec<IpAddr> = vec![
+        "0.0.0.0".parse().unwrap(),
+        "255.255.255.255".parse().unwrap(),
+        "10.0.0.1".parse().unwrap(),
+        "192.168.100.9".parse().unwrap(),
+        "::1".parse().unwrap(),
+        "2001:db8::8:800:200c:417a".parse().unwrap(),
+        "::ffff:192.0.2.1".parse().unwrap(),
+    ];
+    for _ in 0..2000 {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        addrs.push(IpAddr::V4(seed.into()));
+    }
+    for ip in addrs {
+        let mut out = Vec::new();
+        push_ip(&mut out, ip);
+        assert_eq!(out, ip.to_string().as_bytes(), "{ip}");
+    }
+}

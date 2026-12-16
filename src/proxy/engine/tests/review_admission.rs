@@ -870,3 +870,65 @@ fn the_first_address_that_connects_is_used() {
     assert!(block_on(connect_first_reachable(&plan, addrs(3))).is_ok());
     assert_eq!(plan.made.get(), 1);
 }
+
+/// The tunnel watchdog never calls a tunnel idle before `idle` has passed
+/// since its last activity, and calls it idle within an eighth of the limit
+/// after that, whenever the activity fell between samples.
+#[test]
+fn tunnel_watch_is_never_early_and_at_most_an_eighth_late() {
+    let idle = Duration::from_secs(16);
+    let t0 = std::time::Instant::now();
+    let every = TunnelWatch::new(idle, t0).every();
+    assert_eq!(every, Duration::from_secs(1));
+    // Activity at every offset within a sample period, then quiet.
+    for activity_ms in [0u64, 1, 250, 500, 999] {
+        let mut watch = TunnelWatch::new(idle, t0);
+        let activity = t0 + Duration::from_secs(5) + Duration::from_millis(activity_ms);
+        let mut flagged = false;
+        let mut sample = t0;
+        let closed_at = loop {
+            sample += every;
+            // The flag is up at a sample if anything moved since the last.
+            let active = !flagged && sample >= activity;
+            flagged |= active;
+            if watch.idle_out(active, sample) {
+                break sample;
+            }
+            assert!(sample < t0 + Duration::from_secs(60), "never closed");
+        };
+        let quiet = closed_at.duration_since(activity);
+        assert!(quiet >= idle, "closed {quiet:?} after the last activity");
+        assert!(
+            quiet <= idle + idle / 8,
+            "closed {quiet:?} after the last activity"
+        );
+    }
+}
+
+/// A tunnel in steady use is never called idle; one that was never used is
+/// called idle once the limit has passed since it opened.
+#[test]
+fn tunnel_watch_keeps_a_busy_tunnel_and_ends_an_unused_one() {
+    let idle = Duration::from_millis(800);
+    let t0 = std::time::Instant::now();
+    let mut busy = TunnelWatch::new(idle, t0);
+    let every = busy.every();
+    for i in 1..1000u32 {
+        assert!(!busy.idle_out(i % 3 == 0, t0 + every * i));
+    }
+    let mut unused = TunnelWatch::new(idle, t0);
+    let mut sample = t0;
+    loop {
+        sample += every;
+        if unused.idle_out(false, sample) {
+            break;
+        }
+    }
+    assert!(sample.duration_since(t0) >= idle);
+    assert!(sample.duration_since(t0) <= idle + every);
+    // A tiny limit still samples at a sane rate.
+    assert_eq!(
+        TunnelWatch::new(Duration::from_millis(5), t0).every(),
+        Duration::from_millis(1)
+    );
+}

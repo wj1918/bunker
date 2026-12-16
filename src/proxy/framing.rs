@@ -77,10 +77,21 @@ fn trim_ows(b: &[u8]) -> &[u8] {
 ///
 /// Header names are matched case-insensitively. Values are raw bytes. Multiple
 /// Content-Length / Transfer-Encoding headers are combined as if comma-joined.
+#[cfg(test)]
 pub fn analyze_framing(headers: &[(&[u8], &[u8])]) -> Result<BodyFraming, FramingError> {
+    analyze_framing_iter(headers.iter().copied())
+}
+
+/// `analyze_framing` over any re-iterable list of (name, value) pairs, such as
+/// httparse's own header slice: the hot paths call this without first
+/// copying the headers into a `Vec`.
+pub fn analyze_framing_iter<'a, I>(headers: I) -> Result<BodyFraming, FramingError>
+where
+    I: Iterator<Item = (&'a [u8], &'a [u8])> + Clone,
+{
     let mut has_cl = false;
     let mut has_te = false;
-    for (name, _) in headers {
+    for (name, _) in headers.clone() {
         if eq_ignore_ascii_case_bytes(name, b"content-length") {
             has_cl = true;
         } else if eq_ignore_ascii_case_bytes(name, b"transfer-encoding") {
@@ -97,7 +108,7 @@ pub fn analyze_framing(headers: &[(&[u8], &[u8])]) -> Result<BodyFraming, Framin
     if has_te {
         // Gather all codings across all TE headers, in order.
         let mut codings: Vec<Vec<u8>> = Vec::new();
-        for (name, value) in headers {
+        for (name, value) in headers.clone() {
             if eq_ignore_ascii_case_bytes(name, b"transfer-encoding") {
                 for token in value.split(|&c| c == b',') {
                     let t = trim_ows(token);
@@ -126,7 +137,7 @@ pub fn analyze_framing(headers: &[(&[u8], &[u8])]) -> Result<BodyFraming, Framin
     // (3) Content-Length: all values (across headers and comma lists) must agree.
     if has_cl {
         let mut seen: Option<u64> = None;
-        for (name, value) in headers {
+        for (name, value) in headers.clone() {
             if !eq_ignore_ascii_case_bytes(name, b"content-length") {
                 continue;
             }
@@ -607,9 +618,12 @@ pub fn parse_request_head(buf: &[u8], max_body: u64) -> RequestHead {
         HeadEnd::Incomplete => return RequestHead::Incomplete,
         HeadEnd::BareLf => return RequestHead::Error(MessageError::BadHead),
     };
-    let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
-    let mut req = httparse::Request::new(&mut headers);
-    match req.parse(buf) {
+    // Left uninitialised: httparse fills what it uses, and zeroing all of
+    // them for every request cost more than parsing a typical head.
+    let mut headers =
+        [const { std::mem::MaybeUninit::<httparse::Header<'_>>::uninit() }; MAX_HEADERS];
+    let mut req = httparse::Request::new(&mut []);
+    match req.parse_with_uninit_headers(buf, &mut headers) {
         Ok(httparse::Status::Complete(n)) if n == head_end => {}
         Ok(httparse::Status::Partial) => return RequestHead::Incomplete,
         Err(httparse::Error::TooManyHeaders) => {
@@ -618,12 +632,8 @@ pub fn parse_request_head(buf: &[u8], max_body: u64) -> RequestHead {
         // Malformed, or ending somewhere other than the head forwarded.
         _ => return RequestHead::Error(MessageError::BadHead),
     }
-    let pairs: Vec<(&[u8], &[u8])> = req
-        .headers
-        .iter()
-        .map(|h| (h.name.as_bytes(), h.value))
-        .collect();
-    let framing = match analyze_framing(&pairs) {
+    let pairs = || req.headers.iter().map(|h| (h.name.as_bytes(), h.value));
+    let framing = match analyze_framing_iter(pairs()) {
         Ok(f) => f,
         Err(e) => return RequestHead::Error(MessageError::Framing(e)),
     };
@@ -640,8 +650,7 @@ pub fn parse_request_head(buf: &[u8], max_body: u64) -> RequestHead {
             return RequestHead::Error(MessageError::BodyTooLarge);
         }
     }
-    let expects_continue = pairs
-        .iter()
+    let expects_continue = pairs()
         .filter(|(name, _)| eq_ignore_ascii_case_bytes(name, b"expect"))
         .flat_map(|(_, value)| value.split(|&c| c == b','))
         .any(|token| eq_ignore_ascii_case_bytes(trim_ows(token), b"100-continue"));
@@ -725,9 +734,11 @@ pub fn is_connection_auth(value: &[u8]) -> bool {
 }
 
 /// True if any `Connection` header in `pairs` lists `token` (case-insensitive).
-fn connection_has_token(pairs: &[(&[u8], &[u8])], token: &[u8]) -> bool {
+fn connection_has_token<'a>(
+    pairs: impl Iterator<Item = (&'a [u8], &'a [u8])>,
+    token: &[u8],
+) -> bool {
     pairs
-        .iter()
         .filter(|(name, _)| eq_ignore_ascii_case_bytes(name, b"connection"))
         .flat_map(|(_, value)| value.split(|&c| c == b','))
         .any(|t| eq_ignore_ascii_case_bytes(trim_ows(t), token))
@@ -750,9 +761,15 @@ pub fn scan_response_head(buf: &[u8], head_request: bool) -> ResponseHead {
         HeadEnd::Incomplete => return ResponseHead::Incomplete,
         HeadEnd::BareLf => return ResponseHead::Error(MessageError::BadHead),
     };
-    let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
-    let mut resp = httparse::Response::new(&mut headers);
-    match resp.parse(buf) {
+    // Uninitialised for the same reason as in `parse_request_head`.
+    let mut headers =
+        [const { std::mem::MaybeUninit::<httparse::Header<'_>>::uninit() }; MAX_HEADERS];
+    let mut resp = httparse::Response::new(&mut []);
+    match httparse::ParserConfig::default().parse_response_with_uninit_headers(
+        &mut resp,
+        buf,
+        &mut headers,
+    ) {
         Ok(httparse::Status::Complete(n)) if n == head_end => {}
         Ok(httparse::Status::Partial) => return ResponseHead::Incomplete,
         Err(httparse::Error::TooManyHeaders) => {
@@ -763,20 +780,15 @@ pub fn scan_response_head(buf: &[u8], head_request: bool) -> ResponseHead {
     }
     let code = resp.code.unwrap_or(0);
     let http10 = resp.version == Some(0);
-    let pairs: Vec<(&[u8], &[u8])> = resp
-        .headers
-        .iter()
-        .map(|h| (h.name.as_bytes(), h.value))
-        .collect();
+    let pairs = || resp.headers.iter().map(|h| (h.name.as_bytes(), h.value));
 
     let keep_alive = if http10 {
-        connection_has_token(&pairs, b"keep-alive")
+        connection_has_token(pairs(), b"keep-alive")
     } else {
-        !connection_has_token(&pairs, b"close")
+        !connection_has_token(pairs(), b"close")
     };
     let connection_auth = code == 401
-        && pairs
-            .iter()
+        && pairs()
             .filter(|(name, _)| eq_ignore_ascii_case_bytes(name, b"www-authenticate"))
             .flat_map(|(_, value)| value.split(|&c| c == b','))
             .any(is_connection_auth);
@@ -801,14 +813,14 @@ pub fn scan_response_head(buf: &[u8], head_request: bool) -> ResponseHead {
     }
 
     // (2)-(4) Framing from the headers.
-    let has_length_header = pairs.iter().any(|(name, _)| {
+    let has_length_header = pairs().any(|(name, _)| {
         eq_ignore_ascii_case_bytes(name, b"content-length")
             || eq_ignore_ascii_case_bytes(name, b"transfer-encoding")
     });
     if !has_length_header {
         return complete(false, false, ResponseBody::UntilClose);
     }
-    match analyze_framing(&pairs) {
+    match analyze_framing_iter(pairs()) {
         Err(e) => ResponseHead::Error(MessageError::Framing(e)),
         Ok(BodyFraming::None) => complete(false, keep_alive, ResponseBody::None),
         Ok(BodyFraming::ContentLength(0)) => complete(false, keep_alive, ResponseBody::None),

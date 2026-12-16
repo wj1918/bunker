@@ -66,9 +66,8 @@ fn is_framing_header(name: &[u8]) -> bool {
 /// True if `name` is listed in one of the request's `Connection` headers.
 /// RFC 7230 §6.1: a header named there is meant for this hop only and must be
 /// removed before forwarding.
-fn is_nominated(name: &[u8], headers: &[(&[u8], &[u8])]) -> bool {
+fn is_nominated<'a>(name: &[u8], headers: impl Iterator<Item = (&'a [u8], &'a [u8])>) -> bool {
     headers
-        .iter()
         .filter(|(n, _)| n.eq_ignore_ascii_case(b"connection"))
         .flat_map(|(_, value)| value.split(|&c| c == b','))
         .any(|token| token.trim_ascii().eq_ignore_ascii_case(name))
@@ -88,12 +87,47 @@ fn push_host_header(out: &mut Vec<u8>, host: &str, port: u16) {
     }
     if port != 80 {
         out.push(b':');
-        out.extend_from_slice(port.to_string().as_bytes());
+        push_decimal(out, port.into());
     }
     out.extend_from_slice(b"\r\n");
 }
 
 /// The resolved upstream target of a forward-proxy request.
+/// Append `n` in decimal (without going through `fmt`, which is slow for
+/// something done on every request).
+fn push_decimal(out: &mut Vec<u8>, mut n: u32) {
+    let mut digits = [0u8; 10];
+    let mut i = digits.len();
+    loop {
+        i -= 1;
+        digits[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(&digits[i..]);
+}
+
+/// Append an address as `Display` writes it: dotted decimal for IPv4 (done
+/// by hand, as it is on every request), the standard form for IPv6.
+fn push_ip(out: &mut Vec<u8>, ip: IpAddr) {
+    match ip {
+        IpAddr::V4(v4) => {
+            for (i, octet) in v4.octets().into_iter().enumerate() {
+                if i > 0 {
+                    out.push(b'.');
+                }
+                push_decimal(out, octet.into());
+            }
+        }
+        IpAddr::V6(v6) => {
+            use std::io::Write;
+            let _ = write!(out, "{v6}");
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Target {
     pub host: String,
@@ -157,16 +191,15 @@ pub fn rewrite_forward_with_metadata(
             std::str::from_utf8(&req[m.method.clone()]).map_err(|_| ForwardError::BadRequest)?;
         let request_target =
             std::str::from_utf8(&req[m.path.clone()]).map_err(|_| ForwardError::BadRequest)?;
-        let headers: Vec<(&[u8], &[u8])> = m
+        let headers = m
             .headers
             .iter()
-            .map(|h| (&req[h.name.clone()], &req[h.value.clone()]))
-            .collect();
+            .map(|h| (&req[h.name.clone()], &req[h.value.clone()]));
         return rewrite(
             req,
             method,
             request_target,
-            &headers,
+            headers,
             m.head_end,
             m.version,
             forwarded_for,
@@ -180,16 +213,12 @@ pub fn rewrite_forward_with_metadata(
     };
     let method = parsed.method.ok_or(ForwardError::BadRequest)?;
     let request_target = parsed.path.ok_or(ForwardError::BadRequest)?;
-    let headers: Vec<(&[u8], &[u8])> = parsed
-        .headers
-        .iter()
-        .map(|h| (h.name.as_bytes(), h.value))
-        .collect();
+    let headers = parsed.headers.iter().map(|h| (h.name.as_bytes(), h.value));
     rewrite(
         req,
         method,
         request_target,
-        &headers,
+        headers,
         head_len,
         parsed.version.unwrap_or(1),
         forwarded_for,
@@ -198,15 +227,21 @@ pub fn rewrite_forward_with_metadata(
 
 /// The one implementation behind both entry points, so a request is routed
 /// and rewritten identically whether or not its head was pre-parsed.
-fn rewrite(
+///
+/// `headers` is walked in place (it runs for every request, so the headers
+/// are not first copied into a `Vec`).
+fn rewrite<'a, H>(
     req: &Bytes,
     method: &str,
     request_target: &str,
-    headers: &[(&[u8], &[u8])],
+    headers: H,
     head_len: usize,
     version: u8,
     forwarded_for: Option<IpAddr>,
-) -> Result<(Target, Bytes, Bytes), ForwardError> {
+) -> Result<(Target, Bytes, Bytes), ForwardError>
+where
+    H: Iterator<Item = (&'a [u8], &'a [u8])> + Clone,
+{
     if method.eq_ignore_ascii_case("CONNECT") {
         return Err(ForwardError::IsConnect);
     }
@@ -236,7 +271,7 @@ fn rewrite(
             None if request_target.starts_with('/') => {
                 // origin-form: route via the Host header.
                 let host_hdr = headers
-                    .iter()
+                    .clone()
                     .find(|(name, _)| name.eq_ignore_ascii_case(b"host"))
                     .and_then(|(_, value)| std::str::from_utf8(value).ok())
                     .ok_or(ForwardError::NoTarget)?;
@@ -269,7 +304,11 @@ fn rewrite(
         b" HTTP/1.1\r\n"
     });
     push_host_header(&mut out, host, port);
-    for (name, value) in headers {
+    // Headers named in `Connection` go too; most requests have none to name.
+    let has_connection = headers
+        .clone()
+        .any(|(name, _)| name.eq_ignore_ascii_case(b"connection"));
+    for (name, value) in headers.clone() {
         // httparse only yields token (ASCII) names; anything else is skipped.
         let Ok(name_str) = std::str::from_utf8(name) else {
             continue;
@@ -277,7 +316,7 @@ fn rewrite(
         if is_dropped_request_header(name_str) {
             continue;
         }
-        if !is_framing_header(name) && is_nominated(name, headers) {
+        if has_connection && !is_framing_header(name) && is_nominated(name, headers.clone()) {
             continue;
         }
         out.extend_from_slice(name);
@@ -287,7 +326,7 @@ fn rewrite(
     }
     if let Some(client_ip) = forwarded_for {
         out.extend_from_slice(b"X-Forwarded-For: ");
-        out.extend_from_slice(client_ip.to_string().as_bytes());
+        push_ip(&mut out, client_ip);
         out.extend_from_slice(b"\r\n");
     }
     out.extend_from_slice(b"\r\n");

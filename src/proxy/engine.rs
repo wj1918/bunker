@@ -135,6 +135,9 @@ pub trait ProxyIo {
     /// request smuggled inside the previous one's body) would be taken as
     /// the next response, and could reach a different client. The default
     /// never finds anything.
+    ///
+    /// The check may consume what it finds, so call it once per decision and
+    /// drop a connection it reports stale; a second call could find nothing.
     fn stale(&self) -> bool {
         false
     }
@@ -404,10 +407,52 @@ pub trait Connect {
 const TUNNEL_BUF_BYTES: usize = 16 * 1024;
 
 /// How long a tunnel last active at `last` may still stay idle, or `None` if
-/// its `idle` limit has passed.
+/// its `idle` limit has passed. (The io_uring backend's tunnel; the tokio one
+/// uses `TunnelWatch`.)
+#[cfg(any(test, all(feature = "engine-uring", target_os = "linux")))]
 fn tunnel_idle_left(last: std::time::Instant, idle: Duration) -> Option<Duration> {
     idle.checked_sub(last.elapsed())
         .filter(|left| !left.is_zero())
+}
+
+/// When a tunnel has been idle for its limit, decided from "something moved"
+/// flags sampled now and then, instead of a clock read for every piece moved
+/// (which, on a busy tunnel, cost as much as the rest of the relaying).
+///
+/// The flag is sampled every `idle / 16`. Activity a sample finds is counted
+/// as happening at that sample, which is never before it really happened, so
+/// a tunnel is never closed early; it is closed at most two samples (an
+/// eighth of the limit) late.
+struct TunnelWatch {
+    idle: Duration,
+    every: Duration,
+    /// The latest sample that found activity (or the start).
+    last: std::time::Instant,
+}
+
+impl TunnelWatch {
+    fn new(idle: Duration, now: std::time::Instant) -> Self {
+        TunnelWatch {
+            idle,
+            every: (idle / 16).max(Duration::from_millis(1)),
+            last: now,
+        }
+    }
+
+    /// How long to wait between samples.
+    fn every(&self) -> Duration {
+        self.every
+    }
+
+    /// Take a sample at `now`: `active` is whether anything moved since the
+    /// previous one. True once the tunnel has been idle for its limit.
+    fn idle_out(&mut self, active: bool, now: std::time::Instant) -> bool {
+        if active {
+            self.last = now;
+            return false;
+        }
+        now.saturating_duration_since(self.last) >= self.idle
+    }
 }
 
 /// Outcome of resolving + validating a target before connecting.
@@ -1010,6 +1055,9 @@ pub async fn proxy_forward<K: Connect>(
     // read once, when a request first needs it. Reading it per request was a
     // system call on every request to an IP-address URL.
     let mut local_addr: Option<Option<SocketAddr>> = None;
+    // Where response heads are rewritten for the client (`relay_response`):
+    // one buffer for the life of the connection.
+    let mut head_scratch: Vec<u8> = Vec::new();
 
     loop {
         // Read the head and — unless the body is large — the whole request.
@@ -1209,15 +1257,23 @@ pub async fn proxy_forward<K: Connect>(
         // could neither retry it safely nor avoid a spurious 502.
         //
         // A connection with anything to read before it has been asked is out
-        // of step with us (see `ProxyIo::stale`) and is never reused.
-        let acquired = match current.take() {
-            Some(held) if idempotent && held.target == target && !held.conn.stale() => {
-                Ok((held.conn, held.created_at, true, held.shareable))
+        // of step with us (see `ProxyIo::stale`) and is never reused. It is
+        // checked once and, if stale, dropped here: a second check (`park`)
+        // could miss what the first one consumed.
+        let reusable = match current.take() {
+            Some(held) if idempotent && held.target == target => {
+                (!held.conn.stale()).then_some(held)
             }
             held => {
                 if let Some(held) = held {
                     park(&pool, held);
                 }
+                None
+            }
+        };
+        let acquired = match reusable {
+            Some(held) => Ok((held.conn, held.created_at, true, held.shareable)),
+            None => {
                 let fresh = if idempotent {
                     acquire(&connector, &pool, &target, security, dns_client).await
                 } else {
@@ -1364,6 +1420,7 @@ pub async fn proxy_forward<K: Connect>(
             read_timeout,
             client_timeout,
             last_request,
+            &mut head_scratch,
         )
         .await;
 
@@ -1564,6 +1621,34 @@ async fn write_client<C: ProxyIo>(
             .await
             .unwrap_or_else(|| Err(std::io::ErrorKind::TimedOut.into())),
         None => client.write_all(data).await,
+    }
+}
+
+/// A body piece up to this size is copied behind a rewritten head, so the
+/// two go out as one buffer; a larger one is written alongside it (vectored).
+/// Kept small: the buffer it is copied into lives as long as the connection.
+const COPY_BEHIND_HEAD: usize = 4 * 1024;
+
+/// Write the next piece of a response to the client, preceded by `lead` (a
+/// rewritten head) if it has not gone out yet: both in one write.
+async fn write_piece<C: ProxyIo>(
+    client: &mut C,
+    lead: &mut Option<&mut Vec<u8>>,
+    piece: &[u8],
+    limit: Option<Duration>,
+) -> std::io::Result<()> {
+    let Some(head) = lead.take() else {
+        return write_client(client, piece, limit).await;
+    };
+    if piece.len() <= COPY_BEHIND_HEAD {
+        head.extend_from_slice(piece);
+        return write_client(client, head, limit).await;
+    }
+    match limit {
+        Some(t) => C::timeout(t, client.write_all_vectored(head, piece))
+            .await
+            .unwrap_or_else(|| Err(std::io::ErrorKind::TimedOut.into())),
+        None => client.write_all_vectored(head, piece).await,
     }
 }
 
@@ -1835,42 +1920,70 @@ const HOP_BY_HOP_RESPONSE: &[&[u8]] = &[
 /// any header named in `Connection`) removed, and, when `close`, a
 /// `Connection: close` telling the client this connection ends after it.
 /// `head` is a complete, already-validated head ending in an empty line.
+#[cfg(test)]
 fn client_response_head(head: &[u8], close: bool) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    client_response_head_into(head, close, &mut out).then_some(out)
+}
+
+/// `client_response_head`, written into `out` (cleared first) so a connection
+/// can reuse one buffer for every response. Returns false, leaving `out`
+/// untouched, when the head can go as it came.
+///
+/// This runs on every response, and most carry `Connection: keep-alive`, so
+/// it allocates nothing beyond `out`: the header lines are walked in place,
+/// and the names listed in `Connection` are kept on the stack unless there
+/// are unusually many.
+fn client_response_head_into(head: &[u8], close: bool, out: &mut Vec<u8>) -> bool {
+    fn name_of(line: &[u8]) -> &[u8] {
+        line.split(|&b| b == b':').next().unwrap_or_default()
+    }
     let lines = head.strip_suffix(b"\r\n\r\n").unwrap_or(head);
     let mut lines = lines.split_inclusive(|&b| b == b'\n');
     let status = lines.next().unwrap_or_default();
-    let fields: Vec<(&[u8], &[u8])> = lines
-        .map(|line| {
-            let name = line.split(|&b| b == b':').next().unwrap_or_default();
-            (name, line)
-        })
-        .collect();
-    let nominated: Vec<&[u8]> = fields
-        .iter()
-        .filter(|(name, _)| name.eq_ignore_ascii_case(b"connection"))
-        .flat_map(|(name, line)| {
-            let value = line.get(name.len() + 1..).unwrap_or_default();
-            value.split(|&b| b == b',')
-        })
-        .map(|token| token.trim_ascii())
-        .filter(|token| {
-            !token.eq_ignore_ascii_case(b"content-length")
-                && !token.eq_ignore_ascii_case(b"transfer-encoding")
-        })
-        .collect();
+    let fields = lines;
+
+    // Names listed in `Connection` (except the framing headers, which stay).
+    const FEW: usize = 16;
+    let mut few: [&[u8]; FEW] = [&[]; FEW];
+    let mut few_len = 0;
+    let mut many: Vec<&[u8]> = Vec::new();
+    for line in fields.clone() {
+        let name = name_of(line);
+        if !name.eq_ignore_ascii_case(b"connection") {
+            continue;
+        }
+        let value = line.get(name.len() + 1..).unwrap_or_default();
+        for token in value.split(|&b| b == b',').map(|t| t.trim_ascii()) {
+            if token.eq_ignore_ascii_case(b"content-length")
+                || token.eq_ignore_ascii_case(b"transfer-encoding")
+            {
+                continue;
+            }
+            if few_len < FEW {
+                few[few_len] = token;
+                few_len += 1;
+            } else {
+                many.push(token);
+            }
+        }
+    }
+    let nominated = &few[..few_len];
     let dropped = |name: &[u8]| {
         HOP_BY_HOP_RESPONSE
             .iter()
             .chain(nominated.iter())
+            .chain(many.iter())
             .any(|h| name.eq_ignore_ascii_case(h))
     };
-    if !close && !fields.iter().any(|(name, _)| dropped(name)) {
-        return None;
+    if !close && !fields.clone().any(|line| dropped(name_of(line))) {
+        return false;
     }
-    let mut out = Vec::with_capacity(head.len() + 24);
+    out.clear();
+    out.reserve(head.len() + 24);
     out.extend_from_slice(status);
-    for (name, line) in &fields {
-        if !dropped(name) {
+    for line in fields {
+        if !dropped(name_of(line)) {
             out.extend_from_slice(line);
         }
     }
@@ -1881,7 +1994,7 @@ fn client_response_head(head: &[u8], close: bool) -> Option<Vec<u8>> {
         out.extend_from_slice(b"Connection: close\r\n");
     }
     out.extend_from_slice(b"\r\n");
-    Some(out)
+    true
 }
 
 /// What relaying a response left behind.
@@ -1916,11 +2029,12 @@ async fn relay_response<C: ProxyIo>(
     read_timeout: Option<Duration>,
     client_timeout: Option<Duration>,
     announce_close: bool,
+    scratch: &mut Vec<u8>,
 ) -> Relayed {
     let ResponseStarted {
         interim,
         mut buf,
-        mut head,
+        head,
         body,
         keep_alive,
         ..
@@ -1934,15 +2048,15 @@ async fn relay_response<C: ProxyIo>(
     // is about to close the client connection (request cap, or the client
     // asked), say so in this response, so the client opens a new connection
     // for its next request instead of sending it into a closed one.
-    if let Some(rewritten) = client_response_head(&buf[..head], announce_close) {
-        if write_client(client, &rewritten, client_timeout)
-            .await
-            .is_err()
-        {
-            return Relayed::ABORTED;
-        }
-        buf.advance(head);
-        head = 0;
+    //
+    // A rewritten head (`lead`) goes out in the same write as the first piece
+    // of the body, in place of `buf[..head]`, so rewriting costs no extra
+    // system call: `from` is where the first piece starts in `buf`.
+    let mut lead: Option<&mut Vec<u8>> = None;
+    let mut from = 0;
+    if client_response_head_into(&buf[..head], announce_close, scratch) {
+        lead = Some(scratch);
+        from = head;
     }
     // Make room for the next read. `buf` is emptied after every write, so this
     // reuses one allocation rather than growing.
@@ -1954,7 +2068,7 @@ async fn relay_response<C: ProxyIo>(
 
     match body {
         ResponseBody::None => {
-            if write_client(client, &buf[..head], client_timeout)
+            if write_piece(client, &mut lead, &buf[from..head], client_timeout)
                 .await
                 .is_err()
             {
@@ -1975,12 +2089,13 @@ async fn relay_response<C: ProxyIo>(
                 let available = (buf.len() - offset) as u64;
                 let take = available.min(remaining) as usize;
                 surplus |= available > remaining;
-                if write_client(client, &buf[..offset + take], client_timeout)
+                if write_piece(client, &mut lead, &buf[from..offset + take], client_timeout)
                     .await
                     .is_err()
                 {
                     return Relayed::ABORTED;
                 }
+                from = 0;
                 remaining -= take as u64;
                 if remaining == 0 {
                     return Relayed {
@@ -2004,7 +2119,7 @@ async fn relay_response<C: ProxyIo>(
             loop {
                 match tracker.advance(&buf[offset..]) {
                     ChunkProgress::Done(n) => {
-                        if write_client(client, &buf[..offset + n], client_timeout)
+                        if write_piece(client, &mut lead, &buf[from..offset + n], client_timeout)
                             .await
                             .is_err()
                         {
@@ -2018,7 +2133,7 @@ async fn relay_response<C: ProxyIo>(
                     ChunkProgress::More(n) => {
                         let ready = offset + n;
                         if ready > 0 {
-                            if write_client(client, &buf[..ready], client_timeout)
+                            if write_piece(client, &mut lead, &buf[from..ready], client_timeout)
                                 .await
                                 .is_err()
                             {
@@ -2028,6 +2143,7 @@ async fn relay_response<C: ProxyIo>(
                             buf.advance(ready);
                         }
                         offset = 0;
+                        from = 0;
                     }
                     ChunkProgress::Malformed => return Relayed::ABORTED,
                 }
@@ -2040,9 +2156,14 @@ async fn relay_response<C: ProxyIo>(
         }
         ResponseBody::UntilClose => {
             loop {
-                if !buf.is_empty() && write_client(client, &buf, client_timeout).await.is_err() {
+                if (lead.is_some() || buf.len() > from)
+                    && write_piece(client, &mut lead, &buf[from..], client_timeout)
+                        .await
+                        .is_err()
+                {
                     return Relayed::ABORTED;
                 }
+                from = 0;
                 buf.clear();
                 make_room(&mut buf);
                 match read_upstream(conn, &mut buf, read_timeout).await {
@@ -2130,6 +2251,28 @@ mod tokio_backend {
             tokio::time::timeout(dur, fut).await.ok()
         }
         fn stale(&self) -> bool {
+            // When tokio still thinks the socket may be readable (on Windows
+            // it does after every read that returned data), the response read
+            // that follows the request would first make a system call only to
+            // be told "nothing yet". Make that call here instead, as a real
+            // read: data or EOF mean the connection is out of step (the byte
+            // read is discarded with the connection); "nothing yet" clears
+            // tokio's readiness, so the response read skips its own wasted
+            // call. The check stays as strict as a peek and costs nothing.
+            let waker = std::task::Waker::noop();
+            let mut cx = std::task::Context::from_waker(waker);
+            if let std::task::Poll::Ready(ready) = self.0.poll_read_ready(&mut cx) {
+                if ready.is_err() {
+                    return true;
+                }
+                let mut byte = [0u8; 1];
+                match self.0.try_read(&mut byte) {
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return false,
+                    _ => return true, // data, EOF or error
+                }
+            }
+            // tokio has seen nothing since the socket last ran dry, but an
+            // event may not have been delivered yet: ask the socket itself.
             // tokio sockets are non-blocking, so this returns at once.
             let mut probe = [std::mem::MaybeUninit::<u8>::uninit(); 1];
             match socket2::SockRef::from(&self.0).peek(&mut probe) {
@@ -2179,20 +2322,31 @@ mod tokio_backend {
                 let _ = tokio::io::copy_bidirectional(&mut client.0, &mut upstream.0).await;
                 return;
             };
-            let last = std::cell::Cell::new(std::time::Instant::now());
+            // The pumps only flag that they moved something; the watchdog
+            // reads the clock now and then, not on every piece (see
+            // `TunnelWatch`).
+            let active = std::cell::Cell::new(false);
             let (mut cr, mut cw) = client.0.split();
             let (mut ur, mut uw) = upstream.0.split();
             // Both directions until both have ended; the first error ends
             // the tunnel (as copy_bidirectional does).
             let pumps = async {
-                tokio::try_join!(pump(&mut cr, &mut uw, &last), pump(&mut ur, &mut cw, &last))
+                tokio::try_join!(
+                    pump(&mut cr, &mut uw, &active),
+                    pump(&mut ur, &mut cw, &active)
+                )
             };
             let watchdog = async {
-                while let Some(left) = super::tunnel_idle_left(last.get(), idle) {
-                    tokio::time::sleep(left).await;
+                let mut watch = super::TunnelWatch::new(idle, std::time::Instant::now());
+                loop {
+                    tokio::time::sleep(watch.every()).await;
+                    if watch.idle_out(active.replace(false), std::time::Instant::now()) {
+                        break;
+                    }
                 }
             };
             tokio::select! {
+                biased;
                 _ = pumps => {}
                 _ = watchdog => {}
             }
@@ -2200,12 +2354,12 @@ mod tokio_backend {
     }
 
     /// Copy one direction of a tunnel until the reader ends, then pass the
-    /// end on by shutting down the writer. Records each piece moved in
-    /// `last`, for the idle limit.
+    /// end on by shutting down the writer. Flags each piece moved in
+    /// `active`, for the idle limit.
     async fn pump<R, W>(
         from: &mut R,
         to: &mut W,
-        last: &std::cell::Cell<std::time::Instant>,
+        active: &std::cell::Cell<bool>,
     ) -> std::io::Result<()>
     where
         R: tokio::io::AsyncRead + Unpin,
@@ -2218,7 +2372,7 @@ mod tokio_backend {
                 return to.shutdown().await;
             }
             to.write_all(&buf[..n]).await?;
-            last.set(std::time::Instant::now());
+            active.set(true);
         }
     }
 
@@ -2512,7 +2666,8 @@ mod tokio_backend {
         }
 
         /// `stale` sees data sent unasked, and a peer that has closed, without
-        /// consuming anything or waiting.
+        /// waiting. (It may consume what it finds: a stale connection is
+        /// dropped.)
         #[tokio::test]
         async fn stale_detects_unasked_data_and_close() {
             let (ours, mut peer) = socket_pair().await;
@@ -2524,15 +2679,46 @@ mod tokio_backend {
                 assert!(std::time::Instant::now() < deadline);
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
-            // Still there to read: the peek consumed nothing.
-            let mut conn = conn;
-            let mut buf = BytesMut::new();
-            assert_eq!(conn.read_append(&mut buf).await.unwrap(), 17);
 
             let (ours, peer) = socket_pair().await;
             let conn = TokioConn(ours);
             assert!(!conn.stale());
             drop(peer);
+            while !conn.stale() {
+                assert!(std::time::Instant::now() < deadline);
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }
+
+        /// The keep-alive cycle `stale` runs in: a response is read (which on
+        /// Windows leaves tokio thinking the socket is still readable), the
+        /// idle connection is checked, and the next response must still be
+        /// delivered whole. Unasked bytes after a response are always caught,
+        /// whichever way the check goes.
+        #[tokio::test]
+        async fn stale_check_between_responses_keeps_the_connection_working() {
+            let timeout = std::time::Duration::from_secs(5);
+            let (ours, mut peer) = socket_pair().await;
+            let mut conn = TokioConn(ours);
+            for round in 0..20 {
+                let response =
+                    format!("HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n{}", round % 10);
+                peer.write_all(response.as_bytes()).await.unwrap();
+                let mut buf = BytesMut::new();
+                while buf.len() < response.len() {
+                    let n = tokio::time::timeout(timeout, conn.read_append(&mut buf))
+                        .await
+                        .expect("response delivered")
+                        .unwrap();
+                    assert!(n > 0);
+                }
+                assert_eq!(&buf[..], response.as_bytes());
+                assert!(!conn.stale(), "round {round}: nothing unasked yet");
+            }
+            // Something unasked after a response is caught, and stays caught
+            // once the caller has dropped the connection: nothing to reuse.
+            peer.write_all(b"HTTP/1.1 200 OK\r\n").await.unwrap();
+            let deadline = std::time::Instant::now() + timeout;
             while !conn.stale() {
                 assert!(std::time::Instant::now() < deadline);
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -3282,6 +3468,9 @@ mod tests {
         /// `stale()` reports whether scripted reads are left (data the peer
         /// sent without being asked).
         stale_when_unread: bool,
+        /// With `stale_when_unread`: a check that finds data consumes it, as
+        /// the tokio backend's may.
+        stale_consumes: bool,
         /// Another connection to observe: at every read on this one, how many
         /// bytes the watched one had been sent so far is appended to `seen`.
         watch: Option<Rc<std::cell::RefCell<MockConn>>>,
@@ -3317,6 +3506,10 @@ mod tests {
         }
         fn stale_when_unread(self) -> Self {
             self.opts.borrow_mut().stale_when_unread = true;
+            self
+        }
+        fn stale_consumes(self) -> Self {
+            self.opts.borrow_mut().stale_consumes = true;
             self
         }
         fn slow_reads(self, each: Duration) -> Self {
@@ -3382,7 +3575,12 @@ mod tests {
             self.read_append(acc).await
         }
         fn stale(&self) -> bool {
-            self.opts.borrow().stale_when_unread && !self.conn.borrow().reads.is_empty()
+            let opts = self.opts.borrow();
+            let found = opts.stale_when_unread && !self.conn.borrow().reads.is_empty();
+            if found && opts.stale_consumes {
+                self.conn.borrow_mut().reads.pop_front();
+            }
+            found
         }
         fn local_addr(&self) -> Option<SocketAddr> {
             let mut opts = self.opts.borrow_mut();
@@ -4101,6 +4299,35 @@ mod tests {
         ));
         assert_eq!(client.written().as_bytes(), OK_2);
         assert_eq!(connector.connects(), 1);
+    }
+
+    /// A stale check may consume what it finds, so a connection found stale
+    /// must be dropped on the spot. Regression guard: the fast path used to
+    /// hand a stale connection to `park`, whose own check would then find
+    /// nothing left and put the out-of-step connection in the shared pool.
+    #[test]
+    fn upstream_found_stale_is_dropped_even_if_the_check_consumed_the_evidence() {
+        let planted: &[u8] = b"X";
+        let first = SharedConn::new(vec![OK_2, planted])
+            .stale_when_unread()
+            .stale_consumes();
+        let second = SharedConn::new(vec![OK_2]);
+        let pool = new_pool(4, 16, Duration::ZERO, Duration::ZERO);
+        let connector = ScriptConnect::new(&[first.clone(), second]);
+        let client = SharedConn::new(vec![GET, GET]);
+        block_on(proxy_forward(
+            client.clone(),
+            connector.clone(),
+            forward_test_config(),
+            "10.0.0.8".parse().unwrap(),
+            Rc::clone(&pool),
+        ));
+        assert_eq!(client.written().as_bytes(), [OK_2, OK_2].concat());
+        assert_eq!(connector.connects(), 2);
+        // Only the second (clean) connection may be pooled at the end.
+        assert_eq!(pool.borrow().total, 1);
+        assert!(pool.borrow_mut().checkout("93.184.216.34", 80).is_some());
+        assert!(pool.borrow_mut().checkout("93.184.216.34", 80).is_none());
     }
 
     /// Regression: the welcome page check read the connection's local address
