@@ -894,7 +894,11 @@ mod tests {
             "sudo -E apt update",
             "/etc/apt/apt.conf.d/proxy.conf &lt;&lt; 'EOF'",
             "proxy=http://192.0.2.5:18080",
-            "sed -i 's/^#\\?DNS=.*/DNS=192.0.2.5/'",
+            "/etc/systemd/resolved.conf.d/bunker.conf &lt;&lt; 'EOF'\n[Resolve]\nDNS=192.0.2.5\n",
+            "Environment=\"HTTPS_PROXY=http://192.0.2.5:18080\"",
+            "ProxyCommand ncat --proxy 192.0.2.5:18080 --proxy-type http %h %p",
+            "sudo -E zypper refresh",
+            "sudo -E pacman -Syu",
             "nmcli con mod \"Wired connection 1\" ipv4.dns \"192.0.2.5\"",
             "dig -p 53 @192.0.2.5 google.com",
         ] {

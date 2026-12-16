@@ -462,6 +462,9 @@ export NO_PROXY=localhost,127.0.0.1,192.168.1.0/24
 
 This covers most CLI tools (curl, wget, git, pip, etc).
 
+wget 1.x (Debian, Ubuntu) doesn't understand the network range in `no_proxy`,
+so it sends local addresses through Bunker too; use `wget --no-proxy` for those.
+
 > **Note:** `sudo` clears the environment by default, so `sudo apt update`, `sudo curl …`, etc. won't see the proxy variables above. Use `sudo -E` to preserve them — for example, `sudo -E apt update`. To make it permanent, add this line to `/etc/sudoers` via `sudo visudo`:
 >
 > ```
@@ -473,11 +476,21 @@ Some applications need their own config:
 <details>
 <summary>Per-application proxy settings</summary>
 
-**Git SSH (via CONNECT tunnel)** — add to `~/.ssh/config`:
+**Git SSH (via CONNECT tunnel)** — add to `~/.ssh/config`. It needs OpenBSD
+netcat: `sudo apt install netcat-openbsd` (Debian/Ubuntu) or
+`sudo dnf install netcat` (Fedora).
 
 ```
 Host github.com gitlab.com bitbucket.org
     ProxyCommand nc -X connect -x 192.168.1.1:8080 %h %p
+```
+
+On RHEL, Rocky, AlmaLinux and CentOS, which have no OpenBSD netcat, use ncat
+instead (`sudo dnf install nmap-ncat`):
+
+```
+Host github.com gitlab.com bitbucket.org
+    ProxyCommand ncat --proxy 192.168.1.1:8080 --proxy-type http %h %p
 ```
 
 **apt (Debian/Ubuntu):**
@@ -489,13 +502,17 @@ Acquire::https::Proxy "http://192.168.1.1:8080";
 EOF
 ```
 
-**yum/dnf** — add to `/etc/yum.conf` or `/etc/dnf/dnf.conf`:
+**dnf/yum** — add to the `[main]` section of `/etc/dnf/dnf.conf` (`/etc/yum.conf` on older systems with yum):
 
 ```ini
 proxy=http://192.168.1.1:8080
 ```
 
-**Docker** — add to `~/.docker/config.json`:
+**zypper (openSUSE) and pacman (Arch)** use the proxy variables above. Keep
+them through sudo with `sudo -E zypper refresh` or `sudo -E pacman -Syu`, or
+with the `env_keep` line above.
+
+**Docker** — for containers and builds, add to `~/.docker/config.json`:
 
 ```json
 {
@@ -509,6 +526,20 @@ proxy=http://192.168.1.1:8080
 }
 ```
 
+For `docker pull`, the Docker daemon needs its own setting:
+
+```bash
+sudo mkdir -p /etc/systemd/system/docker.service.d
+sudo tee /etc/systemd/system/docker.service.d/proxy.conf << 'EOF'
+[Service]
+Environment="HTTP_PROXY=http://192.168.1.1:8080"
+Environment="HTTPS_PROXY=http://192.168.1.1:8080"
+Environment="NO_PROXY=localhost,127.0.0.1,192.168.1.0/24"
+EOF
+sudo systemctl daemon-reload
+sudo systemctl restart docker
+```
+
 </details>
 
 #### DNS Configuration
@@ -518,8 +549,12 @@ Point your Linux DNS to the Bunker server.
 **systemd-resolved (Ubuntu 18+, Fedora, Arch):**
 
 ```bash
-# Edit /etc/systemd/resolved.conf
-sudo sed -i 's/^#\?DNS=.*/DNS=192.168.1.1/' /etc/systemd/resolved.conf
+sudo mkdir -p /etc/systemd/resolved.conf.d
+sudo tee /etc/systemd/resolved.conf.d/bunker.conf << 'EOF'
+[Resolve]
+DNS=192.168.1.1
+Domains=~.
+EOF
 sudo systemctl restart systemd-resolved
 ```
 
@@ -531,7 +566,9 @@ nmcli con mod "Wired connection 1" ipv4.ignore-auto-dns yes
 nmcli con down "Wired connection 1" && nmcli con up "Wired connection 1"
 ```
 
-**Manual (temporary):**
+**Manual (temporary)** — only where programs don't resolve through
+systemd-resolved (the `hosts:` line in `/etc/nsswitch.conf` has no `resolve`;
+Fedora has it, so use the settings above there):
 
 ```bash
 sudo sh -c 'echo "nameserver 192.168.1.1" > /etc/resolv.conf'

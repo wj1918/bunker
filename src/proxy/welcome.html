@@ -165,21 +165,26 @@ export HTTPS_PROXY={{PROXY_URL}}
 export no_proxy={{NO_PROXY}}
 export NO_PROXY={{NO_PROXY}}</pre></div>
   <p>This covers most command-line tools (curl, wget, git, pip, etc).</p>
+  <p class="muted"><b>Note:</b> wget 1.x (Debian, Ubuntu) doesn't understand the network range in <code>no_proxy</code>, so it sends local addresses through Bunker too; use <code>wget --no-proxy</code> for those.</p>
   <p class="muted"><b>Note:</b> <code>sudo</code> clears the environment by default, so <code>sudo apt update</code>, <code>sudo curl …</code>, etc. won't see the proxy variables above. Use <code>sudo -E</code> to keep them, for example <code>sudo -E apt update</code>. To make it permanent, add this line to <code>/etc/sudoers</code> with <code>sudo visudo</code>:</p>
   <div class="snip"><pre>Defaults env_keep += "http_proxy https_proxy HTTP_PROXY HTTPS_PROXY no_proxy NO_PROXY"</pre></div>
 
   <h3>Per-application proxy settings</h3>
-    <p><b>Git SSH (via CONNECT tunnel)</b>: add to <code>~/.ssh/config</code>:</p>
+    <p><b>Git SSH (via CONNECT tunnel)</b>: add to <code>~/.ssh/config</code>. It needs OpenBSD netcat: <code>sudo apt install netcat-openbsd</code> (Debian/Ubuntu) or <code>sudo dnf install netcat</code> (Fedora).</p>
     <div class="snip"><pre>Host github.com gitlab.com bitbucket.org
     ProxyCommand nc -X connect -x {{PROXY_HOST_PORT}} %h %p</pre></div>
+    <p>On RHEL, Rocky, AlmaLinux and CentOS, which have no OpenBSD netcat, use ncat instead (<code>sudo dnf install nmap-ncat</code>):</p>
+    <div class="snip"><pre>Host github.com gitlab.com bitbucket.org
+    ProxyCommand ncat --proxy {{PROXY_HOST_PORT}} --proxy-type http %h %p</pre></div>
     <p><b>apt (Debian/Ubuntu):</b></p>
     <div class="snip"><pre>sudo tee /etc/apt/apt.conf.d/proxy.conf &lt;&lt; 'EOF'
 Acquire::http::Proxy "{{PROXY_URL}}";
 Acquire::https::Proxy "{{PROXY_URL}}";
 EOF</pre></div>
-    <p><b>yum/dnf</b>: add to <code>/etc/yum.conf</code> or <code>/etc/dnf/dnf.conf</code>:</p>
+    <p><b>dnf/yum</b>: add to the <code>[main]</code> section of <code>/etc/dnf/dnf.conf</code> (<code>/etc/yum.conf</code> on older systems with yum):</p>
     <div class="snip"><pre>proxy={{PROXY_URL}}</pre></div>
-    <p><b>Docker</b>: add to <code>~/.docker/config.json</code>:</p>
+    <p><b>zypper (openSUSE) and pacman (Arch)</b> use the proxy variables above. Keep them through sudo with <code>sudo -E zypper refresh</code> or <code>sudo -E pacman -Syu</code>, or with the <code>env_keep</code> line above.</p>
+    <p><b>Docker</b>: for containers and builds, add to <code>~/.docker/config.json</code>:</p>
     <div class="snip"><pre>{
   "proxies": {
     "default": {
@@ -189,19 +194,33 @@ EOF</pre></div>
     }
   }
 }</pre></div>
+    <p>For <code>docker pull</code>, the Docker daemon needs its own setting:</p>
+    <div class="snip"><pre>sudo mkdir -p /etc/systemd/system/docker.service.d
+sudo tee /etc/systemd/system/docker.service.d/proxy.conf &lt;&lt; 'EOF'
+[Service]
+Environment="HTTP_PROXY={{PROXY_URL}}"
+Environment="HTTPS_PROXY={{PROXY_URL}}"
+Environment="NO_PROXY={{NO_PROXY}}"
+EOF
+sudo systemctl daemon-reload
+sudo systemctl restart docker</pre></div>
 
   <div {{SHOW_IF_DNS}}>
     <h3>DNS configuration</h3>
     <p>Point your Linux DNS to the Bunker server.</p>
     <p><b>systemd-resolved (Ubuntu 18+, Fedora, Arch):</b></p>
-    <div class="snip"><pre># Edit /etc/systemd/resolved.conf
-sudo sed -i 's/^#\?DNS=.*/DNS={{DNS_IP}}/' /etc/systemd/resolved.conf
+    <div class="snip"><pre>sudo mkdir -p /etc/systemd/resolved.conf.d
+sudo tee /etc/systemd/resolved.conf.d/bunker.conf &lt;&lt; 'EOF'
+[Resolve]
+DNS={{DNS_IP}}
+Domains=~.
+EOF
 sudo systemctl restart systemd-resolved</pre></div>
     <p><b>NetworkManager</b> (your connection's name is in <code>nmcli con</code>):</p>
     <div class="snip"><pre>nmcli con mod "Wired connection 1" ipv4.dns "{{DNS_IP}}"
 nmcli con mod "Wired connection 1" ipv4.ignore-auto-dns yes
 nmcli con down "Wired connection 1" &amp;&amp; nmcli con up "Wired connection 1"</pre></div>
-    <p><b>Manual (temporary):</b></p>
+    <p><b>Manual (temporary)</b>, only where programs don't resolve through systemd-resolved (the <code>hosts:</code> line in <code>/etc/nsswitch.conf</code> has no <code>resolve</code>; Fedora has it, so use the settings above there):</p>
     <div class="snip"><pre>sudo sh -c 'echo "nameserver {{DNS_IP}}" &gt; /etc/resolv.conf'</pre></div>
   </div>
 
