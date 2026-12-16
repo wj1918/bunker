@@ -955,6 +955,7 @@ impl ChunkedTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod review;
 
     #[test]
     fn head_end_is_the_first_crlf_crlf_and_bare_lf_is_rejected() {

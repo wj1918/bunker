@@ -1326,6 +1326,8 @@ fn dns_reachable_at(proxy: std::net::SocketAddr, dns: std::net::SocketAddr) -> b
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod review_blocked_hosts;
+    mod review_limits;
 
     #[test]
     fn test_default_proxy_listen() {

@@ -442,6 +442,7 @@ pub fn is_blocked_target(
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod review;
     use crate::config::RateLimitConfig;
 
     fn default_security() -> SecurityConfig {

@@ -351,6 +351,8 @@ fn strip_scheme(target: &str) -> Option<(Scheme, &str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod review;
+    mod review_destination;
     use std::net::Ipv4Addr;
 
     fn ip() -> IpAddr {

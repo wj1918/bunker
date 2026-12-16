@@ -1,0 +1,872 @@
+use super::*;
+
+// Tests for the connection admission and lifecycle review fixes: the
+// per-client connection cap and its interplay with the global cap and the
+// rate limiter, slot release, poisoned locks, the allowlist drop log, the
+// shared connect deadline and the tunnel idle limit as `proxy_forward`
+// passes it on.
+
+/// What an admission decision amounts to, for compact assertions.
+fn outcome(decision: &AdmitDecision) -> &'static str {
+    match decision {
+        AdmitDecision::Allowed(_) => "allowed",
+        AdmitDecision::SilentDrop => "dropped",
+        AdmitDecision::Reject(bytes) if *bytes == RESP_429_CLIENT_CONNS => "per-client cap",
+        AdmitDecision::Reject(bytes) if *bytes == crate::helpers::ACCEPT_CAPACITY_RESP => {
+            "global cap"
+        }
+        AdmitDecision::Reject(bytes) if *bytes == crate::helpers::ACCEPT_RATELIMIT_RESP => {
+            "rate limit"
+        }
+        AdmitDecision::Reject(_) => "other refusal",
+    }
+}
+
+fn caps(max_connections: usize, per_client: usize) -> EngineConfig {
+    EngineConfig {
+        max_connections,
+        max_connections_per_client: per_client,
+        ..forward_test_engine_config()
+    }
+}
+
+fn ip(s: &str) -> IpAddr {
+    s.parse().unwrap()
+}
+
+/// Connections the per-client table counts for `client`.
+fn held_by(adm: &Admission, client: &str) -> usize {
+    adm.per_client
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&ip(client))
+        .copied()
+        .unwrap_or(0)
+}
+
+fn table_is_empty(adm: &Admission) -> bool {
+    adm.per_client
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .is_empty()
+}
+
+fn allowed(decision: AdmitDecision) -> ConnGuard {
+    match decision {
+        AdmitDecision::Allowed(guard) => guard,
+        other => panic!(
+            "expected the connection to be admitted, got {}",
+            outcome(&other)
+        ),
+    }
+}
+
+#[test]
+fn per_client_cap_admits_exactly_the_limit_and_refuses_the_next() {
+    let cfg = caps(0, 2);
+    let adm = Admission::new(cfg.rate_limit.clone());
+    let a = ip("203.0.113.1");
+    let first = allowed(admit(&cfg, &adm, a));
+    let second = allowed(admit(&cfg, &adm, a));
+    assert_eq!(held_by(&adm, "203.0.113.1"), 2);
+    for _ in 0..3 {
+        assert_eq!(outcome(&admit(&cfg, &adm, a)), "per-client cap");
+    }
+    // The refusals took nothing, in total or for the client.
+    assert_eq!(adm.open(), 2);
+    assert_eq!(held_by(&adm, "203.0.113.1"), 2);
+    drop(first);
+    assert_eq!(held_by(&adm, "203.0.113.1"), 1);
+    let third = allowed(admit(&cfg, &adm, a));
+    drop((second, third));
+    assert_eq!(adm.open(), 0);
+    assert!(table_is_empty(&adm));
+}
+
+#[test]
+fn per_client_cap_of_zero_means_unlimited() {
+    let cfg = caps(0, 0);
+    let adm = Admission::new(RateLimitConfig {
+        enabled: false,
+        ..RateLimitConfig::default()
+    });
+    let a = ip("203.0.113.2");
+    let guards: Vec<_> = (0..500).map(|_| allowed(admit(&cfg, &adm, a))).collect();
+    assert_eq!(adm.open(), 500);
+    assert_eq!(held_by(&adm, "203.0.113.2"), 500);
+    drop(guards);
+    assert_eq!(adm.open(), 0);
+    assert!(
+        table_is_empty(&adm),
+        "an unlimited client must not stay in the table"
+    );
+}
+
+#[test]
+fn global_cap_of_zero_means_unlimited_but_connections_are_still_counted() {
+    let cfg = caps(0, 0);
+    let adm = Admission::new(RateLimitConfig {
+        enabled: false,
+        ..RateLimitConfig::default()
+    });
+    let guards: Vec<_> = (0..300u32)
+        .map(|i| {
+            allowed(admit(
+                &cfg,
+                &adm,
+                IpAddr::from((0xcb00_7100u32 + i).to_be_bytes()),
+            ))
+        })
+        .collect();
+    assert_eq!(adm.open(), 300);
+    drop(guards);
+    assert_eq!(adm.open(), 0);
+    assert!(table_is_empty(&adm));
+}
+
+/// The global cap is checked first: a full proxy answers 503 even to a
+/// client that is also at its own cap, and a refusal at the global cap
+/// adds nothing to the per-client table.
+#[test]
+fn global_cap_is_checked_before_the_per_client_cap() {
+    let cfg = caps(2, 1);
+    let adm = Admission::new(cfg.rate_limit.clone());
+    let a = ip("203.0.113.10");
+    let _a = allowed(admit(&cfg, &adm, a));
+    let b = allowed(admit(&cfg, &adm, ip("203.0.113.11")));
+    assert_eq!(
+        outcome(&admit(&cfg, &adm, ip("203.0.113.12"))),
+        "global cap"
+    );
+    assert_eq!(held_by(&adm, "203.0.113.12"), 0);
+    assert_eq!(outcome(&admit(&cfg, &adm, a)), "global cap");
+    assert_eq!(adm.open(), 2);
+    // With room again in total, the client's own cap is what stops it.
+    drop(b);
+    assert_eq!(outcome(&admit(&cfg, &adm, a)), "per-client cap");
+    assert_eq!(adm.open(), 1);
+    // ... and anyone else gets in.
+    let _c = allowed(admit(&cfg, &adm, ip("203.0.113.12")));
+    assert_eq!(adm.open(), 2);
+}
+
+/// A per-client cap above the global one never lets a client past the
+/// global cap.
+#[test]
+fn per_client_cap_above_the_global_cap_is_bounded_by_it() {
+    let cfg = caps(3, 10);
+    let adm = Admission::new(cfg.rate_limit.clone());
+    let a = ip("203.0.113.13");
+    let _held: Vec<_> = (0..3).map(|_| allowed(admit(&cfg, &adm, a))).collect();
+    assert_eq!(outcome(&admit(&cfg, &adm, a)), "global cap");
+    assert_eq!(held_by(&adm, "203.0.113.13"), 3);
+}
+
+#[test]
+fn separate_clients_have_independent_caps() {
+    let cfg = caps(0, 1);
+    let adm = Admission::new(cfg.rate_limit.clone());
+    let a = allowed(admit(&cfg, &adm, ip("198.51.100.1")));
+    let _b = allowed(admit(&cfg, &adm, ip("198.51.100.2")));
+    let _v6 = allowed(admit(&cfg, &adm, ip("2001:db8::1")));
+    assert_eq!(
+        outcome(&admit(&cfg, &adm, ip("198.51.100.1"))),
+        "per-client cap"
+    );
+    assert_eq!(
+        outcome(&admit(&cfg, &adm, ip("198.51.100.2"))),
+        "per-client cap"
+    );
+    // Freeing one client's slot frees only that client.
+    drop(a);
+    assert_eq!(held_by(&adm, "198.51.100.1"), 0);
+    assert_eq!(held_by(&adm, "198.51.100.2"), 1);
+    assert_eq!(
+        outcome(&admit(&cfg, &adm, ip("198.51.100.2"))),
+        "per-client cap"
+    );
+    let _a = allowed(admit(&cfg, &adm, ip("198.51.100.1")));
+}
+
+/// An IPv4 client reaching a dual-stack listener appears as `::ffff:a.b.c.d`;
+/// both spellings share one count, and its slots are released under the
+/// IPv4 key whichever spelling took them.
+#[test]
+fn ipv4_mapped_clients_share_the_ipv4_count_and_release_it() {
+    let cfg = caps(0, 2);
+    let adm = Admission::new(cfg.rate_limit.clone());
+    let mapped = ip("::ffff:192.0.2.77");
+    let plain = ip("192.0.2.77");
+    let g1 = allowed(admit(&cfg, &adm, mapped));
+    let g2 = allowed(admit(&cfg, &adm, mapped));
+    assert_eq!(held_by(&adm, "192.0.2.77"), 2);
+    assert_eq!(held_by(&adm, "::ffff:192.0.2.77"), 0);
+    assert_eq!(outcome(&admit(&cfg, &adm, plain)), "per-client cap");
+    drop(g1);
+    let g3 = allowed(admit(&cfg, &adm, plain));
+    assert_eq!(outcome(&admit(&cfg, &adm, mapped)), "per-client cap");
+    drop((g2, g3));
+    assert!(table_is_empty(&adm));
+    assert_eq!(adm.open(), 0);
+}
+
+/// A connection refused by the rate limiter gives back both the global and
+/// the per-client slot it had reserved.
+#[test]
+fn rate_limited_connection_gives_back_both_slots() {
+    let cfg = caps(5, 2);
+    let adm = Admission::new(RateLimitConfig {
+        enabled: true,
+        max_requests: 1,
+        window_seconds: 3600,
+        ..RateLimitConfig::default()
+    });
+    let a = ip("203.0.113.20");
+    let first = allowed(admit(&cfg, &adm, a));
+    for _ in 0..4 {
+        assert_eq!(outcome(&admit(&cfg, &adm, a)), "rate limit");
+    }
+    assert_eq!(adm.open(), 1);
+    assert_eq!(held_by(&adm, "203.0.113.20"), 1);
+    drop(first);
+    assert_eq!(outcome(&admit(&cfg, &adm, a)), "rate limit");
+    assert_eq!(adm.open(), 0);
+    assert!(table_is_empty(&adm));
+}
+
+/// The per-client cap is checked before the rate limiter, so refusals at
+/// the cap do not use up the client's rate-limit allowance.
+#[test]
+fn per_client_refusals_do_not_spend_the_rate_limit_allowance() {
+    let cfg = caps(0, 1);
+    let adm = Admission::new(RateLimitConfig {
+        enabled: true,
+        max_requests: 2,
+        window_seconds: 3600,
+        ..RateLimitConfig::default()
+    });
+    let a = ip("203.0.113.21");
+    let first = allowed(admit(&cfg, &adm, a));
+    for _ in 0..10 {
+        assert_eq!(outcome(&admit(&cfg, &adm, a)), "per-client cap");
+    }
+    drop(first);
+    let second = allowed(admit(&cfg, &adm, a));
+    drop(second);
+    assert_eq!(outcome(&admit(&cfg, &adm, a)), "rate limit");
+}
+
+/// A connection task that panics still gives its slots back (the guard is
+/// dropped while unwinding), so a panicking request cannot leak capacity.
+#[test]
+fn slots_are_released_when_the_connection_task_panics() {
+    let cfg = caps(2, 1);
+    let adm = Admission::new(cfg.rate_limit.clone());
+    let a = ip("203.0.113.30");
+    for _ in 0..5 {
+        let guard = allowed(admit(&cfg, &adm, a));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _g = guard;
+            panic!("the connection task failed");
+        }));
+        assert!(result.is_err());
+        assert_eq!(adm.open(), 0);
+        assert!(table_is_empty(&adm));
+    }
+}
+
+/// A panic while the per-client table is locked poisons it; admission and
+/// release go on working with the counts intact.
+#[test]
+fn admission_and_release_survive_a_poisoned_per_client_lock() {
+    let cfg = caps(10, 2);
+    let adm = Admission::new(cfg.rate_limit.clone());
+    let a = ip("203.0.113.31");
+    let held = allowed(admit(&cfg, &adm, a));
+    let poisoner = Arc::clone(&adm);
+    let _ = std::thread::spawn(move || {
+        let _table = poisoner.per_client.lock().unwrap();
+        panic!("poison the per-client table");
+    })
+    .join();
+    assert!(adm.per_client.is_poisoned());
+    let second = allowed(admit(&cfg, &adm, a));
+    assert_eq!(outcome(&admit(&cfg, &adm, a)), "per-client cap");
+    assert_eq!(held_by(&adm, "203.0.113.31"), 2);
+    drop((held, second));
+    assert_eq!(adm.open(), 0);
+    assert!(table_is_empty(&adm));
+}
+
+/// The poisoned limiter keeps its state: a client over its rate is still
+/// refused after the lock was poisoned.
+#[test]
+fn a_poisoned_rate_limiter_still_enforces_its_limit() {
+    let cfg = caps(0, 0);
+    let adm = Admission::new(RateLimitConfig {
+        enabled: true,
+        max_requests: 1,
+        window_seconds: 3600,
+        ..RateLimitConfig::default()
+    });
+    let a = ip("203.0.113.32");
+    drop(allowed(admit(&cfg, &adm, a)));
+    let poisoner = Arc::clone(&adm);
+    let _ = std::thread::spawn(move || {
+        let _limiter = poisoner.limiter.lock().unwrap();
+        panic!("poison the limiter");
+    })
+    .join();
+    assert!(adm.limiter.is_poisoned());
+    assert_eq!(outcome(&admit(&cfg, &adm, a)), "rate limit");
+    // Another client is unaffected.
+    drop(allowed(admit(&cfg, &adm, ip("203.0.113.33"))));
+    assert_eq!(adm.open(), 0);
+}
+
+/// Many workers admitting one client at once never let it past its cap.
+#[test]
+fn concurrent_admissions_never_exceed_the_per_client_cap() {
+    let cfg = Arc::new(caps(1000, 10));
+    let adm = Admission::new(RateLimitConfig {
+        enabled: false,
+        ..RateLimitConfig::default()
+    });
+    let barrier = Arc::new(std::sync::Barrier::new(8));
+    let workers: Vec<_> = (0..8)
+        .map(|_| {
+            let (cfg, adm, barrier) = (Arc::clone(&cfg), Arc::clone(&adm), Arc::clone(&barrier));
+            std::thread::spawn(move || {
+                barrier.wait();
+                (0..50)
+                    .filter_map(|_| match admit(&cfg, &adm, ip("203.0.113.40")) {
+                        AdmitDecision::Allowed(guard) => Some(guard),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            })
+        })
+        .collect();
+    let guards: Vec<ConnGuard> = workers
+        .into_iter()
+        .flat_map(|w| w.join().unwrap())
+        .collect();
+    assert_eq!(guards.len(), 10);
+    assert_eq!(adm.open(), 10);
+    assert_eq!(held_by(&adm, "203.0.113.40"), 10);
+    drop(guards);
+    assert_eq!(adm.open(), 0);
+    assert!(table_is_empty(&adm));
+}
+
+/// Many workers admitting different clients at once never pass the global
+/// cap, and a refusal at it leaves no per-client entry behind.
+#[test]
+fn concurrent_admissions_never_exceed_the_global_cap() {
+    let cfg = Arc::new(caps(20, 5));
+    let adm = Admission::new(RateLimitConfig {
+        enabled: false,
+        ..RateLimitConfig::default()
+    });
+    let barrier = Arc::new(std::sync::Barrier::new(8));
+    let workers: Vec<_> = (0..8u32)
+        .map(|t| {
+            let (cfg, adm, barrier) = (Arc::clone(&cfg), Arc::clone(&adm), Arc::clone(&barrier));
+            std::thread::spawn(move || {
+                barrier.wait();
+                (0..40u32)
+                    .filter_map(|i| {
+                        let peer = IpAddr::from((0xc633_6400u32 + t * 64 + i).to_be_bytes());
+                        match admit(&cfg, &adm, peer) {
+                            AdmitDecision::Allowed(guard) => Some(guard),
+                            _ => None,
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            })
+        })
+        .collect();
+    let guards: Vec<ConnGuard> = workers
+        .into_iter()
+        .flat_map(|w| w.join().unwrap())
+        .collect();
+    assert_eq!(guards.len(), 20);
+    assert_eq!(adm.open(), 20);
+    assert_eq!(
+        adm.per_client.lock().unwrap().values().sum::<usize>(),
+        20,
+        "only admitted connections are in the per-client table"
+    );
+    drop(guards);
+    assert_eq!(adm.open(), 0);
+    assert!(table_is_empty(&adm));
+}
+
+/// A client outside the allowlist takes no slot, and its drops between two
+/// log lines are counted for the next one.
+#[test]
+fn allowlist_drops_take_no_slot_and_are_counted_for_the_next_line() {
+    let cfg = EngineConfig {
+        security: Arc::new(SecurityConfig {
+            allowed_source_ips: vec!["10.0.0.0/8".into()],
+            ..SecurityConfig::default()
+        }),
+        ..caps(1, 1)
+    };
+    let adm = Admission::new(cfg.rate_limit.clone());
+    let outsider = ip("203.0.113.50");
+    let t0 = std::time::Instant::now();
+    for s in 0..4 {
+        let decision = admit_at(&cfg, &adm, outsider, t0 + Duration::from_secs(s));
+        assert_eq!(outcome(&decision), "dropped");
+    }
+    assert_eq!(adm.open(), 0);
+    assert!(table_is_empty(&adm));
+    // The first drop was logged, the other three were counted.
+    assert_eq!(
+        adm.dropped.should_log(outsider, t0 + DROP_LOG_INTERVAL),
+        Some(3)
+    );
+    // The single slot is still free for an allowed client.
+    let _inside = allowed(admit_at(&cfg, &adm, ip("10.1.2.3"), t0));
+}
+
+/// An allowlisted IPv4 client arriving as an IPv4-mapped IPv6 address is
+/// let in, and counted with its IPv4 address.
+#[test]
+fn allowlisted_client_arriving_as_mapped_ipv6_is_admitted_and_counted_as_ipv4() {
+    let cfg = EngineConfig {
+        security: Arc::new(SecurityConfig {
+            allowed_source_ips: vec!["10.0.0.0/8".into()],
+            ..SecurityConfig::default()
+        }),
+        ..caps(0, 1)
+    };
+    let adm = Admission::new(cfg.rate_limit.clone());
+    let _g = allowed(admit(&cfg, &adm, ip("::ffff:10.9.8.7")));
+    assert_eq!(held_by(&adm, "10.9.8.7"), 1);
+    assert_eq!(
+        outcome(&admit(&cfg, &adm, ip("10.9.8.7"))),
+        "per-client cap"
+    );
+    // A mapped address outside the allowlist is still dropped.
+    assert_eq!(
+        outcome(&admit(&cfg, &adm, ip("::ffff:203.0.113.9"))),
+        "dropped"
+    );
+}
+
+/// Refusal log lines are throttled per client, with the mapped and plain
+/// spellings of one IPv4 client sharing an allowance.
+#[test]
+fn refusal_log_treats_mapped_and_plain_ipv4_as_one_client() {
+    let cfg = caps(0, 1);
+    let adm = Admission::new(cfg.rate_limit.clone());
+    let plain = ip("198.51.100.60");
+    let mapped = ip("::ffff:198.51.100.60");
+    let t0 = std::time::Instant::now();
+    let at = |s| t0 + Duration::from_secs(s);
+    let _held = allowed(admit_at(&cfg, &adm, plain, at(0)));
+    // First refusal (mapped) is logged, the next ones (either spelling)
+    // are counted against the same client.
+    assert_eq!(
+        outcome(&admit_at(&cfg, &adm, mapped, at(1))),
+        "per-client cap"
+    );
+    assert_eq!(
+        outcome(&admit_at(&cfg, &adm, plain, at(2))),
+        "per-client cap"
+    );
+    assert_eq!(
+        outcome(&admit_at(&cfg, &adm, mapped, at(3))),
+        "per-client cap"
+    );
+    let kind = "max_connections_per_client";
+    assert_eq!(adm.refusal_to_log(kind, plain, at(30)), None);
+    assert_eq!(adm.refusal_to_log(kind, plain, at(61)), Some(3));
+}
+
+/// Refusals at the global cap and at the per-client cap are throttled as
+/// separate kinds of line: one does not silence the other.
+#[test]
+fn refusal_kinds_are_throttled_separately() {
+    let cfg = caps(2, 1);
+    let adm = Admission::new(cfg.rate_limit.clone());
+    let a = ip("198.51.100.70");
+    let t0 = std::time::Instant::now();
+    let at = |s| t0 + Duration::from_secs(s);
+    let _a = allowed(admit_at(&cfg, &adm, a, at(0)));
+    let b = allowed(admit_at(&cfg, &adm, ip("198.51.100.71"), at(0)));
+    assert_eq!(outcome(&admit_at(&cfg, &adm, a, at(1))), "global cap");
+    drop(b);
+    assert_eq!(outcome(&admit_at(&cfg, &adm, a, at(2))), "per-client cap");
+    // Each kind wrote its own first line: nothing was left out of either.
+    assert_eq!(adm.refusal_to_log("max_connections", a, at(61)), Some(0));
+    assert_eq!(
+        adm.refusal_to_log("max_connections_per_client", a, at(62)),
+        Some(0)
+    );
+}
+
+/// The per-client cap is keyed by the exact address. An IPv6 client
+/// normally owns a whole /64 and can pick a fresh address per connection,
+/// so (unlike the rate limiter, which groups IPv6 clients by /64 when
+/// `ipv6_subnet_rate_limit` is on) the cap does not stop one IPv6 client
+/// from taking every slot.
+#[test]
+#[ignore = "BUG: max_connections_per_client keys IPv6 clients by full address, so rotating addresses in one /64 bypasses the cap"]
+fn one_ipv6_client_cannot_take_every_slot_by_rotating_addresses() {
+    let cfg = caps(10, 2);
+    let adm = Admission::new(cfg.rate_limit.clone());
+    let mut held = Vec::new();
+    for i in 1..=10u16 {
+        let peer = IpAddr::from(std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 1, 0, 0, 0, i));
+        if let AdmitDecision::Allowed(guard) = admit(&cfg, &adm, peer) {
+            held.push(guard);
+        }
+    }
+    assert_eq!(held.len(), 2, "one /64 got {} of 10 slots", held.len());
+}
+
+// ---- DropLog boundaries and growth ----
+
+#[test]
+fn drop_log_interval_boundary_is_exact() {
+    let log = DropLog::default();
+    let a = ip("203.0.113.80");
+    let t0 = std::time::Instant::now();
+    assert_eq!(log.should_log(a, t0), Some(0));
+    let just_before = t0 + DROP_LOG_INTERVAL - Duration::from_nanos(1);
+    assert_eq!(log.should_log(a, just_before), None);
+    assert_eq!(log.should_log(a, t0 + DROP_LOG_INTERVAL), Some(1));
+    // The next interval is counted from that line, not from the first.
+    assert_eq!(
+        log.should_log(a, t0 + DROP_LOG_INTERVAL + Duration::from_secs(59)),
+        None
+    );
+    assert_eq!(log.should_log(a, t0 + DROP_LOG_INTERVAL * 2), Some(1));
+}
+
+#[test]
+fn drop_log_cleanup_keeps_recent_addresses_and_forgets_quiet_ones() {
+    let log = DropLog::default();
+    let a = ip("203.0.113.81");
+    let b = ip("203.0.113.82");
+    let t0 = std::time::Instant::now();
+    assert_eq!(log.should_log(a, t0), Some(0));
+    assert_eq!(log.should_log(b, t0 + Duration::from_secs(30)), Some(0));
+    log.cleanup(t0 + DROP_LOG_INTERVAL - Duration::from_nanos(1));
+    assert_eq!(log.seen.lock().unwrap().len(), 2);
+    log.cleanup(t0 + DROP_LOG_INTERVAL);
+    assert_eq!(log.seen.lock().unwrap().len(), 1);
+    // A forgotten address is logged afresh, its old count gone.
+    assert_eq!(log.should_log(a, t0 + DROP_LOG_INTERVAL), Some(0));
+    // A `now` before the last line (clock skew) neither panics nor logs.
+    assert_eq!(log.should_log(b, t0), None);
+}
+
+/// A flood from more addresses than the table holds stays bounded: new
+/// addresses are not logged while it is full of recent ones, known ones are
+/// still counted, and room is made once the old ones are an interval old.
+#[test]
+fn drop_log_table_is_bounded_and_recovers_after_an_interval() {
+    let log = DropLog::default();
+    let t0 = std::time::Instant::now();
+    let addr = |i: u32| IpAddr::from((0x0a00_0000u32 + i).to_be_bytes());
+    for i in 0..DROP_LOG_MAX_ADDRESSES as u32 {
+        assert_eq!(log.should_log(addr(i), t0), Some(0));
+    }
+    let late = t0 + Duration::from_secs(1);
+    for i in 0..100 {
+        let fresh = addr(DROP_LOG_MAX_ADDRESSES as u32 + i);
+        assert_eq!(log.should_log(fresh, late), None);
+    }
+    assert_eq!(log.seen.lock().unwrap().len(), DROP_LOG_MAX_ADDRESSES);
+    // A known address is still counted while the table is full.
+    assert_eq!(log.should_log(addr(0), late), None);
+    assert_eq!(log.should_log(addr(0), t0 + DROP_LOG_INTERVAL), Some(1));
+    // An interval on, the quiet ones make room for a new address.
+    let next = t0 + DROP_LOG_INTERVAL;
+    assert_eq!(
+        log.should_log(addr(DROP_LOG_MAX_ADDRESSES as u32 + 1000), next),
+        Some(0)
+    );
+    assert!(log.seen.lock().unwrap().len() <= 2);
+}
+
+// ---- tunnel idle limit ----
+
+#[test]
+fn tunnel_idle_left_counts_down_from_the_last_activity() {
+    let idle = Duration::from_secs(30);
+    let now = std::time::Instant::now();
+    let left = tunnel_idle_left(now, idle).expect("just active");
+    assert!(
+        left <= idle && left > idle - Duration::from_secs(5),
+        "{left:?}"
+    );
+    if let Some(long_ago) = now.checked_sub(Duration::from_secs(31)) {
+        assert_eq!(tunnel_idle_left(long_ago, idle), None);
+    }
+    if let Some(exactly) = now.checked_sub(idle) {
+        // Exactly the limit (or a little past it by now): no time is left.
+        assert_eq!(tunnel_idle_left(exactly, idle), None);
+    }
+    assert_eq!(tunnel_idle_left(now, Duration::ZERO), None);
+}
+
+thread_local! {
+    /// The idle limit each `RecordTunnel::tunnel` call was given.
+    static TUNNEL_IDLE: RefCell<Vec<Option<Duration>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Connects to an empty scripted upstream and records the tunnel's limit.
+struct RecordTunnel;
+impl Connect for RecordTunnel {
+    type Conn = SharedConn;
+    async fn connect(&self, _: SocketAddr) -> std::io::Result<SharedConn> {
+        Ok(SharedConn::new(vec![]))
+    }
+    async fn tunnel(_: SharedConn, _: SharedConn, idle: Option<Duration>) {
+        TUNNEL_IDLE.with(|t| t.borrow_mut().push(idle));
+    }
+}
+
+fn run_connect_with_tunnel_idle(tunnel_idle_timeout: Duration) -> (String, Option<Duration>) {
+    TUNNEL_IDLE.with(|t| t.borrow_mut().clear());
+    let client = SharedConn::new(vec![
+        b"CONNECT 93.184.216.34:443 HTTP/1.1\r\nHost: 93.184.216.34:443\r\n\r\n",
+    ]);
+    let cfg = Arc::new(EngineConfig {
+        tunnel_idle_timeout,
+        ..forward_test_engine_config()
+    });
+    let pool = new_pool(4, 16, Duration::ZERO, Duration::ZERO);
+    block_on(proxy_forward(
+        client.clone(),
+        RecordTunnel,
+        cfg,
+        ip("10.0.0.7"),
+        pool,
+    ));
+    let recorded = TUNNEL_IDLE.with(|t| t.borrow().clone());
+    assert_eq!(recorded.len(), 1, "exactly one tunnel");
+    (client.written(), recorded[0])
+}
+
+/// `tunnel_idle_timeout_seconds: 0` means "never": the tunnel gets no
+/// limit; any other value is passed on unchanged.
+#[test]
+fn proxy_forward_passes_the_tunnel_idle_limit_only_when_set() {
+    let (written, idle) = run_connect_with_tunnel_idle(Duration::ZERO);
+    assert!(written.starts_with("HTTP/1.1 200"), "{written}");
+    assert_eq!(idle, None);
+    let (_, idle) = run_connect_with_tunnel_idle(Duration::from_secs(90));
+    assert_eq!(idle, Some(Duration::from_secs(90)));
+}
+
+// ---- connect_first_reachable: one deadline for all addresses ----
+
+thread_local! {
+    /// Each limit `SliceConn::timeout` was given, and when.
+    static SLICES: RefCell<Vec<(std::time::Instant, Duration)>> = const { RefCell::new(Vec::new()) };
+}
+
+fn slices() -> Vec<(std::time::Instant, Duration)> {
+    SLICES.with(|s| s.borrow().clone())
+}
+
+/// A connection whose `timeout` records the limit it was given. An attempt
+/// that does not finish at once is taken to hang: it uses up its whole
+/// limit (in real time) and times out.
+struct SliceConn;
+impl ProxyIo for SliceConn {
+    async fn read_append(&mut self, _: &mut BytesMut) -> std::io::Result<usize> {
+        Ok(0)
+    }
+    async fn write_all(&mut self, _: &[u8]) -> std::io::Result<()> {
+        Ok(())
+    }
+    async fn timeout<F: std::future::Future>(dur: Duration, fut: F) -> Option<F::Output> {
+        SLICES.with(|s| s.borrow_mut().push((std::time::Instant::now(), dur)));
+        let mut fut = std::pin::pin!(fut);
+        let done = std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(match fut.as_mut().poll(cx) {
+                std::task::Poll::Ready(out) => Some(out),
+                std::task::Poll::Pending => None,
+            })
+        })
+        .await;
+        if done.is_none() {
+            std::thread::sleep(dur);
+        }
+        done
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Attempt {
+    /// Never completes.
+    Hang,
+    /// Refused at once.
+    Fail,
+    /// Blocks the thread this long, then fails (time spent outside the
+    /// timeout's control).
+    SlowFail(Duration),
+    Connect,
+}
+
+/// Plays one scripted outcome per connection attempt.
+struct Plan {
+    attempts: RefCell<std::collections::VecDeque<Attempt>>,
+    made: std::cell::Cell<usize>,
+    budget: Option<Duration>,
+}
+impl Plan {
+    fn new(budget: Option<Duration>, attempts: &[Attempt]) -> Self {
+        SLICES.with(|s| s.borrow_mut().clear());
+        Plan {
+            attempts: RefCell::new(attempts.iter().copied().collect()),
+            made: std::cell::Cell::new(0),
+            budget,
+        }
+    }
+}
+impl Connect for Plan {
+    type Conn = SliceConn;
+    async fn connect(&self, _: SocketAddr) -> std::io::Result<SliceConn> {
+        self.made.set(self.made.get() + 1);
+        let next = self.attempts.borrow_mut().pop_front();
+        match next.expect("more attempts than scripted") {
+            Attempt::Hang => std::future::pending().await,
+            Attempt::Fail => Err(std::io::ErrorKind::ConnectionRefused.into()),
+            Attempt::SlowFail(d) => {
+                std::thread::sleep(d);
+                Err(std::io::ErrorKind::TimedOut.into())
+            }
+            Attempt::Connect => Ok(SliceConn),
+        }
+    }
+    fn connect_timeout(&self) -> Option<Duration> {
+        self.budget
+    }
+    async fn tunnel(_: SliceConn, _: SliceConn, _: Option<Duration>) {}
+}
+
+fn addrs(n: u8) -> Vec<SocketAddr> {
+    (1..=n)
+        .map(|i| SocketAddr::from(([93, 184, 216, i], 443)))
+        .collect()
+}
+
+/// Slack for scheduling and timer granularity on a busy CI machine.
+const SLACK: Duration = Duration::from_millis(40);
+
+/// A first address that hangs gets half the budget, leaving the rest for
+/// the next one, which connects.
+#[test]
+fn a_hanging_first_address_leaves_time_for_a_working_one() {
+    let budget = Duration::from_millis(200);
+    let plan = Plan::new(Some(budget), &[Attempt::Hang, Attempt::Connect]);
+    let started = std::time::Instant::now();
+    assert!(block_on(connect_first_reachable(&plan, addrs(2))).is_ok());
+    let took = started.elapsed();
+    assert_eq!(plan.made.get(), 2);
+    let s = slices();
+    assert_eq!(s.len(), 2);
+    assert!(s[0].1 <= budget / 2 && s[0].1 + SLACK > budget / 2, "{s:?}");
+    // The last address tried gets everything that is left.
+    assert!(s[1].1 <= budget - s[0].1, "{s:?}");
+    assert!(took < budget + SLACK, "{took:?}");
+}
+
+/// Every attempt's limit ends by one deadline shared by all of them: three
+/// hanging addresses take the budget once, not three times.
+#[test]
+fn every_attempt_ends_by_the_shared_deadline() {
+    let budget = Duration::from_millis(120);
+    let plan = Plan::new(Some(budget), &[Attempt::Hang; 3]);
+    let started = std::time::Instant::now();
+    assert!(block_on(connect_first_reachable(&plan, addrs(5))).is_err());
+    let took = started.elapsed();
+    assert_eq!(plan.made.get(), 3);
+    let s = slices();
+    assert_eq!(s.len(), 3);
+    let deadline = started + budget;
+    for (at, slice) in &s {
+        assert!(*at + *slice <= deadline + Duration::from_millis(1), "{s:?}");
+    }
+    assert!(s[0].1 <= budget / 2, "{s:?}");
+    assert!(s[1].1 <= s[0].1, "{s:?}");
+    let total: Duration = s.iter().map(|(_, d)| *d).sum();
+    assert!(total <= budget, "{s:?}");
+    assert!(took >= budget - SLACK, "{took:?}");
+    assert!(took < budget * 2, "{took:?}");
+}
+
+/// A single address gets the whole budget.
+#[test]
+fn a_single_address_gets_the_whole_budget() {
+    let budget = Duration::from_millis(60);
+    let plan = Plan::new(Some(budget), &[Attempt::Hang]);
+    assert!(block_on(connect_first_reachable(&plan, addrs(1))).is_err());
+    let s = slices();
+    assert_eq!(s.len(), 1);
+    assert!(s[0].1 <= budget && s[0].1 + SLACK > budget, "{s:?}");
+}
+
+/// Once the budget is spent no further address is tried, even if one would
+/// have connected.
+#[test]
+fn no_attempt_starts_once_the_budget_is_spent() {
+    let budget = Duration::from_millis(30);
+    let plan = Plan::new(
+        Some(budget),
+        &[
+            Attempt::SlowFail(budget + Duration::from_millis(20)),
+            Attempt::Connect,
+        ],
+    );
+    assert!(block_on(connect_first_reachable(&plan, addrs(3))).is_err());
+    assert_eq!(plan.made.get(), 1);
+}
+
+/// Addresses that refuse at once are all tried without waiting for the
+/// timeout, and the error comes back at once.
+#[test]
+fn fast_failures_do_not_wait_for_the_timeout() {
+    let plan = Plan::new(Some(Duration::from_secs(60)), &[Attempt::Fail; 3]);
+    let started = std::time::Instant::now();
+    assert!(block_on(connect_first_reachable(&plan, addrs(3))).is_err());
+    assert_eq!(plan.made.get(), 3);
+    assert!(started.elapsed() < Duration::from_secs(5));
+    // Fast failures do not shorten the later attempts' share much: the
+    // last one still gets (nearly) all of the budget.
+    let s = slices();
+    assert!(s[2].1 > Duration::from_secs(55), "{s:?}");
+}
+
+/// Without a connect timeout, attempts are awaited as they are (no limit
+/// is applied to any of them).
+#[test]
+fn without_a_connect_timeout_no_limit_is_applied() {
+    let plan = Plan::new(None, &[Attempt::Fail, Attempt::Fail, Attempt::Connect]);
+    assert!(block_on(connect_first_reachable(&plan, addrs(3))).is_ok());
+    assert_eq!(plan.made.get(), 3);
+    assert!(slices().is_empty());
+}
+
+#[test]
+fn an_empty_address_list_fails_without_an_attempt() {
+    let plan = Plan::new(Some(Duration::from_secs(1)), &[]);
+    assert!(block_on(connect_first_reachable(&plan, Vec::new())).is_err());
+    assert_eq!(plan.made.get(), 0);
+}
+
+/// The first address that connects is used; later ones are not touched.
+#[test]
+fn the_first_address_that_connects_is_used() {
+    let plan = Plan::new(Some(Duration::from_secs(1)), &[Attempt::Connect]);
+    assert!(block_on(connect_first_reachable(&plan, addrs(3))).is_ok());
+    assert_eq!(plan.made.get(), 1);
+}

@@ -2436,6 +2436,7 @@ mod tokio_backend {
     #[cfg(test)]
     mod tests {
         use super::*;
+        mod review_lifecycle;
         use crate::config::TcpKeepaliveConfig;
 
         /// Regression: the engine ignored `proxy.tcp_keepalive`, so a peer
@@ -3063,6 +3064,10 @@ pub fn run_forward(
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod review_admission;
+    mod review_destination;
+    mod review_request;
+    mod review_response;
 
     /// Read one whole request (never a partial body), as most of these tests
     /// want it: its bytes, with anything after it left in `acc`.

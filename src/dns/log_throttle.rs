@@ -109,6 +109,7 @@ impl LogThrottle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod review_throttle;
 
     /// Regression: entries with lines left out were kept forever, so
     /// clients refused once stayed until the table was full, and from then
