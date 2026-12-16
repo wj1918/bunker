@@ -2636,8 +2636,14 @@ app:
         // A DNS block without `listen` is loopback only.
         assert!(config_from("dns: {}\n").warnings().is_empty());
         let local =
-            config_from("proxy:\n  listen: \"127.0.0.1:8080\"\ndns:\n  listen: \"[::1]:53\"\n");
+            config_from("proxy:\n  listen: \"127.0.0.1:8080\"\ndns:\n  listen: \"127.0.0.1:53\"\n");
         assert!(local.warnings().is_empty());
+        // Loopback on two address families: not open (the one warning is
+        // that DNS is not on the proxy's address).
+        let local =
+            config_from("proxy:\n  listen: \"127.0.0.1:8080\"\ndns:\n  listen: \"[::1]:53\"\n");
+        let warnings = local.warnings();
+        assert!(warnings.iter().all(|w| !w.contains("open")), "{warnings:?}");
     }
 
     /// A /0 entry admits a whole address family, which used to pass without
