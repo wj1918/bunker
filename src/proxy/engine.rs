@@ -1055,7 +1055,7 @@ pub async fn proxy_forward<K: Connect>(
         // A request addressed to Bunker itself gets the welcome page instead
         // of being proxied (to Bunker again, or refused). CONNECT never does.
         if let Some((welcome, visit)) = cfg.welcome.as_ref().and_then(|w| {
-            let visit = welcome::classify_request(&req, &meta, || {
+            let visit = welcome::classify_request(&req, &meta, w.listen_port, || {
                 *local_addr.get_or_insert_with(|| client.local_addr())
             })?;
             Some((w, visit))
@@ -4103,7 +4103,10 @@ mod tests {
     #[test]
     fn local_address_is_read_once_per_connection() {
         let cfg = Arc::new(EngineConfig {
-            welcome: Some(welcome::WelcomeConfig { dns_port: None }),
+            welcome: Some(welcome::WelcomeConfig {
+                dns_port: None,
+                listen_port: None,
+            }),
             ..forward_test_engine_config()
         });
         let to_bunker: &[u8] =

@@ -237,9 +237,10 @@ impl Proxy {
             max_connections: 0,
             max_connections_per_client: 0,
             log_requests: false,
-            welcome: self
-                .welcome_page
-                .then_some(WelcomeConfig { dns_port: None }),
+            welcome: self.welcome_page.then_some(WelcomeConfig {
+                dns_port: None,
+                listen_port: Some(addr.port()),
+            }),
         });
         // The engine serves until the process exits; the thread is left running.
         std::thread::spawn(move || run_forward(addr, cfg, 2, Backend::Tokio));
