@@ -49,9 +49,25 @@ jobs:
       - name: Run tests
         run: cargo test --verbose --locked
 
+  # Every target (tests included), on each platform's own code: Windows-only
+  # modules are never compiled on Linux, and the io_uring backend only with
+  # its feature.
   clippy:
-    name: Clippy
-    runs-on: ubuntu-latest
+    name: Clippy (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux
+            os: ubuntu-latest
+            features: ""
+          - name: linux io_uring
+            os: ubuntu-latest
+            features: "--features engine-uring"
+          - name: windows
+            os: windows-latest
+            features: ""
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
@@ -62,7 +78,7 @@ jobs:
           components: clippy
 
       - name: Run clippy
-        run: cargo clippy -- -D warnings
+        run: cargo clippy --all-targets --locked ${{ matrix.features }} -- -D warnings
 
   fmt:
     name: Format
