@@ -478,8 +478,13 @@ pub fn json_string(s: &str) -> String {
 
 /// The PAC file: web traffic through Bunker; names and addresses on the
 /// local network go direct (Bunker refuses private addresses by default, and
-/// the LAN doesn't need it). Bunker's own address goes through the proxy, so
-/// the welcome page can tell a browser set up this way that it is.
+/// the LAN doesn't need it). Bunker's own address goes to the proxy, which
+/// answers it with the welcome page itself.
+///
+/// The private ranges are tested only on an address written as IPv4 digits:
+/// as name patterns, `10.*` also sent `10.example.com` direct, past Bunker.
+/// The test is text only, so the browser never looks a name up for it (as
+/// `isInNet` would).
 fn pac_file(addr: &Addresses) -> String {
     let own = json_string(&addr.ip.to_string());
     let proxy = json_string(&format!("PROXY {}", addr.host_port()));
@@ -487,15 +492,12 @@ fn pac_file(addr: &Addresses) -> String {
         "// Proxy auto-config from Bunker.\n\
          function FindProxyForURL(url, host) {{\n\
          \x20 if (host == {own}) return {proxy};\n\
+         \x20 var ip4 = /^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+$/.test(host);\n\
          \x20 if (isPlainHostName(host) ||\n\
          \x20     host == \"localhost\" ||\n\
          \x20     dnsDomainIs(host, \".local\") ||\n\
-         \x20     shExpMatch(host, \"127.*\") ||\n\
-         \x20     shExpMatch(host, \"10.*\") ||\n\
-         \x20     shExpMatch(host, \"192.168.*\") ||\n\
-         \x20     shExpMatch(host, \"169.254.*\") ||\n\
-         \x20     /^172\\.(1[6-9]|2[0-9]|3[01])\\./.test(host) ||\n\
-         \x20     host == \"::1\")\n\
+         \x20     host == \"::1\" ||\n\
+         \x20     (ip4 && /^(127|10)\\.|^192\\.168\\.|^169\\.254\\.|^172\\.(1[6-9]|2[0-9]|3[01])\\./.test(host)))\n\
          \x20   return \"DIRECT\";\n\
          \x20 return {proxy};\n\
          }}\n"
@@ -986,6 +988,12 @@ mod tests {
         assert!(pac.contains("function FindProxyForURL(url, host)"));
         assert!(pac.contains(r#"return "PROXY 192.0.2.5:18080";"#));
         assert!(pac.contains(r#"if (host == "192.0.2.5") return "PROXY 192.0.2.5:18080";"#));
+        // Private ranges go direct only as IPv4 digits, never as names.
+        assert!(!pac.contains("shExpMatch"), "{pac}");
+        assert!(
+            pac.contains(r"(ip4 && /^(127|10)\.|^192\.168\.|^169\.254\.|^172\.(1[6-9]|2[0-9]|3[01])\./.test(host))"),
+            "{pac}"
+        );
         let addr = Addresses::new("[2001:db8::5]:18080".parse().unwrap(), &c);
         assert!(pac_file(&addr).contains(r#""PROXY [2001:db8::5]:18080""#));
         let v = Visit {
