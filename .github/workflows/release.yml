@@ -41,6 +41,19 @@ jobs:
             exit 1
           fi
 
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      # Otherwise a v0.2.0 release could ship a binary whose --version says
+      # what Cargo.toml says, such as 0.1.7.
+      - name: Check the tag matches Cargo.toml
+        run: |
+          version=$(awk -F'"' '/^\[package\]/{p=1; next} /^\[/{p=0} p && /^version *=/{print $2; exit}' Cargo.toml)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match Cargo.toml version $version. Bump the version (Cargo.toml, Cargo.lock, README) first."
+            exit 1
+          fi
+          echo "Tag $GITHUB_REF_NAME matches Cargo.toml $version"
+
       - name: Fail if release already exists
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
