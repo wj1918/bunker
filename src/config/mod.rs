@@ -270,29 +270,13 @@ impl Config {
             crate::security::check_blocked_host_entry(entry)?;
         }
         if let Some(dns) = self.dns.as_ref().filter(|d| d.enabled) {
-            let dns_addr = dns
-                .listen
+            dns.listen
                 .parse::<std::net::SocketAddr>()
                 .map_err(|_| format!("dns.listen {:?} is not ip:port", dns.listen))?;
-            // Clients are given one address for both: the welcome page
-            // advises the proxy's address as the DNS server. A DNS server on
-            // another address (or 0.0.0.0 against a proxy on ::) would leave
-            // them set to an address where no DNS server answers.
-            if self.proxy.enabled {
-                let proxy_addr: std::net::SocketAddr =
-                    self.proxy.listen.parse().expect("checked above");
-                let ip = |a: std::net::SocketAddr| crate::security::normalize_ip(&a.ip());
-                if ip(dns_addr) != ip(proxy_addr) {
-                    return Err(format!(
-                        "dns.listen {} must use the same IP address as proxy.listen {} \
-                         (the port may differ): clients use one address for both. \
-                         Use dns.listen: \"{}\"",
-                        dns.listen,
-                        self.proxy.listen,
-                        std::net::SocketAddr::new(proxy_addr.ip(), dns_addr.port())
-                    ));
-                }
-            }
+            // A DNS server on another address than the proxy is allowed (0.1.7
+            // configs did that): `warnings` says so, and the welcome page then
+            // leaves the DNS setting out. `bunker init custom` still requires
+            // one address for both.
             for upstream in dns.get_upstreams() {
                 upstream.parse::<std::net::SocketAddr>().map_err(|_| {
                     format!(
@@ -365,8 +349,38 @@ impl Config {
     /// An empty `allowed_source_ips` means "anyone". Combined with a listener
     /// that is reachable from other machines, that is an open proxy, or an
     /// open DNS resolver (usable for traffic amplification).
+    /// The DNS server's address, when it is on and its clients can reach it
+    /// at the proxy's IP address: the address the welcome page gives
+    /// clients for both. `None` when DNS is off, or listens elsewhere.
+    pub fn dns_on_proxy_address(&self) -> Option<std::net::SocketAddr> {
+        let dns = self.dns.as_ref().filter(|d| d.enabled)?;
+        let dns: std::net::SocketAddr = dns.listen.parse().ok()?;
+        let proxy: std::net::SocketAddr = self.proxy.listen.parse().ok()?;
+        dns_reachable_at(proxy, dns).then_some(dns)
+    }
+
     pub fn warnings(&self) -> Vec<String> {
         let mut out = Vec::new();
+        if self.proxy.enabled {
+            if let (Some(dns), Ok(proxy)) = (
+                self.dns.as_ref().filter(|d| d.enabled),
+                self.proxy.listen.parse::<std::net::SocketAddr>(),
+            ) {
+                if let Ok(dns_addr) = dns.listen.parse::<std::net::SocketAddr>() {
+                    if !dns_reachable_at(proxy, dns_addr) {
+                        out.push(format!(
+                            "dns.listen {} is not on proxy.listen's IP address ({}): the \
+                             welcome page leaves the DNS setting out, because clients \
+                             reach the proxy where no DNS server answers. If the proxy's \
+                             clients should use Bunker's DNS, use dns.listen: \"{}\"",
+                            dns.listen,
+                            self.proxy.listen,
+                            std::net::SocketAddr::new(proxy.ip(), dns_addr.port())
+                        ));
+                    }
+                }
+            }
+        }
         if cfg!(not(any(target_os = "linux", target_os = "macos")))
             && self.proxy.tcp_keepalive.retries.is_some()
         {
@@ -1300,6 +1314,14 @@ pub fn load_config(
 }
 
 // ============== Unit Tests ==============
+
+/// Whether a DNS server listening on `dns` answers at the proxy's IP
+/// address: the same address, or a wildcard of the same family.
+fn dns_reachable_at(proxy: std::net::SocketAddr, dns: std::net::SocketAddr) -> bool {
+    let proxy_ip = crate::security::normalize_ip(&proxy.ip());
+    let dns_ip = crate::security::normalize_ip(&dns.ip());
+    proxy_ip == dns_ip || (dns_ip.is_unspecified() && dns_ip.is_ipv4() == proxy_ip.is_ipv4())
+}
 
 #[cfg(test)]
 mod tests {
@@ -2467,15 +2489,19 @@ app:
         }
     }
 
-    /// The welcome page advises the proxy's address as the DNS server, so
-    /// the DNS server must listen on that address (any port).
+    /// The welcome page advises the proxy's address as the DNS server. A DNS
+    /// server elsewhere is a warning, not an error.
     #[test]
-    fn dns_listens_on_the_proxys_ip_address() {
+    fn dns_on_the_proxys_ip_address() {
         let both = |proxy: &str, dns: &str| {
             config_from(&format!(
                 "proxy:\n  listen: \"{proxy}\"\ndns:\n  enabled: true\n  listen: \"{dns}\"\n"
             ))
-            .validate()
+        };
+        let warned = |c: &Config| {
+            c.warnings()
+                .iter()
+                .any(|w| w.contains("is not on proxy.listen"))
         };
         for (proxy, dns) in [
             ("127.0.0.1:8080", "127.0.0.1:53"),
@@ -2483,26 +2509,52 @@ app:
             ("[::]:8080", "[::]:5353"),
             ("192.168.1.5:3128", "192.168.1.5:53"),
             ("[::ffff:192.168.1.5]:8080", "192.168.1.5:53"),
+            ("192.168.1.5:8080", "0.0.0.0:53"),
         ] {
-            assert!(both(proxy, dns).is_ok(), "{proxy} {dns}");
+            let c = both(proxy, dns);
+            assert!(c.validate().is_ok(), "{proxy} {dns}");
+            assert!(!warned(&c), "{proxy} {dns}");
+            assert!(c.dns_on_proxy_address().is_some(), "{proxy} {dns}");
         }
         for (proxy, dns) in [
             ("192.168.1.5:8080", "192.168.1.6:53"),
-            ("192.168.1.5:8080", "0.0.0.0:53"),
+            ("0.0.0.0:8080", "127.0.0.1:53"),
             ("0.0.0.0:8080", "[::]:53"),
             ("127.0.0.1:8080", "[::1]:53"),
         ] {
-            let err = both(proxy, dns).unwrap_err();
-            assert!(err.contains("must use the same IP address"), "{err}");
+            let c = both(proxy, dns);
+            assert!(c.validate().is_ok(), "{proxy} {dns}");
+            assert!(warned(&c), "{proxy} {dns}");
+            assert!(c.dns_on_proxy_address().is_none(), "{proxy} {dns}");
         }
-        let err = both("192.168.1.5:8080", "0.0.0.0:53").unwrap_err();
-        assert!(err.contains("Use dns.listen: \"192.168.1.5:53\""), "{err}");
-        // With the proxy off, the DNS server may listen anywhere.
+        let c = both("0.0.0.0:8080", "127.0.0.1:53");
+        assert!(c
+            .warnings()
+            .iter()
+            .any(|w| w.contains("use dns.listen: \"0.0.0.0:53\"")));
+        // With the proxy off, no warning.
         let dns_only = config_from(
             "proxy:\n  enabled: false\n  listen: \"127.0.0.1:8080\"\n\
              dns:\n  enabled: true\n  listen: \"0.0.0.0:53\"\n",
         );
         assert!(dns_only.validate().is_ok());
+        assert!(!warned(&dns_only));
+    }
+
+    /// Regression: 0.2.0 refused to start with a config 0.1.7 ran, such as
+    /// the 0.1.7 template with only proxy.listen changed for the LAN.
+    #[test]
+    fn configs_that_0_1_7_ran_still_load() {
+        let template = DEFAULT_CONFIG_YAML.replace("\r\n", "\n");
+        assert!(template.contains("listen: \"127.0.0.1:8080\""));
+        for proxy in ["0.0.0.0:8080", "192.168.1.5:8080", "[::]:8080"] {
+            let yaml = template.replace(
+                "listen: \"127.0.0.1:8080\"",
+                &format!("listen: \"{proxy}\""),
+            );
+            let c: Config = serde_yaml_ng::from_str(&yaml).expect("parses");
+            assert!(c.validate().is_ok(), "proxy {proxy}: {:?}", c.validate());
+        }
     }
 
     /// Regression: zeros were accepted. `max_requests: 0` refused every

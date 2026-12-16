@@ -106,8 +106,9 @@ proxy:
 dns:
   enabled: true
 
-  # Must use the same IP address as proxy.listen (the port may differ):
-  # clients are given one address for both.
+  # Use the same IP address as proxy.listen (the port may differ):
+  # clients are given one address for both. Elsewhere, Bunker warns and
+  # the welcome page leaves the DNS setting out.
   listen: "127.0.0.1:53"
 
   # Upstreams (tried in order). The `upstream` field below (singular) is

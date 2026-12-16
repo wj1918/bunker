@@ -35,8 +35,8 @@ const CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'un
 /// (`proxy.welcome_page: false`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WelcomeConfig {
-    /// The DNS server's port, when the DNS server is on. It listens on the
-    /// proxy's IP address (config validation sees to that).
+    /// The DNS server's port, when the DNS server is on and answers at the
+    /// proxy's IP address; otherwise the page leaves DNS out.
     pub dns_port: Option<u16>,
 }
 
@@ -47,12 +47,7 @@ impl WelcomeConfig {
             return None;
         }
         Some(WelcomeConfig {
-            dns_port: config
-                .dns
-                .as_ref()
-                .filter(|d| d.enabled)
-                .and_then(|d| d.listen.parse::<SocketAddr>().ok())
-                .map(|a| a.port()),
+            dns_port: config.dns_on_proxy_address().map(|a| a.port()),
         })
     }
 }
