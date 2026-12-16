@@ -793,7 +793,25 @@ fn init_config(
     serde_yaml_ng::from_str::<Config>(&yaml)
         .map_err(|e| format!("Generated config failed to parse: {}", e))?;
 
-    std::fs::write(&path, &yaml)?;
+    // Created, never overwritten: the check above is a friendly early exit,
+    // but a file (or link) could appear between it and this write.
+    {
+        use std::io::Write;
+        let mut file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                eprintln!("Config already exists at: {}", path.display());
+                eprintln!("Remove or rename it first if you want to regenerate.");
+                std::process::exit(1);
+            }
+            Err(e) => return Err(e.into()),
+        };
+        file.write_all(yaml.as_bytes())?;
+    }
     eprintln!("Created config at: {}", path.display());
     eprintln!("Init mode: {}", mode.as_str());
     if plan.has_overrides() {
