@@ -508,13 +508,12 @@ fn refusal_kinds_are_throttled_separately() {
     );
 }
 
-/// The per-client cap is keyed by the exact address. An IPv6 client
-/// normally owns a whole /64 and can pick a fresh address per connection,
-/// so (unlike the rate limiter, which groups IPv6 clients by /64 when
-/// `ipv6_subnet_rate_limit` is on) the cap does not stop one IPv6 client
-/// from taking every slot.
+/// An IPv6 client normally owns a whole /64 and can pick a fresh address
+/// per connection. With `ipv6_subnet_rate_limit` on (the default) the
+/// per-client cap counts the /64, as the rate limiter does, so rotating
+/// addresses does not get one client every slot. (It used to count each
+/// address.)
 #[test]
-#[ignore = "BUG: max_connections_per_client keys IPv6 clients by full address, so rotating addresses in one /64 bypasses the cap"]
 fn one_ipv6_client_cannot_take_every_slot_by_rotating_addresses() {
     let cfg = caps(10, 2);
     let adm = Admission::new(cfg.rate_limit.clone());
@@ -526,6 +525,37 @@ fn one_ipv6_client_cannot_take_every_slot_by_rotating_addresses() {
         }
     }
     assert_eq!(held.len(), 2, "one /64 got {} of 10 slots", held.len());
+    // Another /64 has its own allowance, and the slots come back when the
+    // connections end.
+    let other = IpAddr::from(std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 2, 0, 0, 0, 1));
+    assert!(matches!(
+        admit(&cfg, &adm, other),
+        AdmitDecision::Allowed(_)
+    ));
+    drop(held);
+    assert!(adm.per_client.lock().unwrap().is_empty());
+}
+
+/// With `ipv6_subnet_rate_limit` off (for a LAN whose devices all share one
+/// /64) each IPv6 address is a client of its own, for the cap as for the
+/// rate limiter; IPv4 clients are counted by address either way.
+#[test]
+fn without_subnet_grouping_each_ipv6_address_has_its_own_cap() {
+    let mut cfg = caps(10, 2);
+    cfg.rate_limit.ipv6_subnet_rate_limit = false;
+    let adm = Admission::new(cfg.rate_limit.clone());
+    let mut held = Vec::new();
+    for i in 1..=4u16 {
+        let peer = IpAddr::from(std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 1, 0, 0, 0, i));
+        for _ in 0..2 {
+            match admit(&cfg, &adm, peer) {
+                AdmitDecision::Allowed(guard) => held.push(guard),
+                _ => panic!("{peer} refused within its own cap"),
+            }
+        }
+        assert_eq!(outcome(&admit(&cfg, &adm, peer)), "per-client cap");
+    }
+    assert_eq!(held.len(), 8);
 }
 
 // ---- DropLog boundaries and growth ----

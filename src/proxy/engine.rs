@@ -249,7 +249,15 @@ pub async fn read_request<C: ProxyIo>(
                 meta,
                 framing,
                 expects_continue,
-            } => break (meta, framing, expects_continue),
+            } => {
+                // The size is checked while the head is incomplete, but a
+                // read can bring both the bytes that cross the limit and the
+                // end of the head: check the finished head too.
+                if meta.head_end > MAX_HEAD_BYTES {
+                    return Err(RelayErr::Closed);
+                }
+                break (meta, framing, expects_continue);
+            }
             RequestHead::Error(MessageError::BodyTooLarge) => return Err(RelayErr::TooLarge),
             RequestHead::Error(_) => return Err(RelayErr::Malformed),
             RequestHead::Incomplete => {
@@ -869,6 +877,12 @@ fn admit_at(
 
     // The global cap alone let one client hold every slot (idle CONNECT
     // tunnels cost it nothing), locking everyone else out with 503s.
+    //
+    // An IPv6 client is counted by its /64 when `ipv6_subnet_rate_limit` is
+    // on, as the rate limiter counts it: a host normally owns a whole /64 and
+    // can take a fresh address for every connection.
+    let cap_key =
+        crate::security::normalize_ip_for_rate_limit(client, cfg.rate_limit.ipv6_subnet_rate_limit);
     let limit = cfg.max_connections_per_client;
     let setting = "max_connections_per_client";
     {
@@ -876,11 +890,11 @@ fn admit_at(
             .per_client
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let held = per_client.entry(client).or_insert(0);
+        let held = per_client.entry(cap_key).or_insert(0);
         if limit > 0 && *held >= limit {
             let holding = *held;
             if holding == 0 {
-                per_client.remove(&client);
+                per_client.remove(&cap_key);
             }
             drop(per_client);
             if let Some(suppressed) = adm.refusal_to_log(setting, client, now) {
@@ -890,7 +904,7 @@ fn admit_at(
         }
         *held += 1;
     }
-    guard.client = Some(client);
+    guard.client = Some(cap_key);
 
     // Rate-limit check AFTER the slots are reserved; the guard gives them back
     // if it rejects. (Order: cap before limiter keeps capacity rejection
@@ -1824,6 +1838,13 @@ async fn read_response_head<C: ProxyIo>(
             ResponseHead::Incomplete
         };
         scanned = acc.len();
+        // As for requests: a head that ended in the read crossing the limit
+        // is over it all the same.
+        if let ResponseHead::Complete { head, .. } = &state {
+            if *head > MAX_HEAD_BYTES {
+                return Err(RoundtripFailed::BAD_RESPONSE);
+            }
+        }
         match state {
             ResponseHead::Complete {
                 head,
@@ -1837,9 +1858,15 @@ async fn read_response_head<C: ProxyIo>(
                 }
                 let msg = acc.split_to(head);
                 if policy.forward && !(status == 100 && policy.drop_continue) {
-                    interim
-                        .get_or_insert_with(BytesMut::new)
-                        .extend_from_slice(&msg);
+                    // A 1xx carries the upstream hop's own headers just as
+                    // the final response does: strip them the same way.
+                    let out = interim.get_or_insert_with(BytesMut::new);
+                    let mut clean = Vec::new();
+                    if client_response_head_into(&msg, false, &mut clean) {
+                        out.extend_from_slice(&clean);
+                    } else {
+                        out.extend_from_slice(&msg);
+                    }
                 }
                 // The final response follows; scan what's already buffered
                 // from its start.

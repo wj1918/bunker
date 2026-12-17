@@ -302,7 +302,6 @@ fn bare_lf_in_a_response_head_gets_502_at_every_split() {
 /// `MAX_HEAD_BYTES` is refused when it trickles in, and must be when it
 /// comes in one read as well.
 #[test]
-#[ignore = "BUG: a head over MAX_HEAD_BYTES is accepted if its end is in the read that crosses the limit (size checked only while incomplete)"]
 fn request_head_over_the_size_limit_is_refused_however_it_arrives() {
     let mut head = b"GET http://h/ HTTP/1.1\r\nHost: h\r\nX-Big: ".to_vec();
     head.extend(std::iter::repeat_n(b'a', MAX_HEAD_BYTES + 4096));
@@ -312,7 +311,7 @@ fn request_head_over_the_size_limit_is_refused_however_it_arrives() {
     let mut acc = BytesMut::new();
     let result = block_on(relay_once(&mut conn, &mut acc, None, 0));
     assert!(matches!(result, Err(RelayErr::Closed)), "{result:?}");
-    // In one read: should be refused too.
+    // In one read: refused too.
     let mut conn = MockConn::new(vec![&head]);
     let mut acc = BytesMut::new();
     let result = block_on(relay_once(&mut conn, &mut acc, None, 0));

@@ -617,12 +617,11 @@ fn blocked_host_entry_validation_reasons() {
     }
 }
 
-// ---- Gaps found by this review (ignored until fixed) ----
+// ---- Gaps found by this review (now fixed) ----
 
 /// 3fff::/20 is the second IPv6 documentation prefix (RFC 9637, 2024), not
 /// globally reachable, like 2001:db8::/32 which is blocked.
 #[test]
-#[ignore = "BUG: 3fff::/20 (IPv6 documentation, RFC 9637) is not treated as private"]
 fn ipv6_documentation_prefix_3fff_is_blocked() {
     assert_blocked_everywhere("3fff::");
     assert_blocked_everywhere("3fff:fff:ffff:ffff:ffff:ffff:ffff:ffff");
@@ -632,17 +631,14 @@ fn ipv6_documentation_prefix_3fff_is_blocked() {
 /// 5f00::/16 holds SRv6 segment identifiers (RFC 9602, 2024); the IANA
 /// special-purpose registry marks it not globally reachable.
 #[test]
-#[ignore = "BUG: 5f00::/16 (SRv6 SIDs, RFC 9602, not globally reachable) is not treated as private"]
 fn srv6_sid_prefix_is_blocked() {
     assert_blocked_everywhere("5f00::");
     assert_blocked_everywhere("5f00:ffff:ffff:ffff:ffff:ffff:ffff:ffff");
 }
 
-/// An IP-address entry blocks only its exact text: the same address
-/// written another way (IPv6 zero compression, IPv4-mapped form) gets
-/// through, though the validation accepts IP entries as addresses.
+/// An IP-address entry blocks the address however it is written (IPv6 zero
+/// compression, IPv4-mapped form); it used to block only its exact text.
 #[test]
-#[ignore = "BUG: blocked_hosts IP entries are compared as text, so another spelling of the address bypasses them"]
 fn ip_address_entries_block_every_spelling_of_the_address() {
     let sec = with_hosts(&["93.184.216.34", "2606:4700:4700::1111"], false);
     for authority in [
@@ -656,16 +652,63 @@ fn ip_address_entries_block_every_spelling_of_the_address() {
 }
 
 /// `.example.com` (the squid / no_proxy way of saying "this domain and its
-/// subdomains") is accepted by the validation but then matches neither
-/// `example.com` nor `www.example.com`, the kind of entry the validation
-/// exists to refuse.
+/// subdomains") means what it means there, like `example.com` and
+/// `*.example.com`. It used to pass the validation and then match nothing.
 #[test]
-#[ignore = "BUG: blocked_hosts entry \".example.com\" is accepted but blocks neither example.com nor www.example.com"]
 fn leading_dot_entry_is_refused_or_matches() {
     let entry = ".example.com";
     if check_blocked_host_entry(entry).is_ok() {
         let sec = with_hosts(&[entry], false);
         assert!(is_blocked_target("www.example.com", Some(443), &sec).is_some());
         assert!(is_blocked_target("example.com", Some(443), &sec).is_some());
+    }
+}
+
+/// A leading-dot entry matches on label boundaries only, as the other forms
+/// do, and the dot alone still names no host.
+#[test]
+fn leading_dot_entry_matches_the_domain_and_nothing_beside_it() {
+    assert!(check_blocked_host_entry(".example.com").is_ok());
+    assert!(check_blocked_host_entry(".example.com.").is_ok());
+    for empty in [".", "..", "...", ".*"] {
+        assert!(check_blocked_host_entry(empty).is_err(), "{empty:?}");
+    }
+    let sec = with_hosts(&[".Example.COM."], false);
+    for host in ["example.com", "a.b.EXAMPLE.com", "www.example.com.."] {
+        assert_eq!(
+            is_blocked_target(host, Some(443), &sec),
+            Some("Host in blocklist"),
+            "{host}"
+        );
+    }
+    for host in ["notexample.com", "example.com.evil", "example.co", "com"] {
+        assert_eq!(is_blocked_target(host, Some(443), &sec), None, "{host}");
+    }
+}
+
+/// An IP-address entry matches that address only: not a neighbour, not a
+/// host name that happens to end in its digits, and an IPv4 entry not the
+/// IPv6 address that shares its last 32 bits.
+#[test]
+fn ip_address_entries_match_that_address_and_nothing_else() {
+    let sec = with_hosts(&["93.184.216.34", "2606:4700:4700::1111"], false);
+    for authority in [
+        "93.184.216.34:80",
+        "[2606:4700:4700::1111]:443",
+        "[2606:4700:4700:0000:0000:0000:0000:1111]:443",
+    ] {
+        assert_eq!(
+            blocked(authority, &sec),
+            Some("Host in blocklist"),
+            "{authority}"
+        );
+    }
+    for authority in [
+        "93.184.216.35:443",
+        "x.93.184.216.34:443",
+        "[2606:4700:4700::1112]:443",
+        "[2606:4700:4700::1:1111]:443",
+    ] {
+        assert_eq!(blocked(authority, &sec), None, "{authority}");
     }
 }

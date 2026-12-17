@@ -25,6 +25,18 @@ const MAX_TRACKED: usize = 1024;
 /// A kind of line, and the client it is about.
 type Key = (&'static str, IpAddr);
 
+/// The client of the allowance shared by all clients beyond `MAX_TRACKED`.
+const OVERFLOW: IpAddr = IpAddr::V6(Ipv6Addr::UNSPECIFIED);
+
+/// Whether an entry is still worth keeping at `now`: it was written within
+/// the interval, or it is a shared overflow allowance with lines left out.
+/// The overflow allowance is always an interval old by the time the next
+/// overflow client comes, so sweeping it like a client's entry lost its
+/// count before it could ever be reported. (One per kind at most: bounded.)
+fn worth_keeping(key: &Key, at: Instant, left_out: u64, now: Instant, interval: Duration) -> bool {
+    now.saturating_duration_since(at) < interval || (key.1 == OVERFLOW && left_out > 0)
+}
+
 pub struct LogThrottle {
     interval: Duration,
     /// When a line of each kind was last written about each client, and how
@@ -61,9 +73,9 @@ impl LogThrottle {
             // Forget clients last logged a whole interval ago (their next
             // line is due anyway); if that frees nothing, this client shares
             // the overflow allowance.
-            seen.retain(|_, (at, _)| now.saturating_duration_since(*at) < interval);
+            seen.retain(|k, (at, left_out)| worth_keeping(k, *at, *left_out, now, interval));
             if seen.len() >= MAX_TRACKED {
-                key = (what, IpAddr::V6(Ipv6Addr::UNSPECIFIED));
+                key = (what, OVERFLOW);
             }
         }
         match seen.get_mut(&key) {
@@ -85,7 +97,8 @@ impl LogThrottle {
     }
 
     /// Forget clients last logged a whole interval ago. Their next line is
-    /// written anyway; only a count of lines left out since is lost. Run
+    /// written anyway; only a count of lines left out since is lost (except
+    /// the shared overflow allowance's, which is kept for its next line). Run
     /// now and then, so clients that came once do not stay until the table
     /// is full, where every new client would sweep it under the lock.
     pub fn cleanup(&self) {
@@ -97,7 +110,7 @@ impl LogThrottle {
         self.seen
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .retain(|_, (at, _)| now.saturating_duration_since(*at) < interval);
+            .retain(|k, (at, left_out)| worth_keeping(k, *at, *left_out, now, interval));
     }
 
     #[cfg(test)]

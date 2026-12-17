@@ -709,7 +709,6 @@ fn interim_responses_relayed_in_order_and_close_goes_on_the_final_one() {
 /// Hop-by-hop headers in a relayed 1xx are the upstream hop's as much as in
 /// the final response (RFC 9110 §7.6.1 applies to every forwarded message).
 #[test]
-#[ignore = "BUG: 1xx interim responses are relayed verbatim, hop-by-hop headers included"]
 fn interim_response_hop_by_hop_headers_are_stripped() {
     let upstream = SharedConn::new(vec![
         b"HTTP/1.1 103 Early Hints\r\nConnection: X-Hop\r\nX-Hop: 1\r\n\
@@ -968,4 +967,41 @@ fn connection_authenticated_upstream_serves_its_own_client_throughout() {
     assert_eq!(received.as_bytes(), [challenge, OK_2, OK_2].concat());
     assert_eq!(connector.connects(), 1);
     assert_eq!(pool.borrow().total, 0);
+}
+
+/// The head size limit holds for responses as for requests, whether the
+/// oversized head trickles in or arrives in one read, and for a 1xx as for
+/// the final head; a head just at the limit still goes through.
+#[test]
+fn response_head_over_the_size_limit_is_refused_however_it_arrives() {
+    // A head of exactly `size` bytes, padded by one long header.
+    let head_of = |status: &str, size: usize| {
+        let start = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nX-Big: ");
+        let mut head = start.into_bytes();
+        head.extend(std::iter::repeat_n(b'a', size - head.len() - 4));
+        head.extend_from_slice(b"\r\n\r\n");
+        assert_eq!(head.len(), size);
+        head
+    };
+    let over = head_of("200 OK", MAX_HEAD_BYTES + 1);
+    let early = [
+        head_of("103 Early Hints", MAX_HEAD_BYTES + 1),
+        OK_2.to_vec(),
+    ]
+    .concat();
+    for resp in [&over, &early] {
+        for pieces in [vec![&resp[..]], resp.chunks(1024).collect::<Vec<_>>()] {
+            let upstream = SharedConn::new(pieces);
+            let (client, _) = run_forward_test(vec![GET], &[upstream]);
+            assert_eq!(client.as_bytes(), RESP_502);
+        }
+    }
+    let at_limit = head_of("200 OK", MAX_HEAD_BYTES);
+    let upstream = SharedConn::new(vec![&at_limit[..]]);
+    let (client, _) = run_forward_test(vec![GET], &[upstream]);
+    assert!(
+        client.starts_with("HTTP/1.1 200 OK\r\n"),
+        "{}",
+        &client[..40]
+    );
 }

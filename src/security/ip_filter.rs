@@ -153,6 +153,8 @@ pub fn is_private_ip(ip: &IpAddr) -> bool {
             || (first & 0xffc0) == 0xfec0   // fec0::/10 (site-local, deprecated)
             || (first & 0xff00) == 0xff00   // ff00::/8 (multicast)
             || (first == 0x2001 && s[1] == 0x0db8) // 2001:db8::/32 (documentation)
+            || (first == 0x3fff && (s[1] & 0xf000) == 0) // 3fff::/20 (documentation, RFC 9637)
+            || first == 0x5f00 // 5f00::/16 (SRv6 SIDs, RFC 9602, not globally reachable)
             // 64:ff9b:1::/48 (local-use NAT64): translated by a local
             // translator, with a layout of its choosing, to IPv4 addresses
             // that may well be internal ones.
@@ -338,14 +340,30 @@ pub fn split_host_port(authority: &str) -> (&str, Option<u16>) {
     }
 }
 
+/// The host a `blocked_hosts` entry names: the entry without a leading `*.`
+/// or `.` (both mean "this domain and its subdomains", which a plain entry
+/// means too; `.example.com` is how squid and `no_proxy` write it) and
+/// without trailing dots.
+fn entry_host(entry: &str) -> &str {
+    entry
+        .strip_prefix("*.")
+        .or_else(|| entry.strip_prefix('.'))
+        .unwrap_or(entry)
+        .trim_end_matches('.')
+}
+
 /// Check one `blocked_hosts` entry. An entry is a host name (or IP address),
 /// which blocks that host and everything under it, optionally written with a
-/// leading `*.` (same meaning). Nothing else is a pattern: `metadata.*` or
-/// `*internal` used to be accepted and then never matched anything, leaving
-/// the operator believing a host was blocked when it was not.
+/// leading `*.` or `.` (same meaning). Nothing else is a pattern:
+/// `metadata.*` or `*internal` used to be accepted and then never matched
+/// anything, leaving the operator believing a host was blocked when it was
+/// not.
 pub fn check_blocked_host_entry(entry: &str) -> Result<(), String> {
     let bad = |why: &str| Err(format!("blocked_hosts entry {entry:?} {why}"));
-    let name = entry.strip_prefix("*.").unwrap_or(entry);
+    let name = entry
+        .strip_prefix("*.")
+        .or_else(|| entry.strip_prefix('.'))
+        .unwrap_or(entry);
     if name.contains('*') {
         return bad("has a wildcard other than a leading \"*.\", which is not supported");
     }
@@ -404,16 +422,23 @@ pub fn is_blocked_target(
     // the host) past an `evil.com` entry.
     let host = host.trim_end_matches('.');
 
-    // Check blocked hosts patterns
+    // Check blocked hosts patterns. An IP-address entry is compared as an
+    // address, so another spelling of it (`::ffff:a.b.c.d`, zeros written
+    // out) is caught too.
+    let host_ip = host.parse::<IpAddr>().ok().map(|ip| normalize_ip(&ip));
     for pattern in &security.blocked_hosts {
-        let pattern = pattern.trim_end_matches('.');
-        if let Some(domain) = pattern.strip_prefix("*.") {
-            // Wildcard pattern like "*.internal": the domain and its subdomains.
-            if host_is_or_under(host, domain) {
-                return Some("Host matches blocked pattern");
+        let domain = entry_host(pattern);
+        if let Ok(entry_ip) = domain.parse::<IpAddr>() {
+            if host_ip == Some(normalize_ip(&entry_ip)) {
+                return Some("Host in blocklist");
             }
-        } else if host_is_or_under(host, pattern) {
-            return Some("Host in blocklist");
+        } else if host_is_or_under(host, domain) {
+            return Some(if pattern.starts_with("*.") {
+                // Wildcard pattern like "*.internal": the domain and its subdomains.
+                "Host matches blocked pattern"
+            } else {
+                "Host in blocklist"
+            });
         }
     }
 

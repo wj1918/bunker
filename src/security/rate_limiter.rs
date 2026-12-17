@@ -18,7 +18,9 @@ use tracing::warn;
 /// `::ffff:a.b.c.d`. Those are turned back into plain IPv4 first: every
 /// mapped address has the same first 64 bits, so grouping them by /64 would
 /// put all IPv4 clients into one bucket.
-fn normalize_ip_for_rate_limit(ip: IpAddr, ipv6_subnet: bool) -> IpAddr {
+/// Also the key of the per-client connection cap, so both count an IPv6
+/// client the same way.
+pub fn normalize_ip_for_rate_limit(ip: IpAddr, ipv6_subnet: bool) -> IpAddr {
     match ip {
         IpAddr::V4(_) => ip,
         IpAddr::V6(v6) => {

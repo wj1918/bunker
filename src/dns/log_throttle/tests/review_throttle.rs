@@ -190,12 +190,11 @@ fn a_flood_in_several_kinds_stays_bounded() {
     assert_eq!(written, MAX_TRACKED + kinds.len());
 }
 
-/// Lines left out for clients sharing the overflow allowance are not
-/// reported: the shared entry is always an interval old when the next
-/// overflow client comes, and is swept away (with its count) before it
-/// can be reported.
+/// Lines left out for clients sharing the overflow allowance are reported
+/// with its next line. The shared entry is always an interval old when the
+/// next overflow client comes, and used to be swept away (with its count)
+/// before it could be reported.
 #[test]
-#[ignore = "BUG: the overflow allowance's left-out count is swept with its entry and never reported"]
 fn the_overflow_allowance_reports_what_it_left_out() {
     let interval = Duration::from_secs(60);
     let throttle = LogThrottle::new(interval);
