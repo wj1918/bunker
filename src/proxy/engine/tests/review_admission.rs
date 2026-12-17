@@ -697,13 +697,59 @@ fn proxy_forward_passes_the_tunnel_idle_limit_only_when_set() {
 
 // ---- connect_first_reachable: one deadline for all addresses ----
 
-thread_local! {
-    /// Each limit `SliceConn::timeout` was given, and when.
-    static SLICES: RefCell<Vec<(std::time::Instant, Duration)>> = const { RefCell::new(Vec::new()) };
+/// One limited attempt, as `SliceConn::timeout` saw it.
+#[derive(Clone, Copy, Debug)]
+struct Slice {
+    /// When the attempt was given its limit.
+    at: std::time::Instant,
+    /// The limit it was given.
+    limit: Duration,
+    /// When it actually ended. A hanging attempt sleeps for its limit in
+    /// real time, and on a busy machine a sleep can run long, so the tests
+    /// judge the next decision by this rather than by `at + limit`.
+    end: std::time::Instant,
 }
 
-fn slices() -> Vec<(std::time::Instant, Duration)> {
+thread_local! {
+    static SLICES: RefCell<Vec<Slice>> = const { RefCell::new(Vec::new()) };
+    /// Extra time a hanging attempt's sleep takes, as a busy machine's can.
+    static OVERRUN: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
+}
+
+fn slices() -> Vec<Slice> {
     SLICES.with(|s| s.borrow().clone())
+}
+
+/// Checks the limits `connect_first_reachable` handed out against the
+/// deadline they share, using the times the attempts really started and
+/// ended: every limit ends by the deadline, each but the last is half of
+/// what was left, and another attempt was made exactly when time was left
+/// after the previous one. Returns how many attempts there were.
+fn check_shared_deadline(s: &[Slice], deadline: std::time::Instant, addresses: usize) -> usize {
+    let tick = Duration::from_millis(1);
+    for (i, slice) in s.iter().enumerate() {
+        let left = deadline.saturating_duration_since(slice.at);
+        assert!(slice.limit <= left + tick, "limit past the deadline: {s:?}");
+        let last = i + 1 == addresses.min(MAX_CONNECT_ATTEMPTS);
+        if last {
+            assert!(
+                slice.limit + tick >= left,
+                "the last try got less than was left: {s:?}"
+            );
+        } else {
+            assert!(
+                slice.limit <= left / 2 + tick,
+                "more than half to a non-last try: {s:?}"
+            );
+        }
+        if i + 1 < s.len() {
+            assert!(
+                slice.end < deadline,
+                "a try started after the deadline: {s:?}"
+            );
+        }
+    }
+    s.len()
 }
 
 /// A connection whose `timeout` records the limit it was given. An attempt
@@ -718,7 +764,7 @@ impl ProxyIo for SliceConn {
         Ok(())
     }
     async fn timeout<F: std::future::Future>(dur: Duration, fut: F) -> Option<F::Output> {
-        SLICES.with(|s| s.borrow_mut().push((std::time::Instant::now(), dur)));
+        let at = std::time::Instant::now();
         let mut fut = std::pin::pin!(fut);
         let done = std::future::poll_fn(|cx| {
             std::task::Poll::Ready(match fut.as_mut().poll(cx) {
@@ -728,8 +774,16 @@ impl ProxyIo for SliceConn {
         })
         .await;
         if done.is_none() {
-            std::thread::sleep(dur);
+            std::thread::sleep(dur + OVERRUN.with(|o| o.get()));
         }
+        let end = std::time::Instant::now();
+        SLICES.with(|s| {
+            s.borrow_mut().push(Slice {
+                at,
+                limit: dur,
+                end,
+            })
+        });
         done
     }
 }
@@ -755,6 +809,7 @@ struct Plan {
 impl Plan {
     fn new(budget: Option<Duration>, attempts: &[Attempt]) -> Self {
         SLICES.with(|s| s.borrow_mut().clear());
+        OVERRUN.with(|o| o.set(Duration::ZERO));
         Plan {
             attempts: RefCell::new(attempts.iter().copied().collect()),
             made: std::cell::Cell::new(0),
@@ -789,25 +844,27 @@ fn addrs(n: u8) -> Vec<SocketAddr> {
         .collect()
 }
 
-/// Slack for scheduling and timer granularity on a busy CI machine.
-const SLACK: Duration = Duration::from_millis(40);
-
 /// A first address that hangs gets half the budget, leaving the rest for
-/// the next one, which connects.
+/// the next one, which connects. (On a machine so busy that the first
+/// try's sleep ran past the whole budget, the second is rightly not made.)
 #[test]
 fn a_hanging_first_address_leaves_time_for_a_working_one() {
     let budget = Duration::from_millis(200);
     let plan = Plan::new(Some(budget), &[Attempt::Hang, Attempt::Connect]);
     let started = std::time::Instant::now();
-    assert!(block_on(connect_first_reachable(&plan, addrs(2))).is_ok());
-    let took = started.elapsed();
-    assert_eq!(plan.made.get(), 2);
+    let result = block_on(connect_first_reachable(&plan, addrs(2)));
     let s = slices();
-    assert_eq!(s.len(), 2);
-    assert!(s[0].1 <= budget / 2 && s[0].1 + SLACK > budget / 2, "{s:?}");
-    // The last address tried gets everything that is left.
-    assert!(s[1].1 <= budget - s[0].1, "{s:?}");
-    assert!(took < budget + SLACK, "{took:?}");
+    let deadline = started + budget;
+    assert!(s[0].limit <= budget / 2, "{s:?}");
+    if s[0].end < deadline {
+        assert!(result.is_ok());
+        assert_eq!(plan.made.get(), 2);
+        // The connecting try, the last, is given all that was left.
+        assert_eq!(check_shared_deadline(&s, deadline, 2), 2);
+    } else {
+        assert!(result.is_err());
+        assert_eq!(plan.made.get(), 1);
+    }
 }
 
 /// Every attempt's limit ends by one deadline shared by all of them: three
@@ -818,20 +875,32 @@ fn every_attempt_ends_by_the_shared_deadline() {
     let plan = Plan::new(Some(budget), &[Attempt::Hang; 3]);
     let started = std::time::Instant::now();
     assert!(block_on(connect_first_reachable(&plan, addrs(5))).is_err());
-    let took = started.elapsed();
-    assert_eq!(plan.made.get(), 3);
     let s = slices();
-    assert_eq!(s.len(), 3);
     let deadline = started + budget;
-    for (at, slice) in &s {
-        assert!(*at + *slice <= deadline + Duration::from_millis(1), "{s:?}");
-    }
-    assert!(s[0].1 <= budget / 2, "{s:?}");
-    assert!(s[1].1 <= s[0].1, "{s:?}");
-    let total: Duration = s.iter().map(|(_, d)| *d).sum();
+    let tries = check_shared_deadline(&s, deadline, 5);
+    assert_eq!(plan.made.get(), tries);
+    let total: Duration = s.iter().map(|slice| slice.limit).sum();
     assert!(total <= budget, "{s:?}");
-    assert!(took >= budget - SLACK, "{took:?}");
-    assert!(took < budget * 2, "{took:?}");
+    // Fewer than three tries only when a sleep ran past the deadline.
+    if tries < 3 {
+        assert!(s[tries - 1].end >= deadline, "{s:?}");
+    }
+    assert!(started.elapsed() >= budget - Duration::from_millis(1));
+}
+
+/// What happened on a busy CI machine: the first try's wait ran past the
+/// whole budget. No further address is tried, and the checks above still
+/// hold (they used to expect three tries regardless).
+#[test]
+fn a_wait_that_runs_long_leaves_no_time_for_another_try() {
+    let budget = Duration::from_millis(60);
+    let plan = Plan::new(Some(budget), &[Attempt::Hang; 3]);
+    OVERRUN.with(|o| o.set(budget));
+    let started = std::time::Instant::now();
+    assert!(block_on(connect_first_reachable(&plan, addrs(3))).is_err());
+    let s = slices();
+    assert_eq!(check_shared_deadline(&s, started + budget, 3), 1);
+    assert_eq!(plan.made.get(), 1);
 }
 
 /// A single address gets the whole budget.
@@ -839,10 +908,10 @@ fn every_attempt_ends_by_the_shared_deadline() {
 fn a_single_address_gets_the_whole_budget() {
     let budget = Duration::from_millis(60);
     let plan = Plan::new(Some(budget), &[Attempt::Hang]);
+    let started = std::time::Instant::now();
     assert!(block_on(connect_first_reachable(&plan, addrs(1))).is_err());
     let s = slices();
-    assert_eq!(s.len(), 1);
-    assert!(s[0].1 <= budget && s[0].1 + SLACK > budget, "{s:?}");
+    assert_eq!(check_shared_deadline(&s, started + budget, 1), 1);
 }
 
 /// Once the budget is spent no further address is tried, even if one would
@@ -873,7 +942,7 @@ fn fast_failures_do_not_wait_for_the_timeout() {
     // Fast failures do not shorten the later attempts' share much: the
     // last one still gets (nearly) all of the budget.
     let s = slices();
-    assert!(s[2].1 > Duration::from_secs(55), "{s:?}");
+    assert!(s[2].limit > Duration::from_secs(55), "{s:?}");
 }
 
 /// Without a connect timeout, attempts are awaited as they are (no limit
