@@ -4,11 +4,21 @@ on:
   push:
     tags:
       - 'v*'
+  # Run by hand, this does one of two things:
+  # - with sign_test: build, test, sign and verify the exe on the chosen
+  #   branch and keep it as a build artifact, to check the Azure signing
+  #   still works. Nothing is released, committed or submitted.
+  # - otherwise: submit an existing release `version` to winget (a dry run
+  #   unless dry_run is turned off).
   workflow_dispatch:
     inputs:
+      sign_test:
+        description: 'Sign test only: build, sign and verify, publish nothing'
+        type: boolean
+        default: false
       version:
-        description: 'Version to submit (e.g. 0.1.0)'
-        required: true
+        description: 'Version to submit to winget (e.g. 0.1.0); not used by the sign test'
+        required: false
       dry_run:
         description: 'Dry run winget submission (skip PR creation)'
         type: boolean
@@ -75,9 +85,16 @@ jobs:
       contents: read
     uses: ./.github/workflows/ci.yml
 
+  # On a tag push, after the guard and CI pass. Run by hand with sign_test,
+  # on its own (guard and CI are skipped): the same steps, so the test
+  # signs exactly as a release does.
   build:
     name: Build Windows
-    if: ${{ github.event_name == 'push' }}
+    if: >-
+      ${{ !cancelled() && (
+        (github.event_name == 'push' && needs.guard.result == 'success' && needs.ci.result == 'success') ||
+        (github.event_name == 'workflow_dispatch' && inputs.sign_test)
+      ) }}
     needs: [guard, ci]
     runs-on: windows-latest
     permissions:
@@ -146,9 +163,30 @@ jobs:
             if (-not $sig.TimeStamperCertificate) { throw "The signature has no timestamp" }
           }
 
+      # What signed it and until when, in the run summary of a sign test.
+      - name: Sign test summary
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        shell: pwsh
+        run: |
+          $sig = Get-AuthenticodeSignature "target\x86_64-pc-windows-msvc\release\bunker.exe"
+          $cert = $sig.SignerCertificate
+          $lines = @(
+            "### Sign test: $($sig.Status)",
+            "",
+            "- Signer: $($cert.Subject)",
+            "- Issuer: $($cert.Issuer)",
+            "- Certificate valid: $($cert.NotBefore.ToString('u')) to $($cert.NotAfter.ToString('u'))",
+            "- Timestamp: $($sig.TimeStamperCertificate.Subject)",
+            "",
+            "Nothing was released. The signed exe is in the build artifact."
+          )
+          $lines -join "`n" | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+          Write-Output "::notice::Sign test passed: signed by $($cert.Subject), certificate valid until $($cert.NotAfter.ToString('u'))"
+
       # The tag is passed through the environment, never pasted into the
       # script, so its text cannot become code.
       - name: Update README version
+        if: ${{ github.event_name == 'push' }}
         shell: pwsh
         env:
           TAG: ${{ github.ref_name }}
@@ -158,7 +196,9 @@ jobs:
       - name: Prepare artifact
         shell: pwsh
         env:
-          TAG: ${{ github.ref_name }}
+          # A sign test runs on a branch, not a tag: name the zip for what
+          # it is.
+          TAG: ${{ github.event_name == 'push' && github.ref_name || 'sign-test' }}
         run: |
           mkdir dist
           copy target\x86_64-pc-windows-msvc\release\bunker.exe dist\
@@ -171,6 +211,9 @@ jobs:
         with:
           name: bunker-x86_64-pc-windows-msvc
           path: dist/bunker-*
+          # A sign test's exe is only for checking: keep it a week (0 is the
+          # repository's default, for releases).
+          retention-days: ${{ github.event_name == 'workflow_dispatch' && 7 || 0 }}
 
   release:
     name: Create Release
@@ -258,7 +301,7 @@ jobs:
   winget:
     name: Publish to winget
     needs: release
-    if: ${{ always() && (github.event_name == 'workflow_dispatch' || (needs.release.result == 'success' && !contains(github.ref_name, '-'))) }}
+    if: ${{ always() && ((github.event_name == 'workflow_dispatch' && !inputs.sign_test) || (github.event_name == 'push' && needs.release.result == 'success' && !contains(github.ref_name, '-'))) }}
     runs-on: ubuntu-latest
     # GITHUB_TOKEN only downloads the release asset; the winget fork is
     # written with WINGET_TOKEN.
