@@ -164,6 +164,10 @@ pub enum RelayErr {
     /// A head or body framing the proxy refuses to interpret (-> 400). These
     /// are the shapes request smuggling is made of, so they are logged.
     Malformed,
+    /// A TLS handshake on the plain-HTTP port: a client trying `https://`
+    /// against it (iOS does, before it fetches a setup script over `http://`).
+    /// Not HTTP and not an attack, so the connection is just closed, quietly.
+    TlsHandshake,
 }
 
 #[cfg(test)]
@@ -198,6 +202,36 @@ pub enum BodyRest {
     /// `seen` is how many body bytes have been accounted for so far (for the
     /// size limit).
     Chunked { tracker: ChunkedTracker, seen: u64 },
+}
+
+/// Whether `buf` starts like a TLS record carrying a handshake: content type
+/// 22 (handshake), then protocol version major 3 (SSL 3.0 through TLS 1.3 all
+/// put 3 here). No HTTP method starts with byte 22, so this can't hide a
+/// malformed HTTP request.
+fn is_tls_handshake(buf: &[u8]) -> bool {
+    buf.len() >= 2 && buf[0] == 0x16 && buf[1] == 0x03
+}
+
+/// How many bytes of a rejected request's first line are logged.
+const REJECTED_LINE_BYTES: usize = 64;
+
+/// The first line of a request Bunker could not parse, for the debug log:
+/// at most `REJECTED_LINE_BYTES` bytes, every byte that is not printable
+/// ASCII escaped (`\r`, `\x16`, ...), so the log line can't be forged or
+/// garbled. Only the request line: headers can carry credentials and cookies,
+/// and the log never shows header values.
+fn rejected_request_line(buf: &[u8]) -> String {
+    let line = &buf[..buf.len().min(REJECTED_LINE_BYTES)];
+    let line = match line.iter().position(|&b| b == b'\n') {
+        Some(nl) => &line[..nl],
+        None => line,
+    };
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    let mut out = line.escape_ascii().to_string();
+    if line.len() == REJECTED_LINE_BYTES {
+        out.push_str("...");
+    }
+    out
 }
 
 /// Read one request from `src`: all of its head, and its body up to the point
@@ -236,6 +270,11 @@ pub async fn read_request<C: ProxyIo>(
     // How much of `acc` has been looked at for the end of the head.
     let mut scanned = 0;
     let (meta, framing, expects_continue) = loop {
+        // A TLS handshake shows in its first two bytes; don't wait for an
+        // end of head that a ClientHello may never contain.
+        if is_tls_handshake(acc) {
+            return Err(RelayErr::TlsHandshake);
+        }
         let state = if head_may_be_complete(acc, scanned) {
             #[cfg(test)]
             HEAD_PARSES.with(|n| n.set(n.get() + 1));
@@ -259,7 +298,15 @@ pub async fn read_request<C: ProxyIo>(
                 break (meta, framing, expects_continue);
             }
             RequestHead::Error(MessageError::BodyTooLarge) => return Err(RelayErr::TooLarge),
-            RequestHead::Error(_) => return Err(RelayErr::Malformed),
+            RequestHead::Error(e) => {
+                debug!(
+                    error = ?e,
+                    bytes = acc.len(),
+                    request_line = %rejected_request_line(acc),
+                    "Rejected request head"
+                );
+                return Err(RelayErr::Malformed);
+            }
             RequestHead::Incomplete => {
                 if acc.len() > MAX_HEAD_BYTES {
                     return Err(RelayErr::Closed); // head never ends
@@ -1100,6 +1147,11 @@ pub async fn proxy_forward<K: Connect>(
             Err(RelayErr::Malformed) => {
                 warn!(client = %client_ip, "Malformed request rejected (bad head or body framing)");
                 reply(&mut client, RESP_400).await;
+                break;
+            }
+            Err(RelayErr::TlsHandshake) => {
+                // An HTTP 400 means nothing to a TLS client: just close.
+                debug!(client = %client_ip, "TLS handshake on the plain-HTTP port; closed");
                 break;
             }
             Err(RelayErr::Closed) => break, // EOF / slowloris timeout / stalled upload
@@ -4731,6 +4783,77 @@ mod tests {
         assert_eq!(client.as_bytes(), RESP_400);
         assert_eq!(connector.connects(), 0);
         assert_eq!(upstream.written(), "");
+    }
+
+    /// The debug line for a rejected request shows its first line only,
+    /// escaped and capped, never the headers after it.
+    #[test]
+    fn rejected_request_line_is_escaped_capped_and_headerless() {
+        assert_eq!(
+            rejected_request_line(b"GET /proxy.pac HTTP/1.1\r\nCookie: secret\r\n\r\n"),
+            "GET /proxy.pac HTTP/1.1"
+        );
+        // A TLS ClientHello on the plain-HTTP port: binary, escaped.
+        assert_eq!(
+            rejected_request_line(b"\x16\x03\x01\x02\x00\x01"),
+            "\\x16\\x03\\x01\\x02\\x00\\x01"
+        );
+        // A forged log line can't get through: the CR is escaped, the LF ends it.
+        assert_eq!(
+            rejected_request_line(b"GET /\rWARN x\nInjected"),
+            "GET /\\rWARN x"
+        );
+        // An HTTP/2 preface's first line, as it is.
+        assert_eq!(
+            rejected_request_line(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"),
+            "PRI * HTTP/2.0"
+        );
+        // A long line is cut at the cap and marked.
+        let long = [b'a'; 100];
+        let out = rejected_request_line(&long);
+        assert_eq!(out, format!("{}...", "a".repeat(REJECTED_LINE_BYTES)));
+    }
+
+    /// A TLS ClientHello on the plain-HTTP port is told apart from malformed
+    /// HTTP, and the connection gets no reply.
+    #[test]
+    fn tls_handshake_on_the_http_port_is_closed_quietly() {
+        // The first bytes of a real ClientHello, as an iPhone sent them.
+        let hello: &[u8] = b"\x16\x03\x01\x05\xe5\x01\x00\x05\xe1\x03\x03\x81_\xd2|v\x02";
+        let mut client = MockConn::new(vec![hello]);
+        let mut acc = BytesMut::new();
+        let res = block_on(read_request(
+            &mut client,
+            &mut acc,
+            None,
+            None,
+            0,
+            usize::MAX,
+        ));
+        assert!(
+            matches!(res, Err(RelayErr::TlsHandshake)),
+            "{:?}",
+            res.err()
+        );
+        assert!(
+            client.written.is_empty(),
+            "nothing is written to a TLS client"
+        );
+        // Malformed HTTP is still Malformed.
+        let mut client = MockConn::new(vec![&b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n"[..]]);
+        let mut acc = BytesMut::new();
+        let res = block_on(read_request(
+            &mut client,
+            &mut acc,
+            None,
+            None,
+            0,
+            usize::MAX,
+        ));
+        assert!(matches!(res, Err(RelayErr::Malformed)), "{:?}", res.err());
+        assert!(is_tls_handshake(b"\x16\x03\x03"));
+        assert!(!is_tls_handshake(b"\x16"));
+        assert!(!is_tls_handshake(b"GET / HTTP/1.1"));
     }
 
     /// A request with framing the proxy refuses (here, a bare LF hidden in a

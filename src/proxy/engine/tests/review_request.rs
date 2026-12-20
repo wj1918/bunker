@@ -42,6 +42,7 @@ fn read_and_pump(pieces: &[&[u8]], max_body: u64, stream_above: usize) -> Run {
                 Ok(read) => read,
                 Err(RelayErr::TooLarge) => return End::TooLarge,
                 Err(RelayErr::Malformed) => return End::Malformed,
+                Err(RelayErr::TlsHandshake) => return End::Closed,
                 Err(RelayErr::Closed) => return End::Closed,
             };
         upstream.written.extend_from_slice(&read.bytes);
