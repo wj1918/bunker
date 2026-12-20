@@ -877,15 +877,25 @@ mod tests {
                 );
             }
         }
+        // Phones verify in the browser: the address is a link to tap.
+        for os in ["android", "ios"] {
+            assert!(
+                panel(os).contains(
+                    "<a href=\"https://httpbin.org/ip\" target=\"_blank\" rel=\"noopener noreferrer\">"
+                ),
+                "{os}: Verify link"
+            );
+        }
         for os in ["windows", "macos", "linux"] {
             let p = panel(os);
             assert!(
                 p.contains("<h3>Per-application proxy settings</h3>"),
                 "{os}"
             );
-            assert!(
+            assert_eq!(
                 p.contains("\"noProxy\": \"localhost,127.0.0.1,::1,192.0.2.0/24\""),
-                "{os}"
+                os != "windows",
+                "{os}: Docker config.json (not on Windows)"
             );
         }
         let linux = panel("linux");
@@ -904,7 +914,16 @@ mod tests {
         ] {
             assert!(linux.contains(line), "{line}");
         }
-        assert!(panel("windows").contains("setx NO_PROXY localhost,127.0.0.1,::1,192.0.2.0/24"));
+        let windows = panel("windows");
+        for line in [
+            "setx NO_PROXY localhost,127.0.0.1,::1,192.0.2.0/24",
+            "git config --global http.sslBackend openssl",
+            "curl.exe --ssl-revoke-best-effort -x http://192.0.2.5:18080 https://httpbin.org/ip",
+            "nslookup google.com 192.0.2.5",
+        ] {
+            assert!(windows.contains(line), "{line}");
+        }
+        assert!(!windows.contains("winget settings"));
     }
 
     #[test]
@@ -913,10 +932,10 @@ mod tests {
         assert!(off.contains("<section id=\"dns\" hidden"));
         let on = page(Some("0.0.0.0:53"), "192.0.2.5:18080");
         assert!(on.contains("<section id=\"dns\" >"));
-        assert!(on.contains("nslookup -port=53 google.com 192.0.2.5"));
+        assert!(on.contains("nslookup google.com 192.0.2.5"));
         assert!(on.contains("id=\"dns-port\" hidden"));
         let odd_port = page(Some("192.0.2.5:5353"), "192.0.2.5:18080");
-        assert!(odd_port.contains("nslookup -port=5353 google.com 192.0.2.5"));
+        assert!(odd_port.contains("dig -p 5353 @192.0.2.5 google.com"));
         assert!(!odd_port.contains("id=\"dns-port\" hidden"));
     }
 
@@ -935,7 +954,7 @@ mod tests {
         ] {
             let out = page(Some(dns), local);
             assert!(
-                out.contains(&format!("nslookup -port=53 google.com {want}")),
+                out.contains(&format!("nslookup google.com {want}")),
                 "dns {dns}, client reached {local}"
             );
             assert!(

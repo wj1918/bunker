@@ -27,6 +27,7 @@ h3 { font-size: 0.98rem; margin: 20px 0 6px; }
 p { margin: 6px 0; }
 ol, ul { margin: 6px 0; padding-left: 22px; }
 [hidden] { display: none !important; }
+a { color: var(--accent); }
 .muted { color: var(--muted); }
 .bad { color: var(--bad); }
 code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; }
@@ -78,20 +79,11 @@ setx NO_PROXY {{NO_PROXY}}</pre></div>
     <p><b>Git SSH (via CONNECT tunnel)</b>: add to <code>%USERPROFILE%\.ssh\config</code> (<code>connect</code> comes with Git for Windows):</p>
     <div class="snip"><pre>Host github.com gitlab.com bitbucket.org
     ProxyCommand connect -H {{PROXY_HOST_PORT}} %h %p</pre></div>
-    <p><b>winget</b> (as administrator):</p>
-    <div class="snip"><pre>winget settings set DefaultProxy {{PROXY_URL}}</pre></div>
+    <p><b>Git (HTTPS)</b> uses the variables above. If the proxy is your only way to the internet, Windows can't check whether certificates are revoked, and git fails with <code>CRYPT_E_REVOCATION_OFFLINE</code>. Then switch Git to OpenSSL:</p>
+    <div class="snip"><pre>git config --global http.sslBackend openssl</pre></div>
+    <p><b>winget</b> uses the proxy from Settings above.</p>
     <p><b>Scoop:</b></p>
     <div class="snip"><pre>scoop config proxy {{PROXY_HOST_PORT}}</pre></div>
-    <p><b>Docker Desktop</b>: Settings &gt; Resources &gt; Proxies, turn on manual configuration and enter <code>{{PROXY_URL}}</code> for HTTP and HTTPS. For containers and builds, add to <code>%USERPROFILE%\.docker\config.json</code>:</p>
-    <div class="snip"><pre>{
-  "proxies": {
-    "default": {
-      "httpProxy": "{{PROXY_URL}}",
-      "httpsProxy": "{{PROXY_URL}}",
-      "noProxy": "{{NO_PROXY}}"
-    }
-  }
-}</pre></div>
 
   <div {{SHOW_IF_DNS}}>
     <h3>DNS configuration</h3>
@@ -102,9 +94,9 @@ setx NO_PROXY {{NO_PROXY}}</pre></div>
 
   <h3>Verify</h3>
   <div class="snip"><pre># Test proxy
-curl.exe -x {{PROXY_URL}} https://httpbin.org/ip</pre></div>
+curl.exe --ssl-revoke-best-effort -x {{PROXY_URL}} https://httpbin.org/ip</pre></div>
   <div {{SHOW_IF_DNS}} class="snip"><pre># Test DNS
-nslookup -port={{DNS_PORT}} google.com {{DNS_IP}}</pre></div>
+nslookup google.com {{DNS_IP}}</pre></div>
 </section>
 
 <section class="panel" data-panel="macos">
@@ -236,7 +228,7 @@ dig -p {{DNS_PORT}} @{{DNS_IP}} google.com</pre></div>
   <h3>Proxy configuration</h3>
   <ol>
     <li>Open Settings &gt; Network &amp; internet &gt; Internet (or Wi-Fi), and tap the gear next to your network.</li>
-    <li>Tap Edit (the pencil), then Advanced options.</li>
+    <li>Tap the pencil (Modify), then Advanced options.</li>
     <li>Set Proxy to Manual: hostname <code>{{PROXY_IP}}</code>, port <code>{{PROXY_PORT}}</code>. Save.</li>
   </ol>
   <p>Or set Proxy to "Proxy Auto-Config" with this URL:</p>
@@ -244,10 +236,10 @@ dig -p {{DNS_PORT}} @{{DNS_IP}} google.com</pre></div>
   <p class="muted">The browser and most apps follow this setting; some apps ignore it.</p>
   <div {{SHOW_IF_DNS}}>
     <h3>DNS configuration</h3>
-    <p>On the same screen, set IP settings to Static and DNS 1 to <code>{{DNS_IP}}</code>. Private DNS (Settings &gt; Network &amp; internet) must be Off or Automatic.</p>
+    <p>On the same screen, set IP settings to Static. Android saves only with every field filled in: IP address (the phone's current address, shown in the network's details), Gateway (your router), Network prefix length (usually 24), and DNS 1 <code>{{DNS_IP}}</code>. Save. Private DNS (Settings &gt; Network &amp; internet) must be Off or Automatic.</p>
   </div>
   <h3>Verify</h3>
-  <p>Open <code>https://httpbin.org/ip</code> in the browser. If it loads, the proxy works.</p>
+  <p>Open <a href="https://httpbin.org/ip" target="_blank" rel="noopener noreferrer"><code>https://httpbin.org/ip</code></a> in the browser. If it loads, the proxy works.</p>
 </section>
 
 <section class="panel" data-panel="ios">
@@ -264,7 +256,7 @@ dig -p {{DNS_PORT}} @{{DNS_IP}} google.com</pre></div>
     <p>On the same screen, tap Configure DNS &gt; Manual, add the server <code>{{DNS_IP}}</code>, and delete the others.</p>
   </div>
   <h3>Verify</h3>
-  <p>Open <code>https://httpbin.org/ip</code> in Safari. If it loads, the proxy works.</p>
+  <p>Open <a href="https://httpbin.org/ip" target="_blank" rel="noopener noreferrer"><code>https://httpbin.org/ip</code></a> in Safari. If it loads, the proxy works.</p>
 </section>
 
 <section id="dns" {{SHOW_IF_DNS}}>
