@@ -61,24 +61,28 @@ When a listener cannot start, the error says why and what to change: a port alre
 
 ### Step 1: Install
 
-**Recommended — one-liner.** It downloads the latest release zip, verifies its SHA-256 against `SHA256SUMS.txt` and the Authenticode signature of `bunker.exe` (a changed or broken signature stops the install; an unsigned build warns), installs to `%LOCALAPPDATA%\Programs\Bunker` (per-user, no administrator rights — see [Download from GitHub Releases](#download-from-github-releases) for why that folder), and adds it to your user PATH. Open a new terminal afterwards. Re-running updates in place (it stops if that `bunker.exe` is running).
+**Recommended — one-liner.** It downloads the latest release zip, verifies its SHA-256 against `SHA256SUMS.txt` (the PowerShell line also checks the Authenticode signature of `bunker.exe`: a changed or broken signature stops the install; an unsigned build warns), installs to `%LOCALAPPDATA%\Programs\Bunker` (per-user, no administrator rights — see [Download from GitHub Releases](#download-from-github-releases) for why that folder). The PowerShell line also adds that folder to your user PATH (open a new terminal afterwards); the command prompt line never changes PATH, so run `bunker.exe` by the full path it prints, or add the folder to PATH yourself. Re-running updates in place (it stops if that `bunker.exe` is running).
 
 ```powershell
 irm https://raw.githubusercontent.com/wj1918/bunker/main/install.ps1 | iex
 ```
 
 ```bat
-curl -fsSL https://raw.githubusercontent.com/wj1918/bunker/main/install.cmd -o install.cmd && install.cmd && del install.cmd
+curl --ssl-revoke-best-effort -fsSL https://raw.githubusercontent.com/wj1918/bunker/main/install.cmd -o install.cmd && install.cmd && del install.cmd
 ```
+
+`install.cmd` uses no PowerShell, only what Windows 10 1803 and later ship: `curl.exe` downloads (it uses `HTTPS_PROXY` / `HTTP_PROXY`), `certutil` checks the SHA-256, and `tar` unpacks. It leaves PATH and the registry alone. The command prompt can't check an Authenticode signature, so `install.cmd` trusts the zip on its SHA-256 from the release; `install.ps1` checks the signature too. `install.ps1` also downloads with `curl.exe` when Windows has it, but the `irm` that fetches it is PowerShell's own and follows the system proxy, so behind a proxy set only in those variables use the `install.cmd` line.
+
+`--ssl-revoke-best-effort`: where a proxy is the only way out, Windows can't reach the servers it asks whether a certificate was revoked, and curl fails with `CRYPT_E_REVOCATION_OFFLINE`. Best effort tolerates an unreachable revocation server, as browsers do, but still rejects a certificate known to be revoked. Both installers' own downloads retry that way only when they hit this error.
 
 With no config yet, the installer writes one (`bunker init` — DNS off for a normal-user install, on when elevated); an existing config is never touched. See [Step 2](#step-2-configure-configyaml) for the config. Environment variables tune the install:
 
 | Variable | Effect |
 | --- | --- |
 | `BUNKER_VERSION` | Install a specific version (e.g. `0.2.0`) instead of the latest |
-| `BUNKER_BASE_URL` | Install from your own mirror (holds the zip, `SHA256SUMS.txt` and `install.ps1`) |
+| `BUNKER_BASE_URL` | Install from your own mirror (holds the zip and `SHA256SUMS.txt`, and `install.ps1` for the `irm` line) |
 | `BUNKER_INSTALL_DIR` | Install into another folder |
-| `BUNKER_NO_MODIFY_PATH=1` | Leave PATH unchanged |
+| `BUNKER_NO_MODIFY_PATH=1` | PowerShell line: leave PATH unchanged (the command prompt line never changes it) |
 | `BUNKER_CONFIG=<path>` | Write the config elsewhere |
 | `BUNKER_NO_INIT=1` | Don't write a config |
 

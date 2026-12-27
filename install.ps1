@@ -7,6 +7,12 @@
 #   $env:BUNKER_VERSION = '0.2.0'; irm .../install.ps1 | iex
 #   $env:BUNKER_BASE_URL = 'http://host:port'; irm http://host:port/install.ps1 | iex
 #
+# Downloads are made by curl.exe when Windows has it (10 1803 and later): it
+# uses HTTPS_PROXY / HTTP_PROXY, which PowerShell's own downloads ignore, and
+# retries once with best-effort revocation checking when the network blocks
+# revocation checks (CRYPT_E_REVOCATION_OFFLINE, common behind a proxy).
+# Without curl.exe, Invoke-WebRequest is used.
+#
 # Downloads the release zip, verifies its SHA-256 against SHA256SUMS.txt and
 # the Authenticode signature of bunker.exe, and installs it to
 # %LOCALAPPDATA%\Programs\Bunker, which it adds to your user PATH. No
@@ -47,6 +53,35 @@ function Install-Bunker {
 
     function Say([string]$m) { Write-Host "bunker: $m" }
 
+    # Download $Url to $OutFile; throws with the reason on failure. curl.exe
+    # is named in full: in Windows PowerShell 5.1, `curl` is an alias of
+    # Invoke-WebRequest.
+    $curl = Get-Command curl.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    function Save-Url([string]$Url, [string]$OutFile) {
+        if (-not $curl) {
+            Invoke-WebRequest -Uri $Url -OutFile $OutFile -UseBasicParsing
+            return
+        }
+        # curl reports on stderr, which 5.1 turns into a fatal error under Stop.
+        $ErrorActionPreference = 'Continue'
+        $err = & $curl.Source -fsSL $Url -o $OutFile 2>&1 | ForEach-Object { "$_" } | Out-String
+        $rc = $LASTEXITCODE
+        # CRYPT_E_NO_REVOCATION_CHECK / CRYPT_E_REVOCATION_OFFLINE: the network
+        # blocks revocation checks. Best effort still rejects a certificate
+        # known to be revoked; it only tolerates an unreachable server.
+        if ($rc -ne 0 -and $err -match '0x8009201[23]') {
+            Say 'this network blocks certificate revocation checks; retrying with best-effort checking ...'
+            $err2 = & $curl.Source -fsSL --ssl-revoke-best-effort $Url -o $OutFile 2>&1 | ForEach-Object { "$_" } | Out-String
+            $rc = $LASTEXITCODE
+            if ($rc -ne 0) { $err = $err.Trim() + ' / ' + $err2.Trim() }
+        }
+        $ErrorActionPreference = 'Stop'
+        if ($rc -ne 0) {
+            Remove-Item -Force -Path $OutFile -ErrorAction SilentlyContinue
+            throw "curl exit $rc`: $($err.Trim())"
+        }
+    }
+
     # ---- platform: the release has one Windows build, x86_64 ----
     if ([Environment]::OSVersion.Platform -ne 'Win32NT') { throw 'bunker-install: this installer is for Windows; on Linux use install.sh' }
     if (-not [Environment]::Is64BitOperatingSystem) { throw 'bunker-install: 64-bit Windows is required (only x86_64 is published)' }
@@ -70,9 +105,10 @@ function Install-Bunker {
         # The asset name carries the version (bunker-vX.Y.Z-x86_64-pc-windows-msvc.zip),
         # so read it from the checksum file rather than guessing it.
         Say "fetching checksums from $Repo ($Version) ..."
-        try { $sumsText = (Invoke-WebRequest -Uri "$base/$Sums" -UseBasicParsing).Content }
+        $sumsFile = Join-Path $tmp $Sums
+        try { Save-Url "$base/$Sums" $sumsFile }
         catch { throw "bunker-install: download failed: $base/$Sums ($($_.Exception.Message))" }
-        if ($sumsText -is [byte[]]) { $sumsText = [Text.Encoding]::UTF8.GetString($sumsText) }
+        $sumsText = [IO.File]::ReadAllText($sumsFile)
 
         $entry = $null
         foreach ($line in ($sumsText -split "`r?`n")) {
@@ -85,7 +121,7 @@ function Install-Bunker {
 
         $zip = Join-Path $tmp $entry.Name
         Say "downloading $($entry.Name) ..."
-        try { Invoke-WebRequest -Uri "$base/$($entry.Name)" -OutFile $zip -UseBasicParsing }
+        try { Save-Url "$base/$($entry.Name)" $zip }
         catch { throw "bunker-install: download failed: $base/$($entry.Name) ($($_.Exception.Message))" }
 
         Say 'verifying SHA-256 ...'
@@ -200,9 +236,9 @@ function Install-Bunker {
     Write-Host "At login:  $run startup add$cs"
 }
 
-# One clear line on failure instead of PowerShell's error record. install.cmd
-# reads $global:BunkerInstallFailed to set its exit code; here, an exit would
-# close your window.
+# One clear line on failure instead of PowerShell's error record. A caller can
+# read $global:BunkerInstallFailed for an exit code; here, an exit would close
+# your window.
 $global:BunkerInstallFailed = $false
 try { Install-Bunker }
 catch {
