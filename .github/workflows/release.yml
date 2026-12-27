@@ -215,10 +215,64 @@ jobs:
           # repository's default, for releases).
           retention-days: ${{ github.event_name == 'workflow_dispatch' && 7 || 0 }}
 
+  # The static Linux binary install.sh downloads: musl, tokio backend (no
+  # io_uring), so it runs on any x86_64 kernel and distribution.
+  build-linux:
+    name: Build Linux (static musl)
+    if: ${{ github.event_name == 'push' }}
+    needs: [guard, ci]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      # mimalloc is C: the cc crate compiles it with Ubuntu's musl-gcc.
+      CC_x86_64_unknown_linux_musl: musl-gcc
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
+        with:
+          toolchain: stable
+          targets: x86_64-unknown-linux-musl
+
+      - name: Install musl tools
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - name: Test
+        run: cargo test --locked --release --target x86_64-unknown-linux-musl
+
+      - name: Build
+        run: cargo build --locked --release --target x86_64-unknown-linux-musl
+
+      - name: Check the binary is static and its version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          bin=target/x86_64-unknown-linux-musl/release/bunker
+          file "$bin"
+          file "$bin" | grep -qE 'static(-pie)? linked|statically linked' || { echo "::error::bunker is not statically linked"; exit 1; }
+          got=$("$bin" --version)
+          [ "$got" = "bunker ${TAG#v}" ] || { echo "::error::--version says '$got', the tag is $TAG"; exit 1; }
+
+      # The name install.sh looks for in SHA256SUMS.txt (and dist.sh makes).
+      - name: Prepare artifact
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          mkdir dist
+          cp target/x86_64-unknown-linux-musl/release/bunker "dist/bunker-$TAG-linux-x86_64"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: bunker-linux-x86_64
+          path: dist/bunker-*
+
   release:
     name: Create Release
     if: ${{ github.event_name == 'push' }}
-    needs: build
+    needs: [build, build-linux]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -230,12 +284,19 @@ jobs:
         with:
           path: artifacts
 
+      # One file for both: install.ps1 reads the Windows zip's line and
+      # install.sh the Linux binary's.
       - name: Generate checksums
         run: |
-          cd artifacts/bunker-x86_64-pc-windows-msvc
-          sha256sum * > ../SHA256SUMS.txt
+          cd artifacts
+          : > SHA256SUMS.txt
+          for d in bunker-x86_64-pc-windows-msvc bunker-linux-x86_64; do
+            (cd "$d" && sha256sum *) >> SHA256SUMS.txt
+          done
           echo "=== SHA256SUMS ==="
-          cat ../SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          grep -qE '  bunker-v[^ ]*-x86_64-pc-windows-msvc\.zip$' SHA256SUMS.txt || { echo "::error::no Windows zip"; exit 1; }
+          grep -qE '  bunker-v[^ ]*-linux-x86_64$' SHA256SUMS.txt || { echo "::error::no Linux binary"; exit 1; }
 
       - name: Create Release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2

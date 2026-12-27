@@ -162,11 +162,16 @@ fn classify(e: std::io::Error) -> LookupError {
     #[cfg(not(windows))]
     {
         // std reports these as text from gai_strerror: EAI_NONAME is "Name
-        // or service not known" (glibc) or "nodename nor servname provided,
-        // or not known" (macOS, BSD), EAI_NODATA "No address associated
-        // with hostname".
+        // or service not known" (glibc), "nodename nor servname provided,
+        // or not known" (macOS, BSD) or "Name does not resolve" (musl: the
+        // static Linux release), EAI_NODATA "No address associated with
+        // hostname" (glibc) or "Name has no usable address" (musl).
         let text = e.to_string();
-        if text.contains("not known") || text.contains("No address associated") {
+        if text.contains("not known")
+            || text.contains("No address associated")
+            || text.contains("Name does not resolve")
+            || text.contains("Name has no usable address")
+        {
             return LookupError::NotFound;
         }
     }
@@ -325,14 +330,23 @@ mod tests {
             let gai = |text: &str| {
                 std::io::Error::other(format!("failed to lookup address information: {text}"))
             };
-            assert_eq!(
-                classify(gai("Name or service not known")),
-                LookupError::NotFound
-            );
-            assert!(matches!(
-                classify(gai("Temporary failure in name resolution")),
-                LookupError::Failed(_)
-            ));
+            // glibc, macOS/BSD, then musl (the static Linux release build).
+            for text in [
+                "Name or service not known",
+                "No address associated with hostname",
+                "nodename nor servname provided, or not known",
+                "Name does not resolve",
+                "Name has no usable address",
+            ] {
+                assert_eq!(classify(gai(text)), LookupError::NotFound, "{text}");
+            }
+            // EAI_AGAIN as glibc and musl word it: may work next time.
+            for text in ["Temporary failure in name resolution", "Try again"] {
+                assert!(
+                    matches!(classify(gai(text)), LookupError::Failed(_)),
+                    "{text}"
+                );
+            }
         }
     }
 }
