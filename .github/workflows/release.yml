@@ -4,10 +4,18 @@ on:
   push:
     tags:
       - 'v*'
-  # Run by hand, this does one of two things:
+  # Run by hand, this does one of four things:
   # - with sign_test: build, test, sign and verify the exe on the chosen
   #   branch and keep it as a build artifact, to check the Azure signing
   #   still works. Nothing is released, committed or submitted.
+  # - with windows_test: a dry run of the Windows release. The same signed
+  #   build, packaged as a release packages it (versioned zip, README
+  #   version) and kept, with its SHA256SUMS.txt line, as a build artifact.
+  #   Nothing is released, committed or submitted to winget.
+  # - with linux_test: a dry run of the Linux release. Build, test and check
+  #   the static musl binary on the chosen branch and keep it, with its
+  #   SHA256SUMS.txt line, as a build artifact. Nothing is released,
+  #   committed or submitted.
   # - otherwise: submit an existing release `version` to winget (a dry run
   #   unless dry_run is turned off).
   workflow_dispatch:
@@ -16,8 +24,16 @@ on:
         description: 'Sign test only: build, sign and verify, publish nothing'
         type: boolean
         default: false
+      windows_test:
+        description: 'Windows dry run only: build, sign and package the release zip, publish nothing, no winget'
+        type: boolean
+        default: false
+      linux_test:
+        description: 'Linux dry run only: build, test and check the static Linux binary, publish nothing'
+        type: boolean
+        default: false
       version:
-        description: 'Version to submit to winget (e.g. 0.1.0); not used by the sign test'
+        description: 'Version to submit to winget (e.g. 0.1.0); not used by the sign test or the dry runs'
         required: false
       dry_run:
         description: 'Dry run winget submission (skip PR creation)'
@@ -85,15 +101,15 @@ jobs:
       contents: read
     uses: ./.github/workflows/ci.yml
 
-  # On a tag push, after the guard and CI pass. Run by hand with sign_test,
-  # on its own (guard and CI are skipped): the same steps, so the test
-  # signs exactly as a release does.
+  # On a tag push, after the guard and CI pass. Run by hand with sign_test
+  # or windows_test, on its own (guard and CI are skipped): the same steps,
+  # so the test signs exactly as a release does.
   build:
     name: Build Windows
     if: >-
       ${{ !cancelled() && (
         (github.event_name == 'push' && needs.guard.result == 'success' && needs.ci.result == 'success') ||
-        (github.event_name == 'workflow_dispatch' && inputs.sign_test)
+        (github.event_name == 'workflow_dispatch' && (inputs.sign_test || inputs.windows_test))
       ) }}
     needs: [guard, ci]
     runs-on: windows-latest
@@ -183,43 +199,105 @@ jobs:
           $lines -join "`n" | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
           Write-Output "::notice::Sign test passed: signed by $($cert.Subject), certificate valid until $($cert.NotAfter.ToString('u'))"
 
+      # The version the zip is named for: the tag on a release, on a Windows
+      # dry run the one a release of this branch would get (Cargo.toml's),
+      # and on a sign test none ('sign-test': it is not a release build).
+      - name: Get version
+        id: version
+        shell: bash
+        env:
+          REF: ${{ github.ref_name }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.windows_test }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
+            tag="$REF"
+          elif [ "$DRY_RUN" = "true" ]; then
+            tag="v$(awk -F'"' '/^\[package\]/{p=1; next} /^\[/{p=0} p && /^version *=/{print $2; exit}' Cargo.toml)"
+          else
+            echo "tag=sign-test" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || { echo "::error::'$tag' is not a version"; exit 1; }
+          got=$(target/x86_64-pc-windows-msvc/release/bunker.exe --version | tr -d '\r')
+          [ "$got" = "bunker ${tag#v}" ] || { echo "::error::--version says '$got', the release is $tag"; exit 1; }
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
       # The tag is passed through the environment, never pasted into the
       # script, so its text cannot become code.
       - name: Update README version
-        if: ${{ github.event_name == 'push' }}
+        if: ${{ github.event_name == 'push' || inputs.windows_test }}
         shell: pwsh
         env:
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ steps.version.outputs.tag }}
         run: |
           (Get-Content README.md) -replace '\$VERSION = "v[^"]*"', ('$VERSION = "' + $env:TAG + '"') | Set-Content README.md
 
+      # A Windows dry run also keeps the zip's SHA256SUMS.txt line, so the
+      # artifact can be served to install.ps1 as a BUNKER_BASE_URL mirror.
+      # A release doesn't: its release job writes one file for both assets.
       - name: Prepare artifact
         shell: pwsh
         env:
-          # A sign test runs on a branch, not a tag: name the zip for what
-          # it is.
-          TAG: ${{ github.event_name == 'push' && github.ref_name || 'sign-test' }}
+          TAG: ${{ steps.version.outputs.tag }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.windows_test }}
         run: |
           mkdir dist
           copy target\x86_64-pc-windows-msvc\release\bunker.exe dist\
           copy README.md dist\
           cd dist
-          7z a "bunker-$env:TAG-x86_64-pc-windows-msvc.zip" bunker.exe README.md
+          $zip = "bunker-$env:TAG-x86_64-pc-windows-msvc.zip"
+          7z a $zip bunker.exe README.md
+          if ($LASTEXITCODE -ne 0) { throw "7z failed" }
+          if ($env:DRY_RUN -eq 'true') {
+            $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+            # sha256sum's format, with LF, as the release's SHA256SUMS.txt.
+            [IO.File]::WriteAllText("$PWD\SHA256SUMS.txt", "$hash  $zip`n")
+            Get-Content SHA256SUMS.txt
+          }
 
       - name: Upload artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: bunker-x86_64-pc-windows-msvc
-          path: dist/bunker-*
-          # A sign test's exe is only for checking: keep it a week (0 is the
-          # repository's default, for releases).
+          path: |
+            dist/bunker-*
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          # A sign test's or dry run's exe is only for checking: keep it a
+          # week (0 is the repository's default, for releases).
           retention-days: ${{ github.event_name == 'workflow_dispatch' && 7 || 0 }}
 
+      - name: Windows dry run summary
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.windows_test }}
+        shell: pwsh
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          $zip = Get-Item "dist\bunker-$env:TAG-x86_64-pc-windows-msvc.zip"
+          $hash = ((Get-Content dist\SHA256SUMS.txt) -split '\s+')[0]
+          $lines = @(
+            "### Windows dry run: passed",
+            "",
+            "- Asset: ``$($zip.Name)`` ($($zip.Length) bytes)",
+            "- ``--version``: $(& target\x86_64-pc-windows-msvc\release\bunker.exe --version)",
+            "- SHA-256: ``$hash``",
+            "",
+            "Nothing was released, and nothing was submitted to winget. The zip and its SHA256SUMS.txt are in the build artifact."
+          )
+          $lines -join "`n" | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+          Write-Output "::notice::Windows dry run passed: $($zip.Name)"
+
   # The static Linux binary install.sh downloads: musl, tokio backend (no
-  # io_uring), so it runs on any x86_64 kernel and distribution.
+  # io_uring), so it runs on any x86_64 kernel and distribution. On a tag
+  # push, after the guard and CI pass. Run by hand with linux_test, on its
+  # own (guard and CI are skipped): the same steps, a dry run of the release.
   build-linux:
     name: Build Linux (static musl)
-    if: ${{ github.event_name == 'push' }}
+    if: >-
+      ${{ !cancelled() && (
+        (github.event_name == 'push' && needs.guard.result == 'success' && needs.ci.result == 'success') ||
+        (github.event_name == 'workflow_dispatch' && inputs.linux_test)
+      ) }}
     needs: [guard, ci]
     runs-on: ubuntu-latest
     permissions:
@@ -245,9 +323,24 @@ jobs:
       - name: Build
         run: cargo build --locked --release --target x86_64-unknown-linux-musl
 
+      # The version the asset is named for: the tag on a release, and on a
+      # dry run the one a release of this branch would get (Cargo.toml's).
+      - name: Get version
+        id: version
+        env:
+          REF: ${{ github.ref_name }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
+            tag="$REF"
+          else
+            tag="v$(awk -F'"' '/^\[package\]/{p=1; next} /^\[/{p=0} p && /^version *=/{print $2; exit}' Cargo.toml)"
+          fi
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || { echo "::error::'$tag' is not a version"; exit 1; }
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
       - name: Check the binary is static and its version
         env:
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ steps.version.outputs.tag }}
         run: |
           bin=target/x86_64-unknown-linux-musl/release/bunker
           file "$bin"
@@ -256,18 +349,48 @@ jobs:
           [ "$got" = "bunker ${TAG#v}" ] || { echo "::error::--version says '$got', the tag is $TAG"; exit 1; }
 
       # The name install.sh looks for in SHA256SUMS.txt (and dist.sh makes).
+      # A dry run also keeps the binary's SHA256SUMS.txt line, so the
+      # artifact can be served to install.sh as a BUNKER_BASE_URL mirror. A
+      # release doesn't: its release job writes one file for both assets.
       - name: Prepare artifact
         env:
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ steps.version.outputs.tag }}
         run: |
           mkdir dist
           cp target/x86_64-unknown-linux-musl/release/bunker "dist/bunker-$TAG-linux-x86_64"
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            (cd dist && sha256sum "bunker-$TAG-linux-x86_64" > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          fi
 
       - name: Upload artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: bunker-linux-x86_64
-          path: dist/bunker-*
+          path: |
+            dist/bunker-*
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          # A dry run's binary is only for checking: keep it a week (0 is the
+          # repository's default, for releases).
+          retention-days: ${{ github.event_name == 'workflow_dispatch' && 7 || 0 }}
+
+      - name: Linux dry run summary
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          bin="dist/bunker-$TAG-linux-x86_64"
+          {
+            echo "### Linux dry run: passed"
+            echo ""
+            echo "- Asset: \`bunker-$TAG-linux-x86_64\` ($(stat -c %s "$bin") bytes)"
+            echo "- \`--version\`: $("$bin" --version)"
+            echo "- Linking: $(file -b "$bin" | cut -d, -f1-4)"
+            echo "- SHA-256: \`$(cut -d' ' -f1 dist/SHA256SUMS.txt)\`"
+            echo ""
+            echo "Nothing was released. The binary and its SHA256SUMS.txt are in the build artifact."
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::notice::Linux dry run passed: bunker-$TAG-linux-x86_64"
 
   release:
     name: Create Release
@@ -362,7 +485,7 @@ jobs:
   winget:
     name: Publish to winget
     needs: release
-    if: ${{ always() && ((github.event_name == 'workflow_dispatch' && !inputs.sign_test) || (github.event_name == 'push' && needs.release.result == 'success' && !contains(github.ref_name, '-'))) }}
+    if: ${{ always() && ((github.event_name == 'workflow_dispatch' && !inputs.sign_test && !inputs.windows_test && !inputs.linux_test) || (github.event_name == 'push' && needs.release.result == 'success' && !contains(github.ref_name, '-'))) }}
     runs-on: ubuntu-latest
     # GITHUB_TOKEN only downloads the release asset; the winget fork is
     # written with WINGET_TOKEN.
