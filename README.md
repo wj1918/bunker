@@ -61,111 +61,73 @@ When a listener cannot start, the error says why and what to change: a port alre
 
 ### Step 1: Install
 
-**One-liner (PowerShell):**
+**Recommended — one-liner.** It downloads the latest release zip, verifies its SHA-256 against `SHA256SUMS.txt` and the Authenticode signature of `bunker.exe` (a changed or broken signature stops the install; an unsigned build warns), installs to `%LOCALAPPDATA%\Programs\Bunker` (per-user, no administrator rights — see [Download from GitHub Releases](#download-from-github-releases) for why that folder), and adds it to your user PATH. Open a new terminal afterwards. Re-running updates in place (it stops if that `bunker.exe` is running).
 
 ```powershell
 irm https://raw.githubusercontent.com/wj1918/bunker/main/install.ps1 | iex
 ```
 
-**One-liner (Command Prompt):**
-
 ```bat
 curl -fsSL https://raw.githubusercontent.com/wj1918/bunker/main/install.cmd -o install.cmd && install.cmd && del install.cmd
 ```
 
-Both download the latest release zip and verify its SHA-256 against `SHA256SUMS.txt` and the Authenticode signature of `bunker.exe`. A changed or broken signature stops the install; an unsigned build installs with a warning. They install to `%LOCALAPPDATA%\Programs\Bunker` (no administrator rights; see Option C for why this folder) and add it to your user PATH, so open a new terminal and run `bunker`. Re-running updates in place; it stops if that `bunker.exe` is running.
+With no config yet, the installer writes one (`bunker init` — DNS off for a normal-user install, on when elevated); an existing config is never touched. See [Step 2](#step-2-configure-configyaml) for the config. Environment variables tune the install:
 
-If you have no config yet, they write `%USERPROFILE%\.bunker\config.yaml` with `bunker init lan` (`loopback` when there is no single LAN interface). From a normal PowerShell or Command Prompt the DNS server is written switched off (`--no-dns`), since this is a per-user install; from an elevated (administrator) one it is on, as with winget. An existing config is never touched. To serve DNS later, set `dns.enabled: true` and run `bunker firewall add`.
-
-Pin a version, or install from your own mirror:
+| Variable | Effect |
+| --- | --- |
+| `BUNKER_VERSION` | Install a specific version (e.g. `0.2.0`) instead of the latest |
+| `BUNKER_BASE_URL` | Install from your own mirror (holds the zip, `SHA256SUMS.txt` and `install.ps1`) |
+| `BUNKER_INSTALL_DIR` | Install into another folder |
+| `BUNKER_NO_MODIFY_PATH=1` | Leave PATH unchanged |
+| `BUNKER_CONFIG=<path>` | Write the config elsewhere |
+| `BUNKER_NO_INIT=1` | Don't write a config |
 
 ```powershell
 $env:BUNKER_VERSION = '0.2.0'; irm https://raw.githubusercontent.com/wj1918/bunker/main/install.ps1 | iex
-$env:BUNKER_BASE_URL = 'http://host:port'; irm http://host:port/install.ps1 | iex   # mirror holds the zip, SHA256SUMS.txt and install.ps1
+$env:BUNKER_BASE_URL = 'http://host:port'; irm http://host:port/install.ps1 | iex
 ```
 
 ```bat
 install.cmd 0.2.0
 ```
 
-`BUNKER_INSTALL_DIR` picks another folder, `BUNKER_NO_MODIFY_PATH=1` leaves PATH alone, `BUNKER_CONFIG=<path>` writes the config elsewhere, and `BUNKER_NO_INIT=1` writes none. To remove it, delete the folder and its PATH entry; your config under `%USERPROFILE%\.bunker\` is left untouched.
+To remove it, delete the folder and its PATH entry; your config under `%USERPROFILE%\.bunker\` is left untouched.
 
-**Option A: Install via [winget](https://learn.microsoft.com/en-us/windows/package-manager/winget/)**
+**Other ways to install** — none of these write a config, so run `bunker init` once afterwards ([Step 2](#step-2-configure-configyaml)):
 
-```powershell
-winget install Bunker.Bunker
-```
+- **[winget](https://learn.microsoft.com/en-us/windows/package-manager/winget/)**: `winget install Bunker.Bunker`
+- **[Scoop](https://scoop.sh)**: `scoop bucket add bunker https://github.com/wj1918/bunker` then `scoop install bunker`. Places `bunker.exe` in Scoop's app directory; the zip ships only the binary and this README, and your config lives separately so it survives `scoop update`.
+- **[GitHub Releases](https://github.com/wj1918/bunker/releases)** — download and verify by hand (below).
+- **Build from source** (below).
 
-**Option B: Install via [Scoop](https://scoop.sh)**
+#### Download from GitHub Releases
 
-```powershell
-scoop bucket add bunker https://github.com/wj1918/bunker
-scoop install bunker
-```
-
-Scoop places `bunker.exe` in its app directory. The release zip ships only the binary and this README; your config lives separately at `%USERPROFILE%\.bunker\config.yaml`, so it survives `scoop update`. Bootstrap it with:
+Install into a folder only you can write to. `%LOCALAPPDATA%\Programs` is one — it lives in your profile, where other users have no access. Avoid a world-writable folder at the drive root such as `C:\Bunker`: by default any signed-in user could replace `bunker.exe` (which your startup entry runs at sign-in) or plant a DLL beside it that would run with administrator rights the next time you approve the `bunker firewall` UAC prompt. Bunker guards against this — it warns at startup when accounts other than you and the administrators can change its folder, and `bunker firewall` makes you type `yes` before elevating from such a folder.
 
 ```powershell
-bunker init
-notepad "$env:USERPROFILE\.bunker\config.yaml"
-```
-
-**Option C: Download from [GitHub Releases](https://github.com/wj1918/bunker/releases)**
-
-Install into a folder only you can write to. `%LOCALAPPDATA%\Programs` is one: it lives in your profile, where other users have no access. Avoid a new folder at the top of the drive, such as `C:\Bunker`. By default every signed-in user may modify a folder created there. Anyone could then replace `bunker.exe`, which your startup entry runs at sign-in. They could also plant a DLL beside it, which would run with administrator rights the next time you approve the UAC prompt for `bunker firewall`. Bunker checks this: it warns at startup when accounts other than you and the administrators can change its folder, and `bunker firewall` asks you to type `yes` before it asks for administrator rights from such a folder.
-
-```powershell
-$dir = "$env:LOCALAPPDATA\Programs\Bunker"
-New-Item -ItemType Directory $dir -Force
-cd $dir
-
-# Download the latest release
+$dir = "$env:LOCALAPPDATA\Programs\Bunker"; New-Item -ItemType Directory $dir -Force; cd $dir
 $VERSION = "v0.2.0"
-Invoke-WebRequest -Uri "https://github.com/wj1918/bunker/releases/download/$VERSION/bunker-$VERSION-x86_64-pc-windows-msvc.zip" -OutFile bunker.zip
+Invoke-WebRequest "https://github.com/wj1918/bunker/releases/download/$VERSION/bunker-$VERSION-x86_64-pc-windows-msvc.zip" -OutFile bunker.zip
+(Get-FileHash bunker.zip -Algorithm SHA256).Hash   # compare to SHA256SUMS.txt on the release page
+Expand-Archive bunker.zip -DestinationPath .; Remove-Item bunker.zip
 ```
 
-Verify download integrity before extracting:
-
-```powershell
-# Compare against SHA256SUMS.txt from the release page
-(Get-FileHash bunker.zip -Algorithm SHA256).Hash
-```
-
-Extract and clean up:
-
-```powershell
-Expand-Archive bunker.zip -DestinationPath .
-Remove-Item bunker.zip
-```
-
-The zip contains `bunker.exe` and `README.md`. Run `bunker init` to create `%USERPROFILE%\.bunker\config.yaml` from the embedded default template.
-
-If you already installed into `C:\Bunker`, move it, or restrict the folder so only administrators can change it. Run this in **PowerShell as Administrator**:
+The zip contains `bunker.exe` and `README.md`. If you already installed into `C:\Bunker`, restrict it (**PowerShell as Administrator**) — Bunker then can't write logs there, so keep `log_dir` elsewhere:
 
 ```powershell
 icacls C:\Bunker /inheritance:r /grant:r "Administrators:(OI)(CI)F" "SYSTEM:(OI)(CI)F" "${env:USERNAME}:(OI)(CI)RX"
 ```
 
-After that, Bunker can no longer write logs inside `C:\Bunker`, so keep `log_dir` elsewhere (see below).
-
-**Option D: Build from source**
+#### Build from source
 
 ```powershell
 git clone https://github.com/wj1918/bunker.git
 cd bunker
 cargo build --release
-
-$dir = "$env:LOCALAPPDATA\Programs\Bunker"
-New-Item -ItemType Directory $dir -Force
-copy target\release\bunker.exe $dir
+copy target\release\bunker.exe "$env:LOCALAPPDATA\Programs\Bunker\"
 ```
 
-On **Linux**, build with the `engine-uring` feature to use the `io_uring`
-backend (otherwise the build defaults to the portable tokio backend):
-
-```bash
-cargo build --release --features engine-uring
-```
+On Linux, add `--features engine-uring` for the io_uring backend (a plain build uses the portable tokio backend).
 
 ### Step 2: Configure `config.yaml`
 
