@@ -768,7 +768,11 @@ pub struct DnsFailoverConfig {
 }
 
 fn default_dns_timeout_ms() -> u64 {
-    2000 // 2 seconds per upstream
+    // 1 s per upstream: a reachable resolver answers in tens of ms, so a
+    // second is already generous, and a shorter wait means a flaky primary
+    // (e.g. an ISP resolver) fails over to the next one without stalling the
+    // lookup for long. Raise it for upstreams across a high-latency link.
+    1000
 }
 
 fn default_dns_max_retries() -> u32 {
@@ -1696,7 +1700,7 @@ dns:
     #[test]
     fn test_dns_failover_config_defaults() {
         let config = DnsFailoverConfig::default();
-        assert_eq!(config.timeout_ms, 2000);
+        assert_eq!(config.timeout_ms, 1000);
         assert_eq!(config.max_retries, 1);
         assert!(config.serve_stale);
     }

@@ -556,10 +556,15 @@ async fn resolve_target(
         return Ok(vec![addr]);
     }
     // `resolve_anywhere`, not `resolve`: io_uring workers are not tokio threads.
-    let ips = dns_client
-        .resolve_anywhere(host)
-        .await
-        .map_err(|_| AcquireErr::Failed("DNS lookup failed"))?;
+    // Separate "the name has no address" (NXDOMAIN/NODATA — the client asked
+    // for a name that doesn't resolve) from "the resolver failed" (timeout /
+    // SERVFAIL — a DNS problem), so the log tells an operator which it was.
+    let ips = dns_client.resolve_anywhere(host).await.map_err(|e| {
+        AcquireErr::Failed(match e {
+            crate::error::DnsError::NoAddress => "DNS name not found (NXDOMAIN)",
+            _ => "DNS lookup failed",
+        })
+    })?;
     if ips.is_empty() {
         return Err(AcquireErr::Failed("DNS lookup returned no addresses"));
     }

@@ -155,7 +155,7 @@ dns:
     max_ttl_seconds: 86400            # Ceiling TTL (24h)
 
   failover:
-    timeout_ms: 2000                  # Per upstream
+    timeout_ms: 1000                  # Per upstream (fail over quickly if one stalls)
     max_retries: 1                    # Retry entire chain once
     serve_stale: true                 # Return expired cache on total failure
 

@@ -114,6 +114,11 @@ pub enum DnsError {
     QueryTypeBlocked(String),
     /// All upstream servers failed
     UpstreamFailed,
+    /// An upstream answered, but the name has no address record: NXDOMAIN
+    /// ("no such name") or NODATA (the name exists with no A/AAAA). The name
+    /// was resolved; it simply has nothing to connect to. Distinct from
+    /// `UpstreamFailed`, which is a resolver problem (timeout/SERVFAIL).
+    NoAddress,
     /// The upstreams were not asked: they have stopped answering, and
     /// lookups fail at once until they answer again.
     UpstreamsNotAnswering,
@@ -133,6 +138,7 @@ impl fmt::Display for DnsError {
                 write!(f, "DNS query type blocked: {}", qtype)
             }
             DnsError::UpstreamFailed => write!(f, "All upstream DNS servers failed"),
+            DnsError::NoAddress => write!(f, "name has no address record (NXDOMAIN/NODATA)"),
             DnsError::UpstreamsNotAnswering => {
                 write!(f, "Upstream DNS servers are not answering")
             }

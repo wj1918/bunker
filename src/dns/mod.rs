@@ -57,7 +57,14 @@ pub async fn os_resolve(
     //    limit on lookups at once (see `os`).
     let mut ips: Vec<IpAddr> = os::lookup(host)
         .await
-        .map_err(|e| std::io::Error::other(e.to_string()))?;
+        // Keep "no such name" distinct from a lookup failure, so the caller
+        // can tell NXDOMAIN/NODATA from a resolver problem (ErrorKind::NotFound).
+        .map_err(|e| match e {
+            os::LookupError::NotFound => {
+                std::io::Error::new(std::io::ErrorKind::NotFound, e.to_string())
+            }
+            other => std::io::Error::other(other.to_string()),
+        })?;
 
     // 3. Sort v4-first so the result is deterministic across the
     //    OS-lookup path and the cache-hit path (cache walks A then AAAA).

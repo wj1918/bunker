@@ -124,9 +124,14 @@ impl DnsClient {
                 resolve_via_upstream(host, cache, upstreams, failover, resolver, *enable_logging)
                     .await
             }
-            DnsClient::Os { cache } => crate::dns::os_resolve(host, cache.as_ref())
-                .await
-                .map_err(|e| DnsError::ParseError(e.to_string())),
+            DnsClient::Os { cache } => {
+                crate::dns::os_resolve(host, cache.as_ref())
+                    .await
+                    .map_err(|e| match e.kind() {
+                        std::io::ErrorKind::NotFound => DnsError::NoAddress,
+                        _ => DnsError::UpstreamFailed,
+                    })
+            }
         }
     }
 }
@@ -249,15 +254,28 @@ async fn resolve_via_upstream(
 
     // Extract whatever IPs we got — partial success (just A or just AAAA) is
     // still useful; the proxy can connect to whichever family succeeded.
+    // An `Ok` here is a definitive answer from an upstream: SERVFAIL/REFUSED
+    // count as failures (`Err`) in the forwarder, so `Ok` means NOERROR or
+    // NXDOMAIN — the name was resolved, whatever records it holds.
     let mut ips = Vec::new();
-    if let Ok(bytes) = a_result {
-        ips.extend(extract_ips(&bytes, RecordType::A));
+    let mut answered = false;
+    if let Ok(bytes) = &a_result {
+        answered = true;
+        ips.extend(extract_ips(bytes, RecordType::A));
     }
-    if let Ok(bytes) = aaaa_result {
-        ips.extend(extract_ips(&bytes, RecordType::AAAA));
+    if let Ok(bytes) = &aaaa_result {
+        answered = true;
+        ips.extend(extract_ips(bytes, RecordType::AAAA));
     }
     if ips.is_empty() {
-        return Err(DnsError::UpstreamFailed);
+        // An upstream answered but there is no A/AAAA record (NXDOMAIN or
+        // NODATA) — the name resolved to nothing. That is not the same as
+        // every upstream failing (timeout/SERVFAIL), so say which it was.
+        return Err(if answered {
+            DnsError::NoAddress
+        } else {
+            DnsError::UpstreamFailed
+        });
     }
 
     // Stable sort v4-first so callers see a deterministic order regardless
@@ -354,6 +372,18 @@ mod tests {
         let client = DnsClient::new_os(None);
         let ips = client.resolve("localhost").await.unwrap();
         assert!(!ips.is_empty());
+    }
+
+    // A name that does not exist is reported as NoAddress (NXDOMAIN/NODATA),
+    // not UpstreamFailed: the resolver worked, the name has no address. The
+    // proxy logs the two differently. RFC 2606 reserves .invalid.
+    #[tokio::test]
+    async fn os_variant_nonexistent_name_is_no_address() {
+        let client = DnsClient::new_os(None);
+        match client.resolve("nope.invalid").await {
+            Err(DnsError::NoAddress) => {}
+            other => panic!("expected NoAddress, got {other:?}"),
+        }
     }
 
     #[tokio::test]
