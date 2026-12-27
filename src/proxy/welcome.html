@@ -76,9 +76,9 @@ setx NO_PROXY {{NO_PROXY}}</pre></div>
   <div class="snip"><pre>netsh winhttp set proxy proxy-server="{{PROXY_HOST_PORT}}" bypass-list="&lt;local&gt;"</pre></div>
 
   <h3>Per-application proxy settings</h3>
-    <p><b>Git SSH (via CONNECT tunnel)</b>: add to <code>%USERPROFILE%\.ssh\config</code> (<code>connect</code> comes with Git for Windows):</p>
+    <p><b>Git SSH (via CONNECT tunnel)</b>: add to <code>%USERPROFILE%\.ssh\config</code>. <code>connect.exe</code> comes with Git for Windows but isn't on the PATH, so give its full path; then both Windows' own <code>ssh</code> and Git Bash find it. (Older versions of Git for Windows have it in <code>mingw64\bin</code> instead of <code>ucrt64\bin</code>.)</p>
     <div class="snip"><pre>Host github.com gitlab.com bitbucket.org
-    ProxyCommand connect -H {{PROXY_HOST_PORT}} %h %p</pre></div>
+    ProxyCommand "C:\Program Files\Git\ucrt64\bin\connect.exe" -H {{PROXY_HOST_PORT}} %h %p</pre></div>
     <p><b>Git (HTTPS)</b> uses the variables above. If the proxy is your only way to the internet, Windows can't check whether certificates are revoked, and git fails with <code>CRYPT_E_REVOCATION_OFFLINE</code>. Then switch Git to OpenSSL:</p>
     <div class="snip"><pre>git config --global http.sslBackend openssl</pre></div>
     <p><b>winget</b> uses the proxy from Settings above.</p>

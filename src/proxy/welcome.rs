@@ -835,7 +835,10 @@ mod tests {
         assert!(out.contains("http://192.0.2.5:18080/proxy.pac"));
         assert!(out.contains("export https_proxy=http://192.0.2.5:18080\n"));
         assert!(out.contains("ProxyCommand nc -X connect -x 192.0.2.5:18080 %h %p"));
-        assert!(out.contains("ProxyCommand connect -H 192.0.2.5:18080 %h %p"));
+        // Windows: connect.exe by full path, which Windows' own ssh needs.
+        assert!(out.contains(
+            "ProxyCommand \"C:\\Program Files\\Git\\ucrt64\\bin\\connect.exe\" -H 192.0.2.5:18080 %h %p"
+        ));
         assert!(out.contains("curl -x http://192.0.2.5:18080 https://httpbin.org/ip"));
         // IPv6: brackets in URLs, none in host fields.
         let out = page(None, "[2001:db8::5]:18080");
