@@ -237,6 +237,18 @@ impl Config {
                 .parse::<std::net::SocketAddr>()
                 .map_err(|_| format!("proxy.listen {:?} is not ip:port", self.proxy.listen))?;
         }
+        if let Some(parent) = &self.proxy.upstream_proxy {
+            let addr = parent.parse::<std::net::SocketAddr>().map_err(|_| {
+                format!(
+                    "proxy.upstream_proxy {parent:?} is not ip:port (hostnames are not supported)"
+                )
+            })?;
+            if self.proxy.enabled && self.proxy.listen.parse().ok() == Some(addr) {
+                return Err(format!(
+                    "proxy.upstream_proxy {parent:?} is this proxy's own listen address"
+                ));
+            }
+        }
         if let Some(n) = self.proxy.worker_threads {
             if !(1..=WORKER_THREADS_LIMIT).contains(&n) {
                 return Err(format!(
@@ -481,6 +493,14 @@ pub struct ProxyConfig {
     /// such requests, as before.
     #[serde(default = "default_welcome_page")]
     pub welcome_page: bool,
+    /// Send every outbound connection through another HTTP proxy, given as
+    /// `ip:port`: each one is opened as a CONNECT tunnel through it (plain
+    /// HTTP too). For a host that reaches the internet only through that
+    /// proxy. Private IP literals (loopback, the LAN) are still connected to
+    /// directly. Hostnames are resolved by the parent, so its own SSRF
+    /// settings guard against DNS rebinding. Left out = connect directly.
+    #[serde(default)]
+    pub upstream_proxy: Option<String>,
     /// Accepted so existing config files keep loading; it no longer selects
     /// anything. `false` used to switch to an older proxy implementation,
     /// which has been removed — it now only produces a startup warning.
@@ -524,6 +544,7 @@ impl Default for ProxyConfig {
             forwarded_for: default_forwarded_for(),
             worker_threads: None,
             welcome_page: default_welcome_page(),
+            upstream_proxy: None,
             engine: default_engine(),
         }
     }
@@ -2371,6 +2392,32 @@ app:
 
     fn config_from(yaml: &str) -> Config {
         serde_yaml_ng::from_str(yaml).unwrap()
+    }
+
+    /// `proxy.upstream_proxy` must be ip:port, and not the proxy itself.
+    #[test]
+    fn upstream_proxy_is_validated() {
+        let with = |parent: &str| {
+            config_from(&format!(
+                "proxy:\n  listen: \"0.0.0.0:8080\"\n  upstream_proxy: \"{parent}\"\n"
+            ))
+        };
+        let ok = with("192.168.50.1:8080");
+        assert!(ok.validate().is_ok());
+        assert_eq!(
+            ok.proxy.upstream_proxy.as_deref(),
+            Some("192.168.50.1:8080")
+        );
+        assert!(with("[2001:db8::1]:3128").validate().is_ok());
+        for bad in ["proxy.lan:8080", "192.168.50.1", "http://192.168.50.1:8080"] {
+            let err = with(bad).validate().unwrap_err();
+            assert!(err.contains("upstream_proxy"), "{bad}: {err}");
+        }
+        assert!(with("0.0.0.0:8080")
+            .validate()
+            .unwrap_err()
+            .contains("own listen address"));
+        assert_eq!(config_from("proxy: {}\n").proxy.upstream_proxy, None);
     }
 
     /// Regression: an allowlist entry with a typo was accepted and then never

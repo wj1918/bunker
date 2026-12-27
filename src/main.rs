@@ -577,6 +577,12 @@ async fn serve(cli: &Cli) -> Result<(), BoxError> {
         pool_idle_timeout: std::time::Duration::from_secs(pool.idle_timeout_seconds),
         pool_max_lifetime: std::time::Duration::from_secs(pool.max_lifetime_seconds),
         connect_timeout: std::time::Duration::from_secs(pool.connect_timeout_seconds),
+        // Checked as ip:port by `Config::validate` at load.
+        upstream_proxy: config
+            .proxy
+            .upstream_proxy
+            .as_deref()
+            .and_then(|p| p.parse().ok()),
         header_read_timeout: std::time::Duration::from_secs(sec.header_read_timeout_seconds),
         upstream_read_timeout: std::time::Duration::from_secs(sec.upstream_read_timeout_seconds),
         client_idle_timeout: std::time::Duration::from_secs(sec.client_idle_timeout_seconds),
@@ -591,6 +597,9 @@ async fn serve(cli: &Cli) -> Result<(), BoxError> {
         welcome: proxy::welcome::WelcomeConfig::from_config(&config),
     });
     println!("Proxy engine: {backend_name}, {threads} threads");
+    if let Some(parent) = engine_cfg.upstream_proxy {
+        println!("Upstream proxy: {parent} (every outbound connection goes through it)");
+    }
     // The "Ready" block: proxy URL, DNS, allowed clients, the welcome page
     // URL and an example. The only place the listen addresses are printed.
     let lan = listen_addr

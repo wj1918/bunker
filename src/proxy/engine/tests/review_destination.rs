@@ -63,7 +63,7 @@ fn resolve(
 }
 
 fn is_blocked(r: &Result<Vec<SocketAddr>, AcquireErr>) -> bool {
-    matches!(r, Err(AcquireErr::Blocked))
+    matches!(r, Err(AcquireErr::Blocked(_)))
 }
 
 /// Run `proxy_forward` on a tokio runtime (so names can be resolved) for

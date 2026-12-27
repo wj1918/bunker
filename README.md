@@ -808,6 +808,22 @@ dns:
 
 Same warning as above: **do not enable Windows IP forwarding** on the Bunker host. Bunker is the bridge; the IP stack is not.
 
+### 3. Chaining: a Bunker inside the isolated zone
+
+A Bunker on a host that has no internet route of its own (a machine in the isolated zone above) can send everything through the outer Bunker:
+
+```yaml
+proxy:
+  listen: "0.0.0.0:8080"
+  upstream_proxy: "192.168.50.1:8080"   # the outer Bunker
+dns:
+  listen: "0.0.0.0:53"
+  upstreams:
+    - "192.168.50.1:53"                 # the outer Bunker's DNS
+```
+
+Every outbound connection is then a `CONNECT host:port` tunnel through the outer proxy, plain HTTP included. Private IP addresses (loopback, the LAN) are the exception: they are reached directly, as the welcome page's PAC file does, since the outer proxy can't reach this host's loopback. Because plain HTTP is tunnelled too, the outer Bunker's `allowed_ports` must allow port 80 too (the default allows every port). Hostnames are resolved by the outer Bunker, not here, so protection against DNS rebinding comes from the outer Bunker's `block_private_ips`. The inner one still refuses private IP literals and its own `blocked_hosts`. A target the outer proxy refuses gets a 403 from the inner one too.
+
 ---
 
 ## Building

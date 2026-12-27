@@ -20,7 +20,7 @@ use crate::proxy::framing::{
 };
 use crate::proxy::welcome::{self, WelcomeConfig};
 use crate::security::{
-    is_blocked_target, is_source_ip_allowed, resolved_addrs_blocked, RateLimiter,
+    is_blocked_target, is_private_ip, is_source_ip_allowed, resolved_addrs_blocked, RateLimiter,
 };
 use bytes::{Buf, Bytes, BytesMut};
 use std::cell::RefCell;
@@ -49,6 +49,9 @@ pub struct EngineConfig {
     pub pool_max_lifetime: Duration,
     /// Upstream connect timeout; zero = no timeout.
     pub connect_timeout: Duration,
+    /// Parent proxy for every upstream connection (`proxy.upstream_proxy`):
+    /// each one is a CONNECT tunnel through it. `None` = connect directly.
+    pub upstream_proxy: Option<SocketAddr>,
     /// Time to receive a complete request head; zero = no limit (slowloris).
     pub header_read_timeout: Duration,
     /// Longest wait for the upstream to send more of a response (head or
@@ -452,6 +455,11 @@ pub trait Connect {
     fn connect_timeout(&self) -> Option<Duration> {
         None
     }
+    /// The parent proxy every upstream connection goes through
+    /// (`proxy.upstream_proxy`), or `None` to connect to targets directly.
+    fn upstream_proxy(&self) -> Option<SocketAddr> {
+        None
+    }
     /// Pump bytes both ways between an established client and upstream until
     /// both sides have closed (the CONNECT tunnel), or until nothing has
     /// moved either way for `idle`. Consumes both connections.
@@ -512,8 +520,9 @@ impl TunnelWatch {
 
 /// Outcome of resolving + validating a target before connecting.
 enum AcquireErr {
-    /// Blocked by SSRF (resolved to a private/internal IP — rebinding).
-    Blocked,
+    /// Blocked by SSRF (resolved to a private/internal IP — rebinding), or
+    /// refused by the parent proxy; the reason is logged.
+    Blocked(&'static str),
     /// DNS failure or connect failure (which one, for the log).
     Failed(&'static str),
 }
@@ -542,7 +551,7 @@ async fn resolve_target(
         // ::ffff:x.x.x.x mapped form) from slipping through.
         let addr = SocketAddr::new(ip, port);
         if resolved_addrs_blocked(&[addr], security).is_some() {
-            return Err(AcquireErr::Blocked);
+            return Err(AcquireErr::Blocked(REBINDING));
         }
         return Ok(vec![addr]);
     }
@@ -559,7 +568,7 @@ async fn resolve_target(
         .map(|ip| SocketAddr::new(ip, port))
         .collect();
     if resolved_addrs_blocked(&addrs, security).is_some() {
-        return Err(AcquireErr::Blocked);
+        return Err(AcquireErr::Blocked(REBINDING));
     }
     Ok(addrs)
 }
@@ -572,12 +581,108 @@ async fn connect_fresh<K: Connect>(
     security: &SecurityConfig,
     dns_client: &Arc<crate::dns::DnsClient>,
 ) -> Result<(K::Conn, std::time::Instant), AcquireErr> {
-    // The addresses were validated as a set, and it is these addresses that
-    // are connected to — no second resolution a rebinding answer could exploit.
-    // If the first is unreachable the next is tried: a host that publishes
-    // several addresses stays reachable when one of them is down.
-    let addrs = resolve_target(&target.host, target.port, security, dns_client).await?;
-    connect_first_reachable(connector, addrs).await
+    let (conn, created_at, early) = open_upstream(connector, target, security, dns_client).await?;
+    // Only a CONNECT tunnel can pass on bytes the far end sent unasked;
+    // before an HTTP request they could only be mistaken for its response.
+    if !early.is_empty() {
+        return Err(AcquireErr::Failed(
+            "parent proxy sent data before the request",
+        ));
+    }
+    Ok((conn, created_at))
+}
+
+/// Open a connection to `target`: directly, or through the parent proxy when
+/// `proxy.upstream_proxy` is set. Also returns the bytes that arrived with
+/// the parent's reply (an SSH server's banner can come in the same read).
+async fn open_upstream<K: Connect>(
+    connector: &K,
+    target: &Target,
+    security: &SecurityConfig,
+    dns_client: &Arc<crate::dns::DnsClient>,
+) -> Result<(K::Conn, std::time::Instant, BytesMut), AcquireErr> {
+    // Private addresses (loopback, the LAN) are reached directly even with a
+    // parent proxy, as the welcome page's PAC file does: the parent could not
+    // reach this host's loopback, and is not the way to the local network.
+    // Only literal IPs: a hostname is resolved by the parent.
+    let private_literal = target
+        .host
+        .parse::<IpAddr>()
+        .is_ok_and(|ip| is_private_ip(&ip));
+    let parent = connector.upstream_proxy().filter(|_| !private_literal);
+    let Some(parent) = parent else {
+        // The addresses were validated as a set, and it is these addresses
+        // that are connected to — no second resolution a rebinding answer
+        // could exploit. If the first is unreachable the next is tried: a
+        // host that publishes several addresses stays reachable when one of
+        // them is down.
+        let addrs = resolve_target(&target.host, target.port, security, dns_client).await?;
+        let (conn, created_at) = connect_first_reachable(connector, addrs).await?;
+        return Ok((conn, created_at, BytesMut::new()));
+    };
+    // Through a parent the hostname is resolved there, not here (this host
+    // may have no DNS of its own), so the rebinding check on resolved
+    // addresses is the parent's. A literal IP is still checked here.
+    if let Ok(ip) = target.host.parse::<IpAddr>() {
+        if resolved_addrs_blocked(&[SocketAddr::new(ip, target.port)], security).is_some() {
+            return Err(AcquireErr::Blocked(REBINDING));
+        }
+    }
+    let (mut conn, created_at) = connect_first_reachable(connector, vec![parent]).await?;
+    // The parent opens its own connection to the target before it answers,
+    // within its own connect timeout: allow for that and a little more.
+    let wait = connector.connect_timeout().map(|t| t * 2);
+    let early = parent_connect(&mut conn, target, wait).await?;
+    Ok((conn, created_at, early))
+}
+
+/// Largest reply head accepted from a parent proxy.
+const PARENT_REPLY_MAX: usize = 16 * 1024;
+
+/// Ask the parent proxy on `conn` for a tunnel to `target` and wait for its
+/// reply, within `wait`. Returns the bytes after the reply head. A 403 from
+/// the parent is a block (the client gets a 403 too); anything else but a
+/// 2xx is a failed connection.
+async fn parent_connect<C: ProxyIo>(
+    conn: &mut C,
+    target: &Target,
+    wait: Option<Duration>,
+) -> Result<BytesMut, AcquireErr> {
+    let authority = if target.host.contains(':') {
+        format!("[{}]:{}", target.host, target.port)
+    } else {
+        format!("{}:{}", target.host, target.port)
+    };
+    let request = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n");
+    let exchange = async {
+        conn.write_all(request.as_bytes()).await.ok()?;
+        let mut acc = BytesMut::with_capacity(1024);
+        loop {
+            let mut headers = [httparse::EMPTY_HEADER; 32];
+            let mut reply = httparse::Response::new(&mut headers);
+            match reply.parse(&acc) {
+                Ok(httparse::Status::Complete(head_len)) => {
+                    let code = reply.code?;
+                    return Some((code, acc.split_off(head_len)));
+                }
+                Ok(httparse::Status::Partial) if acc.len() < PARENT_REPLY_MAX => {}
+                _ => return None,
+            }
+            if conn.read_append(&mut acc).await.ok()? == 0 {
+                return None;
+            }
+        }
+    };
+    let answered = match wait {
+        Some(wait) => C::timeout(wait, exchange).await.flatten(),
+        None => exchange.await,
+    };
+    match answered {
+        Some((200..=299, early)) => Ok(early),
+        Some((403, _)) => Err(AcquireErr::Blocked(PARENT_REFUSED)),
+        Some(_) => Err(AcquireErr::Failed("parent proxy refused the tunnel")),
+        None => Err(AcquireErr::Failed("no reply from the parent proxy")),
+    }
 }
 
 /// Connect to the first of `addrs` that accepts, trying at most
@@ -1236,11 +1341,12 @@ pub async fn proxy_forward<K: Connect>(
                         park(&pool, held);
                     }
                     // Resolve + validate (rebinding) + connect to the tunnel target.
-                    let mut upstream =
-                        match connect_fresh(&connector, &target, security, dns_client).await {
-                            Ok((c, _)) => c, // tunnel conn isn't pooled; created_at unused
-                            Err(AcquireErr::Blocked) => {
-                                log_blocked(client_ip, &target, REBINDING);
+                    let (mut upstream, early) =
+                        match open_upstream(&connector, &target, security, dns_client).await {
+                            // A tunnel connection isn't pooled; created_at is unused.
+                            Ok((c, _, early)) => (c, early),
+                            Err(AcquireErr::Blocked(reason)) => {
+                                log_blocked(client_ip, &target, reason);
                                 reply(&mut client, RESP_403).await;
                                 break;
                             }
@@ -1253,6 +1359,14 @@ pub async fn proxy_forward<K: Connect>(
                     if write_client(&mut client, CONNECT_OK, client_timeout)
                         .await
                         .is_err()
+                    {
+                        break;
+                    }
+                    // Bytes the target sent with the parent proxy's reply.
+                    if !early.is_empty()
+                        && write_client(&mut client, &early, client_timeout)
+                            .await
+                            .is_err()
                     {
                         break;
                     }
@@ -1358,8 +1472,8 @@ pub async fn proxy_forward<K: Connect>(
         };
         let (mut conn, mut created_at, reused, mut shareable) = match acquired {
             Ok(acquired) => acquired,
-            Err(AcquireErr::Blocked) => {
-                log_blocked(client_ip, &target, REBINDING);
+            Err(AcquireErr::Blocked(reason)) => {
+                log_blocked(client_ip, &target, reason);
                 reply(&mut client, RESP_403).await;
                 break;
             }
@@ -1568,6 +1682,10 @@ fn park<C: ProxyIo>(pool: &SharedPool<C>, held: Held<C>) {
 
 /// Reason logged when a hostname resolved to a private/internal address.
 const REBINDING: &str = "resolved to a private/internal address";
+
+/// Reason logged when the parent proxy (`proxy.upstream_proxy`) refused the
+/// target with a 403.
+const PARENT_REFUSED: &str = "refused by the upstream proxy";
 
 /// A request the security policy refused. Always logged, whatever
 /// `log_requests` says: refusals are the audit trail of an egress proxy.
@@ -2375,6 +2493,7 @@ mod tokio_backend {
     pub struct TokioConnector {
         pub connect_timeout: std::time::Duration,
         pub tcp_keepalive: crate::config::TcpKeepaliveConfig,
+        pub upstream_proxy: Option<SocketAddr>,
     }
     impl Connect for TokioConnector {
         type Conn = TokioConn;
@@ -2395,6 +2514,9 @@ mod tokio_backend {
         }
         fn connect_timeout(&self) -> Option<std::time::Duration> {
             (!self.connect_timeout.is_zero()).then_some(self.connect_timeout)
+        }
+        fn upstream_proxy(&self) -> Option<SocketAddr> {
+            self.upstream_proxy
         }
         async fn tunnel(
             mut client: TokioConn,
@@ -2540,6 +2662,7 @@ mod tokio_backend {
                         let connector = TokioConnector {
                             connect_timeout: cfg.connect_timeout,
                             tcp_keepalive: cfg.tcp_keepalive.clone(),
+                            upstream_proxy: cfg.upstream_proxy,
                         };
                         tokio::task::spawn_local(async move {
                             let _g = guard;
@@ -2692,6 +2815,7 @@ mod tokio_backend {
 
             let on = TokioConnector {
                 connect_timeout: std::time::Duration::ZERO,
+                upstream_proxy: None,
                 tcp_keepalive: keepalive(true),
             };
             let conn = on.connect(addr).await.unwrap();
@@ -2707,6 +2831,7 @@ mod tokio_backend {
 
             let off = TokioConnector {
                 connect_timeout: std::time::Duration::ZERO,
+                upstream_proxy: None,
                 tcp_keepalive: keepalive(false),
             };
             let conn = off.connect(addr).await.unwrap();
@@ -3066,6 +3191,7 @@ mod monoio_backend {
     pub struct MonoConnector {
         pub connect_timeout: std::time::Duration,
         pub tcp_keepalive: crate::config::TcpKeepaliveConfig,
+        pub upstream_proxy: Option<SocketAddr>,
     }
     impl Connect for MonoConnector {
         type Conn = MonoConn;
@@ -3086,6 +3212,9 @@ mod monoio_backend {
         }
         fn connect_timeout(&self) -> Option<std::time::Duration> {
             (!self.connect_timeout.is_zero()).then_some(self.connect_timeout)
+        }
+        fn upstream_proxy(&self) -> Option<SocketAddr> {
+            self.upstream_proxy
         }
         async fn tunnel(client: MonoConn, upstream: MonoConn, idle: Option<std::time::Duration>) {
             // monoio has no copy_bidirectional: split each stream and run both
@@ -3232,6 +3361,7 @@ mod monoio_backend {
                         let connector = MonoConnector {
                             connect_timeout: cfg.connect_timeout,
                             tcp_keepalive: cfg.tcp_keepalive.clone(),
+                            upstream_proxy: cfg.upstream_proxy,
                         };
                         monoio::spawn(async move {
                             let _g = guard;
@@ -3502,7 +3632,7 @@ mod tests {
         // Native IPv4 private.
         assert!(matches!(
             block_on(resolve_target("127.0.0.1", 80, &sec, &dns)),
-            Err(AcquireErr::Blocked)
+            Err(AcquireErr::Blocked(_))
         ));
 
         // IPv4-mapped IPv6 private (the bypass class — the one we just fixed
@@ -3510,7 +3640,7 @@ mod tests {
         // resolve_target's literal-IP short-circuit).
         assert!(matches!(
             block_on(resolve_target("::ffff:127.0.0.1", 80, &sec, &dns)),
-            Err(AcquireErr::Blocked)
+            Err(AcquireErr::Blocked(_))
         ));
 
         // Public IP must pass through (literal-IP shortcut: doesn't call DnsClient).
@@ -3741,6 +3871,7 @@ mod tests {
             pool_idle_timeout: Duration::ZERO,
             pool_max_lifetime: Duration::ZERO,
             connect_timeout: Duration::ZERO,
+            upstream_proxy: None,
             header_read_timeout: Duration::ZERO,
             upstream_read_timeout: Duration::ZERO,
             client_idle_timeout: Duration::ZERO,
@@ -4775,6 +4906,134 @@ mod tests {
         let c = flaky(usize::MAX);
         assert!(block_on(connect_first_reachable(&c, addrs(10))).is_err());
         assert_eq!(c.attempts.get(), MAX_CONNECT_ATTEMPTS);
+    }
+
+    /// `parent_connect` asks for the tunnel in authority form and hands back
+    /// what came after the reply head; anything but a 2xx fails it.
+    #[test]
+    fn parent_proxy_tunnel_request_and_reply() {
+        let target = |host: &str| Target {
+            host: host.to_string(),
+            port: 22,
+        };
+        // A reply in two pieces, with the SSH banner behind it.
+        let mut conn = SharedConn::new(vec![
+            b"HTTP/1.0 200 Connection",
+            b" established\r\n\r\nSSH-2.0-x\r\n",
+        ]);
+        let early = block_on(parent_connect(&mut conn, &target("github.com"), None));
+        assert_eq!(&early.ok().unwrap()[..], b"SSH-2.0-x\r\n");
+        assert_eq!(
+            conn.written(),
+            "CONNECT github.com:22 HTTP/1.1\r\nHost: github.com:22\r\n\r\n"
+        );
+
+        let mut conn = SharedConn::new(vec![b"HTTP/1.1 200 OK\r\n\r\n"]);
+        assert!(
+            block_on(parent_connect(&mut conn, &target("2001:db8::1"), None))
+                .ok()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(conn
+            .written()
+            .starts_with("CONNECT [2001:db8::1]:22 HTTP/1.1\r\n"));
+
+        let refused = |reply: &'static [u8]| {
+            let mut conn = SharedConn::new(vec![reply]);
+            block_on(parent_connect(&mut conn, &target("example.com"), None)).err()
+        };
+        assert!(matches!(
+            refused(b"HTTP/1.1 403 Forbidden\r\n\r\n"),
+            Some(AcquireErr::Blocked(PARENT_REFUSED))
+        ));
+        assert!(matches!(
+            refused(b"HTTP/1.1 502 Bad Gateway\r\n\r\n"),
+            Some(AcquireErr::Failed("parent proxy refused the tunnel"))
+        ));
+        // Closed before a complete head, or not HTTP at all.
+        assert!(matches!(
+            refused(b"HTTP/1.1 200 OK\r\n"),
+            Some(AcquireErr::Failed("no reply from the parent proxy"))
+        ));
+        assert!(matches!(
+            refused(b"SSH-2.0-x\r\n\r\n"),
+            Some(AcquireErr::Failed("no reply from the parent proxy"))
+        ));
+    }
+
+    /// With a parent proxy, only the parent is connected to and the hostname
+    /// is not resolved here; a literal private IP is still refused without
+    /// any connection.
+    #[test]
+    fn upstream_proxy_connects_only_to_the_parent() {
+        struct ViaParent {
+            parent: SocketAddr,
+            dialed: RefCell<Vec<SocketAddr>>,
+            conn: SharedConn,
+        }
+        impl Connect for ViaParent {
+            type Conn = SharedConn;
+            async fn connect(&self, addr: SocketAddr) -> std::io::Result<SharedConn> {
+                self.dialed.borrow_mut().push(addr);
+                Ok(self.conn.clone())
+            }
+            fn upstream_proxy(&self) -> Option<SocketAddr> {
+                Some(self.parent)
+            }
+            async fn tunnel(_: SharedConn, _: SharedConn, _: Option<Duration>) {}
+        }
+        let via = ViaParent {
+            parent: SocketAddr::from(([192, 168, 1, 48], 8080)),
+            dialed: RefCell::new(vec![]),
+            conn: SharedConn::new(vec![b"HTTP/1.0 200 Connection established\r\n\r\n"]),
+        };
+        // `.invalid` never resolves, so success shows no lookup was made.
+        let dns = panic_client();
+        let sec = SecurityConfig {
+            block_private_ips: true,
+            ..SecurityConfig::default()
+        };
+        let host = Target {
+            host: "no-such-name.invalid".to_string(),
+            port: 80,
+        };
+        assert!(block_on(connect_fresh(&via, &host, &sec, &dns)).is_ok());
+        assert_eq!(*via.dialed.borrow(), vec![via.parent]);
+        assert!(via
+            .conn
+            .written()
+            .starts_with("CONNECT no-such-name.invalid:80 "));
+
+        let private = Target {
+            host: "10.0.0.5".to_string(),
+            port: 80,
+        };
+        assert!(matches!(
+            block_on(connect_fresh(&via, &private, &sec, &dns)),
+            Err(AcquireErr::Blocked(_))
+        ));
+        assert_eq!(
+            via.dialed.borrow().len(),
+            1,
+            "no connection for a blocked target"
+        );
+
+        // Allowed private addresses are connected to directly, not through
+        // the parent (which could not reach this host's loopback).
+        let open = SecurityConfig {
+            block_private_ips: false,
+            ..SecurityConfig::default()
+        };
+        let loopback = Target {
+            host: "127.0.0.2".to_string(),
+            port: 8000,
+        };
+        assert!(block_on(connect_fresh(&via, &loopback, &open, &dns)).is_ok());
+        assert_eq!(
+            via.dialed.borrow().last(),
+            Some(&SocketAddr::from(([127, 0, 0, 2], 8000)))
+        );
     }
 
     /// Regression: `GET https://...` on the proxy port went out in clear text.

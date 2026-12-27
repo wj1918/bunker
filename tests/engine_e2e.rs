@@ -183,6 +183,7 @@ struct Proxy {
     upstream_read_timeout: Duration,
     forwarded_for: bool,
     welcome_page: bool,
+    upstream_proxy: Option<SocketAddr>,
 }
 
 impl Default for Proxy {
@@ -194,6 +195,7 @@ impl Default for Proxy {
             upstream_read_timeout: Duration::from_secs(10),
             forwarded_for: true,
             welcome_page: true, // as shipped
+            upstream_proxy: None,
         }
     }
 }
@@ -226,6 +228,7 @@ impl Proxy {
             pool_idle_timeout: Duration::from_secs(30),
             pool_max_lifetime: Duration::from_secs(300),
             connect_timeout: Duration::from_secs(5),
+            upstream_proxy: self.upstream_proxy,
             header_read_timeout: Duration::from_secs(10),
             upstream_read_timeout: self.upstream_read_timeout,
             client_idle_timeout: Duration::from_secs(10),
@@ -524,6 +527,137 @@ fn connect_tunnel_carries_bytes_both_ways() {
             .unwrap();
         assert_eq!(read_sized_response(&mut client).1, b"OK");
     }
+}
+
+/// `proxy.upstream_proxy`: a child proxy that sends everything through a
+/// parent. Plain HTTP (with keep-alive reuse) and CONNECT both work. Targets
+/// are hostnames: a private IP literal would be connected to directly.
+#[test]
+fn requests_go_through_the_upstream_proxy() {
+    let origin = Origin::start();
+    let at = format!("localhost:{}", origin.addr.port());
+    let parent = Proxy::default().start();
+    let child = Proxy {
+        upstream_proxy: Some(parent),
+        ..Proxy::default()
+    }
+    .start();
+
+    let mut client = connect(child);
+    for _ in 0..3 {
+        let request = format!("GET http://{at}/ok HTTP/1.1\r\nHost: x\r\n\r\n");
+        client.write_all(request.as_bytes()).unwrap();
+        let (head, body) = read_sized_response(&mut client);
+        assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
+        assert_eq!(body, b"OK");
+    }
+
+    let mut client = connect(child);
+    client
+        .write_all(format!("CONNECT {at} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes())
+        .unwrap();
+    let mut established = [0u8; 39];
+    client.read_exact(&mut established).unwrap();
+    assert_eq!(&established, b"HTTP/1.0 200 Connection established\r\n\r\n");
+    client
+        .write_all(b"GET /ok HTTP/1.1\r\nHost: x\r\n\r\n")
+        .unwrap();
+    assert_eq!(read_sized_response(&mut client).1, b"OK");
+}
+
+/// A private IP literal is connected to directly: the parent proxy blocks
+/// private targets here, yet the request succeeds.
+#[test]
+fn upstream_proxy_is_bypassed_for_private_ip_literals() {
+    let origin = Origin::start();
+    let parent = Proxy {
+        block_private_ips: true,
+        ..Proxy::default()
+    }
+    .start();
+    let child = Proxy {
+        upstream_proxy: Some(parent),
+        ..Proxy::default()
+    }
+    .start();
+    let mut client = connect(child);
+    let request = format!("GET http://{}/ok HTTP/1.1\r\nHost: x\r\n\r\n", origin.addr);
+    client.write_all(request.as_bytes()).unwrap();
+    let (head, body) = read_sized_response(&mut client);
+    assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
+    assert_eq!(body, b"OK");
+}
+
+/// A server that speaks first (SSH sends its banner on connect): the banner
+/// can arrive together with the parent's 200, and must still reach the client.
+#[test]
+fn upstream_proxy_passes_on_a_banner_sent_before_the_client_speaks() {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let server_addr = server.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for stream in server.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let _ = stream.write_all(b"SSH-2.0-test\r\n");
+            let mut line = [0u8; 5];
+            if stream.read_exact(&mut line).is_ok() {
+                let _ = stream.write_all(&line); // echo
+            }
+        }
+    });
+    let parent = Proxy::default().start();
+    let child = Proxy {
+        upstream_proxy: Some(parent),
+        ..Proxy::default()
+    }
+    .start();
+    let mut client = connect(child);
+    client
+        .write_all(
+            format!(
+                "CONNECT localhost:{} HTTP/1.1\r\nHost: x\r\n\r\n",
+                server_addr.port()
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    let mut got = [0u8; 39 + 14];
+    client.read_exact(&mut got).unwrap();
+    assert_eq!(
+        &got[..],
+        b"HTTP/1.0 200 Connection established\r\n\r\nSSH-2.0-test\r\n"
+    );
+    client.write_all(b"hello").unwrap();
+    let mut echo = [0u8; 5];
+    client.read_exact(&mut echo).unwrap();
+    assert_eq!(&echo, b"hello");
+}
+
+/// A target the parent blocks gets a 403 from the child too, not a 502.
+#[test]
+fn upstream_proxy_block_is_a_403() {
+    let origin = Origin::start();
+    let parent = Proxy {
+        block_private_ips: true,
+        ..Proxy::default()
+    }
+    .start();
+    let child = Proxy {
+        upstream_proxy: Some(parent),
+        ..Proxy::default()
+    }
+    .start();
+    let mut client = connect(child);
+    let request = format!(
+        "GET http://localhost:{}/ok HTTP/1.1\r\nHost: x\r\n\r\n",
+        origin.addr.port()
+    );
+    client.write_all(request.as_bytes()).unwrap();
+    let response = read_to_close(&mut client);
+    assert!(
+        response.starts_with(b"HTTP/1.1 403 Forbidden"),
+        "{}",
+        String::from_utf8_lossy(&response)
+    );
 }
 
 #[test]

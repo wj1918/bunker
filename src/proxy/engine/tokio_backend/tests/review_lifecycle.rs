@@ -161,6 +161,7 @@ fn connect_timeout_of_zero_means_no_limit() {
     let connector = |secs| TokioConnector {
         connect_timeout: Duration::from_secs(secs),
         tcp_keepalive: crate::config::TcpKeepaliveConfig::default(),
+        upstream_proxy: None,
     };
     assert_eq!(connector(0).connect_timeout(), None);
     assert_eq!(connector(7).connect_timeout(), Some(Duration::from_secs(7)));

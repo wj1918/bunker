@@ -29,6 +29,14 @@ proxy:
   # in allowed_source_ips see it. false = off.
   welcome_page: true
 
+  # Send every outbound connection through another HTTP proxy (ip:port), for
+  # a host whose only way out is that proxy: each connection, plain HTTP
+  # too, is a CONNECT tunnel through it. Private IP addresses (loopback, the
+  # LAN) are still reached directly. Hostnames are resolved by the parent, so
+  # DNS-rebinding protection is the parent's block_private_ips.
+  # For DNS, list the parent's DNS server under dns.upstreams.
+  # upstream_proxy: "192.168.50.1:8080"
+
   # ---- access control & SSRF protection ----
   security:
     # Block CONNECT to private/internal IPs (127.x, 10.x, 172.16-31.x, 192.168.x, 169.254.x)
