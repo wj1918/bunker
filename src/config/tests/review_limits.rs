@@ -12,7 +12,7 @@ fn parse(yaml: &str) -> Config {
 fn connection_limit_defaults_match_the_documentation() {
     let sec = SecurityConfig::default();
     assert_eq!(sec.max_connections, 1000);
-    assert_eq!(sec.max_connections_per_client, 128);
+    assert_eq!(sec.max_connections_per_client, 512);
     assert_eq!(sec.tunnel_idle_timeout_seconds, 3600);
     assert_eq!(ConnectionPoolConfig::default().connect_timeout_seconds, 10);
 }

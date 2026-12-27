@@ -196,7 +196,7 @@ proxy:
     max_connections: 1000
     # Connections one client address may hold at once, so no single client
     # can take them all. Raise it for an address shared by many machines.
-    max_connections_per_client: 128
+    max_connections_per_client: 512
     # Raise above 30 if you tunnel over high-latency links
     # and see slowloris-style timeouts on legitimate POSTs.
     header_read_timeout_seconds: 30

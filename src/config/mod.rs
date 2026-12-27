@@ -826,7 +826,7 @@ pub struct SecurityConfig {
     #[serde(default = "default_max_connections")]
     pub max_connections: usize,
     /// Most connections one client address may hold open at once (0 =
-    /// unlimited, default 128). Without it a single client could take every
+    /// unlimited, default 512). Without it a single client could take every
     /// one of `max_connections` (idle CONNECT tunnels cost it nothing) and
     /// lock all others out. Browsers open at most about 32 at a time to a
     /// proxy; raise this for an address that stands for many machines (a
@@ -906,7 +906,7 @@ fn default_max_connections() -> usize {
 }
 
 fn default_max_connections_per_client() -> usize {
-    128 // 0 = unlimited
+    512 // 0 = unlimited
 }
 
 fn default_block_private_ips() -> bool {
@@ -1034,7 +1034,7 @@ fn default_dns_rate_limit_enabled() -> bool {
 }
 
 fn default_dns_max_qps() -> u32 {
-    20
+    100
 }
 
 fn default_block_any_queries() -> bool {
@@ -1053,7 +1053,7 @@ impl Default for DnsSecurityConfig {
     fn default() -> Self {
         DnsSecurityConfig {
             rate_limit_enabled: true,
-            max_qps: 20,
+            max_qps: default_dns_max_qps(),
             block_any_queries: true,
             block_zone_transfers: true,
             verify_upstream_source: true,
@@ -1657,7 +1657,7 @@ dns:
     fn test_dns_security_config_defaults() {
         let config = DnsSecurityConfig::default();
         assert!(config.rate_limit_enabled);
-        assert_eq!(config.max_qps, 20);
+        assert_eq!(config.max_qps, 100);
         assert!(config.block_any_queries);
         assert!(config.block_zone_transfers);
         assert!(config.verify_upstream_source);
