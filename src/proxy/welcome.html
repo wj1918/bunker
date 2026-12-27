@@ -160,6 +160,27 @@ export NO_PROXY={{NO_PROXY}}</pre></div>
   <p class="muted"><b>Note:</b> wget 1.x (Debian, Ubuntu) doesn't understand the network range in <code>no_proxy</code>, so it sends local addresses through Bunker too; use <code>wget --no-proxy</code> for those.</p>
   <p class="muted"><b>Note:</b> <code>sudo</code> clears the environment by default, so <code>sudo apt update</code>, <code>sudo curl …</code>, etc. won't see the proxy variables above. Use <code>sudo -E</code> to keep them, for example <code>sudo -E apt update</code>. To make it permanent, add this line to <code>/etc/sudoers</code> with <code>sudo visudo</code>:</p>
   <div class="snip"><pre>Defaults env_keep += "http_proxy https_proxy HTTP_PROXY HTTPS_PROXY no_proxy NO_PROXY"</pre></div>
+  <p>For every user on the machine instead, put the same lines in <code>/etc/profile.d/proxy.sh</code>; they apply from the next login:</p>
+  <div class="snip"><pre>sudo tee /etc/profile.d/proxy.sh &lt;&lt; 'EOF'
+export http_proxy={{PROXY_URL}}
+export https_proxy={{PROXY_URL}}
+export HTTP_PROXY={{PROXY_URL}}
+export HTTPS_PROXY={{PROXY_URL}}
+export no_proxy={{NO_PROXY}}
+export NO_PROXY={{NO_PROXY}}
+EOF</pre></div>
+
+  <h3>Desktop and browsers</h3>
+  <p>The variables above don't reach the desktop. On GNOME, Cinnamon (Mint) and MATE (Ubuntu, Debian, Fedora, Mint): Settings &gt; Network &gt; Network Proxy, Method Manual, HTTP and HTTPS proxy <code>{{PROXY_IP}}</code> port <code>{{PROXY_PORT}}</code>. Or in a terminal:</p>
+  <div class="snip"><pre>gsettings set org.gnome.system.proxy mode 'manual'
+gsettings set org.gnome.system.proxy.http host '{{PROXY_IP}}'
+gsettings set org.gnome.system.proxy.http port {{PROXY_PORT}}
+gsettings set org.gnome.system.proxy.https host '{{PROXY_IP}}'
+gsettings set org.gnome.system.proxy.https port {{PROXY_PORT}}
+gsettings set org.gnome.system.proxy ignore-hosts "{{NO_PROXY_LIST}}"</pre></div>
+  <p>Chrome and Chromium follow it. KDE Plasma has its own: System Settings &gt; Network &gt; Proxy. Xfce has none: start the browser from a terminal that has the variables above.</p>
+  <p><b>Firefox</b> has its own setting: Settings &gt; Network Settings &gt; "Use system proxy settings", or "Automatic proxy configuration URL" <code>{{PAC_URL}}</code>.</p>
+  <p class="muted"><b>Note:</b> a browser that can't fetch its proxy auto-config URL goes direct without a word. If it still has an old URL, nothing goes through Bunker.</p>
 
   <h3>Per-application proxy settings</h3>
     <p><b>Git SSH (via CONNECT tunnel)</b>: add to <code>~/.ssh/config</code>. It needs OpenBSD netcat: <code>sudo apt install netcat-openbsd</code> (Debian/Ubuntu) or <code>sudo dnf install netcat</code> (Fedora).</p>
@@ -212,6 +233,7 @@ sudo systemctl restart systemd-resolved</pre></div>
     <div class="snip"><pre>nmcli con mod "Wired connection 1" ipv4.dns "{{DNS_IP}}"
 nmcli con mod "Wired connection 1" ipv4.ignore-auto-dns yes
 nmcli con down "Wired connection 1" &amp;&amp; nmcli con up "Wired connection 1"</pre></div>
+    <p class="muted"><b>Note:</b> if the machine also gets DNS servers from another network (say Wi-Fi), each lookup waits 5 seconds for Bunker before trying them when Bunker is stopped. <code>nmcli con mod "Wired connection 1" ipv4.dns-options timeout:1</code> makes it 1 second.</p>
     <p><b>Manual (temporary)</b>, only where programs don't resolve through systemd-resolved (the <code>hosts:</code> line in <code>/etc/nsswitch.conf</code> has no <code>resolve</code>; Fedora has it, so use the settings above there):</p>
     <div class="snip"><pre>sudo sh -c 'echo "nameserver {{DNS_IP}}" &gt; /etc/resolv.conf'</pre></div>
   </div>

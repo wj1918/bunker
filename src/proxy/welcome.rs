@@ -378,6 +378,19 @@ impl Addresses {
     }
 }
 
+impl Addresses {
+    /// `no_proxy` as a GSettings string list, the form GNOME's
+    /// `org.gnome.system.proxy ignore-hosts` takes: `['localhost', ...]`.
+    fn no_proxy_list(&self) -> String {
+        let items: Vec<String> = self
+            .no_proxy()
+            .split(',')
+            .map(|h| format!("'{h}'"))
+            .collect();
+        format!("[{}]", items.join(", "))
+    }
+}
+
 /// Fill the page's `{{NAME}}` placeholders. Every value is HTML-escaped.
 fn render_page(visit: &Visit, addr: &Addresses) -> String {
     let show = |on: bool| if on { "" } else { "hidden" };
@@ -394,6 +407,7 @@ fn render_page(visit: &Visit, addr: &Addresses) -> String {
             "PROXY_URL" => addr.url(),
             "PAC_URL" => format!("{}/proxy.pac", addr.url()),
             "NO_PROXY" => addr.no_proxy(),
+            "NO_PROXY_LIST" => addr.no_proxy_list(),
             "DNS_IP" => dns_ip.clone(),
             "DNS_PORT" => dns_port.clone(),
             "SHOW_IF_DNS" => show(addr.dns.is_some()).to_string(),
@@ -876,6 +890,20 @@ mod tests {
                     "{os}: {heading}"
                 );
             }
+        }
+        // Linux desktop: GNOME's proxy settings and Firefox's own, with this
+        // proxy's address; the system-wide variables in /etc/profile.d.
+        let linux = panel("linux");
+        for want in [
+            "gsettings set org.gnome.system.proxy mode 'manual'",
+            "gsettings set org.gnome.system.proxy.http host '192.0.2.5'",
+            "gsettings set org.gnome.system.proxy.https port 18080",
+            "ignore-hosts \"[&#39;localhost&#39;, &#39;127.0.0.1&#39;, &#39;::1&#39;, &#39;192.0.2.0/24&#39;]\"",
+            "\"Automatic proxy configuration URL\" <code>http://192.0.2.5:18080/proxy.pac</code>",
+            "sudo tee /etc/profile.d/proxy.sh",
+            "ipv4.dns-options timeout:1",
+        ] {
+            assert!(linux.contains(want), "linux: {want}");
         }
         // Phones verify in the browser: the address is a link to tap.
         for os in ["android", "ios"] {
