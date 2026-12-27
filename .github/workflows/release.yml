@@ -4,7 +4,12 @@ on:
   push:
     tags:
       - 'v*'
-  # Run by hand, this does one of four things:
+  # A tag release also submits to winget, unless the repository variable
+  # SKIP_WINGET is 'true' (Settings > Secrets and variables > Actions >
+  # Variables). A push carries no inputs, so that switch lives there; submit
+  # later by hand with winget_publish.
+  #
+  # Run by hand, this does any of four things, each only when ticked:
   # - with sign_test: build, test, sign and verify the exe on the chosen
   #   branch and keep it as a build artifact, to check the Azure signing
   #   still works. Nothing is released, committed or submitted.
@@ -16,8 +21,10 @@ on:
   #   the static musl binary on the chosen branch and keep it, with its
   #   SHA256SUMS.txt line, as a build artifact. Nothing is released,
   #   committed or submitted.
-  # - otherwise: submit an existing release `version` to winget (a dry run
+  # - with winget_publish: submit an existing release `version` to winget on
+  #   its own, for example after a release run with SKIP_WINGET (a dry run
   #   unless dry_run is turned off).
+  # With nothing ticked, a manual run does nothing.
   workflow_dispatch:
     inputs:
       sign_test:
@@ -32,11 +39,15 @@ on:
         description: 'Linux dry run only: build, test and check the static Linux binary, publish nothing'
         type: boolean
         default: false
+      winget_publish:
+        description: 'Winget only: submit an existing release (version below) to winget-pkgs'
+        type: boolean
+        default: false
       version:
-        description: 'Version to submit to winget (e.g. 0.1.0); not used by the sign test or the dry runs'
+        description: 'Version to submit to winget (e.g. 0.2.0); used only with winget_publish'
         required: false
       dry_run:
-        description: 'Dry run winget submission (skip PR creation)'
+        description: 'With winget_publish: dry run, generate the manifests but open no PR'
         type: boolean
         default: true
 
@@ -482,10 +493,18 @@ jobs:
           git commit -m "Update Scoop manifest to v${GITHUB_REF_NAME#v}"
           git push
 
+  # On a tag release (not a pre-release), after it is published, unless the
+  # repository variable SKIP_WINGET is 'true'. Run by hand with
+  # winget_publish, on its own (no build): it submits an existing release.
   winget:
     name: Publish to winget
     needs: release
-    if: ${{ always() && ((github.event_name == 'workflow_dispatch' && !inputs.sign_test && !inputs.windows_test && !inputs.linux_test) || (github.event_name == 'push' && needs.release.result == 'success' && !contains(github.ref_name, '-'))) }}
+    if: >-
+      ${{ always() && (
+        (github.event_name == 'workflow_dispatch' && inputs.winget_publish) ||
+        (github.event_name == 'push' && needs.release.result == 'success' &&
+         !contains(github.ref_name, '-') && vars.SKIP_WINGET != 'true')
+      ) }}
     runs-on: ubuntu-latest
     # GITHUB_TOKEN only downloads the release asset; the winget fork is
     # written with WINGET_TOKEN.
