@@ -395,6 +395,43 @@ nslookup google.com 192.168.1.1
 
 ---
 
+## Linux Setup
+
+Bunker ships as a single static binary — no libc or other dependency, and it runs on any Linux kernel. Install it with the one-liner:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/wj1918/bunker/main/install.sh | sh
+```
+
+It downloads `bunker-v0.2.0-linux-x86_64` from the [latest release](https://github.com/wj1918/bunker/releases/latest), verifies its SHA-256 against `SHA256SUMS.txt`, and installs to:
+
+- `~/.local/bin/bunker` — as a normal user (no root needed)
+- `/usr/local/bin/bunker` — when run as root (system-wide)
+
+It needs `curl` or `wget`, and x86_64. Pin a version, or point at your own mirror:
+
+```bash
+curl -fsSL …/install.sh | sh -s -- 0.2.0            # pin a version
+curl -fsSL …/install.sh | BUNKER_VERSION=0.2.0 sh    # same, via env
+curl -fsSL http://host:port/install.sh | BUNKER_BASE_URL=http://host:port sh   # install from a local mirror
+```
+
+If `~/.local/bin` is not on your `PATH`, the installer prints the exact line to add it, and its final hint shows the full path to the binary and to the config file.
+
+Then configure and run, just like the [Quick Start](#quick-start):
+
+```bash
+bunker init lan   # writes ~/.bunker/config.yaml (loopback | lan | custom)
+bunker dryrun     # check it, without starting anything
+bunker            # auto-loads ~/.bunker/config.yaml
+```
+
+The config lives at `~/.bunker/config.yaml` (`/root/.bunker/config.yaml` under root), separate from the binary, so it survives reinstalls. See [Step 2: Configure](#step-2-configure-configyaml) for the full config reference and the [command table](#command-line) for everything `bunker` does. To build from source instead, see [Building](#building).
+
+To remove it, delete the binary (`rm ~/.local/bin/bunker` or `sudo rm /usr/local/bin/bunker`); your config under `~/.bunker/` is left untouched.
+
+---
+
 ## Client Setup
 
 Set up each client from the [Welcome Page](#welcome-page) Bunker serves, or by hand as in [Linux Client Setup](#linux-client-setup). On the Bunker machine, `bunker client [target]` prints the same settings for pasting.
