@@ -492,20 +492,20 @@ pub fn json_string(s: &str) -> String {
 
 /// The PAC file: web traffic through Bunker; names and addresses on the
 /// local network go direct (Bunker refuses private addresses by default, and
-/// the LAN doesn't need it). Bunker's own address goes to the proxy, which
-/// answers it with the welcome page itself.
+/// the LAN doesn't need it). That includes Bunker's own address when it is a
+/// private one: a direct visit to Bunker's port still gets the welcome page,
+/// and the machine's other ports (another web app on it) are reached
+/// directly instead of being refused by the proxy.
 ///
 /// The private ranges are tested only on an address written as IPv4 digits:
 /// as name patterns, `10.*` also sent `10.example.com` direct, past Bunker.
 /// The test is text only, so the browser never looks a name up for it (as
 /// `isInNet` would).
 fn pac_file(addr: &Addresses) -> String {
-    let own = json_string(&addr.ip.to_string());
     let proxy = json_string(&format!("PROXY {}", addr.host_port()));
     format!(
         "// Proxy auto-config from Bunker.\n\
          function FindProxyForURL(url, host) {{\n\
-         \x20 if (host == {own}) return {proxy};\n\
          \x20 var ip4 = /^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+$/.test(host);\n\
          \x20 if (isPlainHostName(host) ||\n\
          \x20     host == \"localhost\" ||\n\
@@ -1041,7 +1041,9 @@ mod tests {
         let pac = pac_file(&addr);
         assert!(pac.contains("function FindProxyForURL(url, host)"));
         assert!(pac.contains(r#"return "PROXY 192.0.2.5:18080";"#));
-        assert!(pac.contains(r#"if (host == "192.0.2.5") return "PROXY 192.0.2.5:18080";"#));
+        // Bunker's own address is not sent to the proxy: a private one goes
+        // direct like the rest of the LAN.
+        assert!(!pac.contains("192.0.2.5\")"), "{pac}");
         // Private ranges go direct only as IPv4 digits, never as names.
         assert!(!pac.contains("shExpMatch"), "{pac}");
         assert!(
