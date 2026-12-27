@@ -14,10 +14,22 @@ use bunker::config::{
 };
 use bunker::dns::run_dns_server;
 
-/// Helper to find an available UDP port
+/// A loopback port free for both UDP and TCP: the DNS server listens on both
+/// at the same port, and serves UDP only when the TCP bind fails.
+///
+/// Regression: only the UDP side was checked, so after a burst of TCP
+/// connections (the overnight run's dns-e2e-right-after-burst step) the
+/// number could still be in use for TCP; the server then had no TCP
+/// listener and the TCP half of a test got "connection refused".
 fn get_available_udp_port() -> u16 {
-    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
-    socket.local_addr().unwrap().port()
+    for _ in 0..100 {
+        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = udp.local_addr().unwrap().port();
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+    panic!("no loopback port free for both UDP and TCP in 100 tries");
 }
 
 fn test_logging_config() -> LoggingConfig {
