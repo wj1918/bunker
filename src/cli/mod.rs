@@ -150,6 +150,9 @@ pub struct Cli {
     pub dns: Option<String>,
     /// Repeatable: each `--dns-upstream` adds one entry to `dns.upstreams`.
     pub dns_upstreams: Vec<String>,
+    /// `bunker init --no-dns`: write the DNS server switched off
+    /// (`dns.enabled: false`).
+    pub no_dns: bool,
     /// Internal: set on the relaunch behind the UAC prompt.
     pub elevated: bool,
     /// Internal: the firewall rules the process that asked for elevation
@@ -232,7 +235,7 @@ impl Pending {
 }
 
 /// Every option, for "did you mean". The internal ones are left out.
-const OPTIONS: [&str; 13] = [
+const OPTIONS: [&str; 14] = [
     "-c",
     "--config",
     "-h",
@@ -242,6 +245,7 @@ const OPTIONS: [&str; 13] = [
     "--listen",
     "--dns",
     "--dns-upstream",
+    "--no-dns",
     "--init",
     "--firewall",
     "--startup",
@@ -255,6 +259,7 @@ pub fn parse(args: &[String]) -> Result<Parsed, CliError> {
     let mut listen = None;
     let mut dns = None;
     let mut dns_upstreams = Vec::new();
+    let mut no_dns = false;
     let mut elevated = false;
     let mut expect_rules = None;
     let mut help = false;
@@ -293,6 +298,7 @@ pub fn parse(args: &[String]) -> Result<Parsed, CliError> {
             "--listen" => listen = Some(value(&mut i)?),
             "--dns" => dns = Some(value(&mut i)?),
             "--dns-upstream" => dns_upstreams.push(value(&mut i)?),
+            "--no-dns" => no_dns = true,
             "-h" | "--help" => help = true,
             "-V" | "--version" => version = true,
             "--elevated" => elevated = true,
@@ -414,6 +420,9 @@ pub fn parse(args: &[String]) -> Result<Parsed, CliError> {
         if !dns_upstreams.is_empty() {
             init_only.push("--dns-upstream");
         }
+        if no_dns {
+            init_only.push("--no-dns");
+        }
         if !init_only.is_empty() {
             return Err(CliError::new(
                 format!(
@@ -426,6 +435,14 @@ pub fn parse(args: &[String]) -> Result<Parsed, CliError> {
                 Topic::Init,
             ));
         }
+    }
+
+    // A DNS address for a DNS server that is switched off is a mistake.
+    if no_dns && dns.is_some() {
+        return Err(CliError::new(
+            "--no-dns cannot be combined with --dns: --no-dns writes the DNS server switched off.",
+            Topic::Init,
+        ));
     }
 
     // `--elevated` only means something on the relaunch behind the UAC
@@ -446,6 +463,7 @@ pub fn parse(args: &[String]) -> Result<Parsed, CliError> {
         listen,
         dns,
         dns_upstreams,
+        no_dns,
         elevated,
         expect_rules,
         hint,
@@ -751,8 +769,9 @@ It refuses to overwrite an existing file.
 Modes:
   loopback  (default) bind 127.0.0.1; only this machine may connect
   lan       find the one LAN interface; bind to its IP; allow its subnet
-  custom    needs --listen, --dns and --dns-upstream; the allowed clients
-            are worked out from the --listen address
+  custom    needs --listen, --dns and --dns-upstream (with --no-dns, only
+            --listen); the allowed clients are worked out from the --listen
+            address
 
 Options:
   -c, --config <path>     Where to write the file
@@ -761,11 +780,15 @@ Options:
                           (custom: the same IP address as --listen)
   --dns-upstream <addr>   Upstream DNS server; repeat for failover, tried
                           in order
+  --no-dns                Write the DNS server switched off (dns.enabled:
+                          false), e.g. for a normal user, who usually can't
+                          use port 53; set it to true later to turn it on
 
 Examples:
   bunker init
   bunker init lan
   bunker init lan -c /path/to/config.yaml
+  bunker init lan --no-dns
   bunker init custom --listen 192.168.1.5:8080 --dns 192.168.1.5:53 --dns-upstream 8.8.8.8:53 --dns-upstream 1.1.1.1:53
 
 `bunker --init [mode]` is the older form and still works.
@@ -915,6 +938,11 @@ mod tests {
         assert_eq!(cli.listen.as_deref(), Some("1.2.3.4:8080"));
         assert_eq!(cli.dns.as_deref(), Some("1.2.3.4:53"));
         assert_eq!(cli.dns_upstreams, ["8.8.8.8:53", "1.1.1.1:53"]);
+        assert!(!cli.no_dns);
+        let cli = run("init lan --no-dns");
+        assert_eq!(cli.command, Command::Init(InitMode::Lan));
+        assert!(cli.no_dns);
+        assert!(run("--no-dns init").no_dns, "the option may come first");
         assert_eq!(run("dryrun -c a.yaml").command, Command::Dryrun);
         assert_eq!(run("client").command, Command::Client(None));
         assert_eq!(
@@ -1098,6 +1126,9 @@ mod tests {
         assert!(error("dryrun now").contains("takes no arguments"));
         assert!(error("--listen 1.2.3.4:80").contains("only valid with `bunker init`"));
         assert!(error("dryrun --dns 1.2.3.4:53").contains("--dns only valid"));
+        assert!(error("--no-dns").contains("--no-dns only valid"));
+        assert!(error("init --no-dns --dns 1.2.3.4:53").contains("cannot be combined with --dns"));
+        assert!(error("init --no-dsn").contains("Did you mean `--no-dns`?"));
         assert!(
             error("--init --firewall add").contains("--init cannot be combined with --firewall")
         );

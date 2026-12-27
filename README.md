@@ -40,7 +40,7 @@ Once started, Bunker prints a short "Ready" block: the proxy URL, the DNS server
 | Command | What it does |
 | --- | --- |
 | `bunker` or `bunker run` | Start the proxy (and the DNS server, when on) |
-| `bunker init [loopback\|lan\|custom]` | Write a config file (see [Step 2](#step-2-configure-configyaml)) |
+| `bunker init [loopback\|lan\|custom] [--no-dns]` | Write a config file; `--no-dns` writes the DNS server off (see [Step 2](#step-2-configure-configyaml)) |
 | `bunker dryrun` | Check the config and show the listeners, allowed clients, firewall state (Windows) and warnings; starts nothing. Exits 1 if Bunker would not start |
 | `bunker client [target]` | Print client settings with this config's real addresses: `linux`, `windows`, `macos`, `env`, `git`, `npm`, `pip`, `apt`, `docker` |
 | `bunker firewall add\|remove\|remove others\|status` | Windows: manage Bunker's firewall rules (see [Step 3](#step-3-windows-firewall)) |
@@ -60,6 +60,35 @@ When a listener cannot start, the error says why and what to change: a port alre
 ## Windows Setup
 
 ### Step 1: Install
+
+**One-liner (PowerShell):**
+
+```powershell
+irm https://raw.githubusercontent.com/wj1918/bunker/main/install.ps1 | iex
+```
+
+**One-liner (Command Prompt):**
+
+```bat
+curl -fsSL https://raw.githubusercontent.com/wj1918/bunker/main/install.cmd -o install.cmd && install.cmd && del install.cmd
+```
+
+Both download the latest release zip and verify its SHA-256 against `SHA256SUMS.txt` and the Authenticode signature of `bunker.exe`. A changed or broken signature stops the install; an unsigned build installs with a warning. They install to `%LOCALAPPDATA%\Programs\Bunker` (no administrator rights; see Option C for why this folder) and add it to your user PATH, so open a new terminal and run `bunker`. Re-running updates in place; it stops if that `bunker.exe` is running.
+
+If you have no config yet, they write `%USERPROFILE%\.bunker\config.yaml` with `bunker init lan` (`loopback` when there is no single LAN interface). From a normal PowerShell or Command Prompt the DNS server is written switched off (`--no-dns`), since this is a per-user install; from an elevated (administrator) one it is on, as with winget. An existing config is never touched. To serve DNS later, set `dns.enabled: true` and run `bunker firewall add`.
+
+Pin a version, or install from your own mirror:
+
+```powershell
+$env:BUNKER_VERSION = '0.2.0'; irm https://raw.githubusercontent.com/wj1918/bunker/main/install.ps1 | iex
+$env:BUNKER_BASE_URL = 'http://host:port'; irm http://host:port/install.ps1 | iex   # mirror holds the zip, SHA256SUMS.txt and install.ps1
+```
+
+```bat
+install.cmd 0.2.0
+```
+
+`BUNKER_INSTALL_DIR` picks another folder, `BUNKER_NO_MODIFY_PATH=1` leaves PATH alone, `BUNKER_CONFIG=<path>` writes the config elsewhere, and `BUNKER_NO_INIT=1` writes none. To remove it, delete the folder and its PATH entry; your config under `%USERPROFILE%\.bunker\` is left untouched.
 
 **Option A: Install via [winget](https://learn.microsoft.com/en-us/windows/package-manager/winget/)**
 
@@ -152,6 +181,8 @@ Run `bunker init [mode]` once to create `%USERPROFILE%\.bunker\config.yaml` from
 - **`loopback`** — only this machine connects to the proxy (CLI tools, local dev). Safest default.
 - **`lan`** — other LAN clients connect. Requires exactly one RFC 1918 Ethernet interface; errors out on multi-NIC or Wi-Fi-only hosts. Use `custom` instead.
 - **`custom`** — any non-trivial deployment: Wi-Fi-only host, multiple NICs, Tailscale/VPN clients, or wildcard bind (`0.0.0.0`). All three flags are required. Repeat `--dns-upstream` to list several upstreams; they are written to `dns.upstreams` in order and tried in that order for failover (e.g. `--dns-upstream 8.8.8.8:53 --dns-upstream 1.1.1.1:53`).
+
+Add `--no-dns` to any mode to write the DNS server switched off (`dns.enabled: false`); the rest of the `dns` section is kept, so turning it on later is one edit. With `--no-dns`, `custom` needs only `--listen` (DNS is written on its IP, port 53), and `--dns` is refused. The one-line installers use it for normal-user installs.
 
 `--dns` must use the same IP address as `--listen` (any port): clients are given one address for both the proxy and the DNS server. `bunker init custom --listen 192.168.5.42:8080 --dns 192.168.5.43:53` is refused and suggests `--dns 192.168.5.42:53`.
 
@@ -418,13 +449,16 @@ curl -fsSL http://host:port/install.sh | BUNKER_BASE_URL=http://host:port sh   #
 
 If `~/.local/bin` is not on your `PATH`, the installer prints the exact line to add it, and its final hint shows the full path to the binary and to the config file.
 
-Then configure and run, just like the [Quick Start](#quick-start):
+If you have no config yet, the installer writes `~/.bunker/config.yaml` with `bunker init lan` (`loopback` when the machine has no single LAN interface). As a normal user it adds `--no-dns`: the DNS server is written switched off, since only root can use port 53. As root, the DNS server is on. An existing config is never touched; `BUNKER_NO_INIT=1` writes none, and `BUNKER_CONFIG=<path>` writes it elsewhere.
+
+Then check and run, just like the [Quick Start](#quick-start):
 
 ```bash
-bunker init lan   # writes ~/.bunker/config.yaml (loopback | lan | custom)
 bunker dryrun     # check it, without starting anything
 bunker            # auto-loads ~/.bunker/config.yaml
 ```
+
+To serve DNS later as well, set `dns.enabled: true` in the config and give Bunker a way to use port 53 (run it as root, or `sudo setcap cap_net_bind_service=+ep ~/.local/bin/bunker`).
 
 The config lives at `~/.bunker/config.yaml` (`/root/.bunker/config.yaml` under root), separate from the binary, so it survives reinstalls. See [Step 2: Configure](#step-2-configure-configyaml) for the full config reference and the [command table](#command-line) for everything `bunker` does. To build from source instead, see [Building](#building).
 

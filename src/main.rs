@@ -94,6 +94,7 @@ async fn run() -> Result<(), BoxError> {
             cli.listen.as_deref(),
             cli.dns.as_deref(),
             &cli.dns_upstreams,
+            cli.no_dns,
         ),
         Command::Firewall(_) | Command::Startup(_) => run_windows_command(&cli),
         Command::Dryrun => dryrun(config_path),
@@ -727,6 +728,8 @@ struct InitPlan {
     dns_upstreams: Vec<String>,
     allowed_source_ips: Option<Vec<String>>,
     allowlist_annotation: Option<String>,
+    /// `--no-dns`: write `dns.enabled: false`.
+    dns_off: bool,
 }
 
 impl InitPlan {
@@ -735,6 +738,7 @@ impl InitPlan {
             || self.dns_listen.is_some()
             || !self.dns_upstreams.is_empty()
             || self.allowed_source_ips.is_some()
+            || self.dns_off
     }
 }
 
@@ -748,6 +752,7 @@ fn init_config(
     proxy_listen: Option<&str>,
     dns_listen: Option<&str>,
     dns_upstreams: &[String],
+    no_dns: bool,
 ) -> Result<(), BoxError> {
     // Validate any overrides as SocketAddrs *before* touching disk, so a typo
     // surfaces immediately instead of producing a broken config.
@@ -764,7 +769,7 @@ fn init_config(
         }
     }
 
-    let plan = build_init_plan(mode, proxy_listen, dns_listen, dns_upstreams)?;
+    let plan = build_init_plan(mode, proxy_listen, dns_listen, dns_upstreams, no_dns)?;
 
     // `-c` used to be ignored here, so the file went to the default place
     // while the user expected it at the path they gave.
@@ -795,6 +800,7 @@ fn init_config(
         plan.dns_listen.as_deref(),
         &plan.dns_upstreams,
         allowlist_override.as_ref(),
+        plan.dns_off,
     );
 
     // Round-trip through the strict deserializer so we never write a file the
@@ -840,6 +846,9 @@ fn init_config(
         if let Some(entries) = plan.allowed_source_ips.as_ref() {
             eprintln!("  allowed_source_ips  = {:?}", entries);
         }
+        if plan.dns_off {
+            eprintln!("  dns.enabled         = false (--no-dns; set it to true to serve DNS)");
+        }
     }
     let c = target.map_or(String::new(), |p| format!(" -c \"{p}\""));
     eprintln!("Edit it to match your environment. To check it, then start Bunker:");
@@ -853,6 +862,7 @@ fn build_init_plan(
     cli_proxy_listen: Option<&str>,
     cli_dns_listen: Option<&str>,
     cli_dns_upstreams: &[String],
+    no_dns: bool,
 ) -> Result<InitPlan, BoxError> {
     match mode {
         InitMode::Loopback => Ok(InitPlan {
@@ -861,6 +871,7 @@ fn build_init_plan(
             dns_upstreams: cli_dns_upstreams.to_vec(),
             allowed_source_ips: None,
             allowlist_annotation: None,
+            dns_off: no_dns,
         }),
         InitMode::Lan => {
             let iface =
@@ -877,29 +888,38 @@ fn build_init_plan(
                 dns_upstreams: cli_dns_upstreams.to_vec(),
                 allowed_source_ips: Some(vec![iface.cidr]),
                 allowlist_annotation: Some(annotation),
+                dns_off: no_dns,
             })
         }
         InitMode::Custom => {
             let listen = cli_proxy_listen
                 .ok_or("custom mode requires --listen <addr> (e.g. --listen 192.168.5.42:8080)")?;
-            let dns = cli_dns_listen
-                .ok_or("custom mode requires --dns <addr> (e.g. --dns 192.168.5.42:53)")?;
-            if cli_dns_upstreams.is_empty() {
-                return Err(
-                    "custom mode requires --dns-upstream <addr> (e.g. --dns-upstream 8.8.8.8:53)"
-                        .into(),
-                );
-            }
             let listen_sa: SocketAddr = listen.parse().expect("validated upstream");
-            let dns_sa: SocketAddr = dns.parse().expect("validated upstream");
-            same_ip_for_proxy_and_dns(listen_sa, dns_sa)?;
+            // With --no-dns (which refuses --dns) the DNS server is written
+            // off, on the proxy's IP and port 53, ready to be turned on.
+            let dns = if no_dns {
+                SocketAddr::new(listen_sa.ip(), 53).to_string()
+            } else {
+                let dns = cli_dns_listen
+                    .ok_or("custom mode requires --dns <addr> (e.g. --dns 192.168.5.42:53)")?;
+                if cli_dns_upstreams.is_empty() {
+                    return Err(
+                        "custom mode requires --dns-upstream <addr> (e.g. --dns-upstream 8.8.8.8:53)"
+                            .into(),
+                    );
+                }
+                let dns_sa: SocketAddr = dns.parse().expect("validated upstream");
+                same_ip_for_proxy_and_dns(listen_sa, dns_sa)?;
+                dns.to_string()
+            };
             let (entries, annotation) = derive_custom_allowlist(listen_sa);
             Ok(InitPlan {
                 proxy_listen: Some(listen.to_string()),
-                dns_listen: Some(dns.to_string()),
+                dns_listen: Some(dns),
                 dns_upstreams: cli_dns_upstreams.to_vec(),
                 allowed_source_ips: Some(entries),
                 allowlist_annotation: Some(annotation),
+                dns_off: no_dns,
             })
         }
     }
@@ -1111,6 +1131,7 @@ mod tests {
             Some("192.168.5.42:8080"),
             Some("0.0.0.0:53"),
             &upstreams,
+            false,
         )
         .err()
         .unwrap()
@@ -1121,8 +1142,43 @@ mod tests {
             Some("127.0.0.1:8080"),
             Some("127.0.0.1:53"),
             &upstreams,
+            false,
         )
         .unwrap();
         assert_eq!(plan.dns_listen.as_deref(), Some("127.0.0.1:53"));
+    }
+
+    /// `--no-dns`: loopback keeps the template's DNS address; custom needs
+    /// only --listen and writes DNS off on the proxy's IP, port 53.
+    #[test]
+    fn init_no_dns_turns_dns_off() {
+        let plan = build_init_plan(InitMode::Loopback, None, None, &[], true).unwrap();
+        assert!(plan.dns_off && plan.has_overrides());
+        assert!(
+            !build_init_plan(InitMode::Loopback, None, None, &[], false)
+                .unwrap()
+                .dns_off
+        );
+
+        let plan =
+            build_init_plan(InitMode::Custom, Some("192.168.5.42:8080"), None, &[], true).unwrap();
+        assert!(plan.dns_off);
+        assert_eq!(plan.dns_listen.as_deref(), Some("192.168.5.42:53"));
+        assert!(
+            plan.dns_upstreams.is_empty(),
+            "the template's upstreams are kept"
+        );
+        // Without --no-dns, custom still needs --dns.
+        let err = build_init_plan(
+            InitMode::Custom,
+            Some("192.168.5.42:8080"),
+            None,
+            &[],
+            false,
+        )
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(err.contains("requires --dns"), "{err}");
     }
 }
