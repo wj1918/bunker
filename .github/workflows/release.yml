@@ -4,10 +4,11 @@ on:
   push:
     tags:
       - 'v*'
-  # A tag release also submits to winget, unless the repository variable
-  # SKIP_WINGET is 'true' (Settings > Secrets and variables > Actions >
-  # Variables). A push carries no inputs, so that switch lives there; submit
-  # later by hand with winget_publish.
+  # A tag release skips winget by default. It submits to winget only when the
+  # repository variable SKIP_WINGET is 'false' (Settings > Secrets and
+  # variables > Actions > Variables); unset or anything else skips. A push
+  # carries no inputs, so that switch lives there. Submit later by hand with
+  # winget_publish.
   #
   # Run by hand, this does any of four things, each only when ticked:
   # - with sign_test: build, test, sign and verify the exe on the chosen
@@ -22,7 +23,7 @@ on:
   #   SHA256SUMS.txt line, as a build artifact. Nothing is released,
   #   committed or submitted.
   # - with winget_publish: submit an existing release `version` to winget on
-  #   its own, for example after a release run with SKIP_WINGET (a dry run
+  #   its own, for example after a release that skipped it (a dry run
   #   unless dry_run is turned off).
   # With nothing ticked, a manual run does nothing.
   workflow_dispatch:
@@ -493,9 +494,10 @@ jobs:
           git commit -m "Update Scoop manifest to v${GITHUB_REF_NAME#v}"
           git push
 
-  # On a tag release (not a pre-release), after it is published, unless the
-  # repository variable SKIP_WINGET is 'true'. Run by hand with
-  # winget_publish, on its own (no build): it submits an existing release.
+  # On a tag release (not a pre-release), after it is published, only when
+  # the repository variable SKIP_WINGET is 'false' (skipped by default). Run
+  # by hand with winget_publish, on its own (no build): it submits an
+  # existing release.
   winget:
     name: Publish to winget
     needs: release
@@ -503,7 +505,7 @@ jobs:
       ${{ always() && (
         (github.event_name == 'workflow_dispatch' && inputs.winget_publish) ||
         (github.event_name == 'push' && needs.release.result == 'success' &&
-         !contains(github.ref_name, '-') && vars.SKIP_WINGET != 'true')
+         !contains(github.ref_name, '-') && vars.SKIP_WINGET == 'false')
       ) }}
     runs-on: ubuntu-latest
     # GITHUB_TOKEN only downloads the release asset; the winget fork is
