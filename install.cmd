@@ -11,7 +11,7 @@ rem %LOCALAPPDATA%\Programs\Bunker and, with no config yet, `bunker init` writes
 rem %USERPROFILE%\.bunker\config.yaml. Your PATH is never changed: run bunker.exe
 rem by its full path, or add the folder to PATH yourself.
 rem The command prompt can't check an Authenticode signature: the zip is
-rem trusted on its SHA-256 from the release. install.ps1 checks the signature too.
+rem trusted on its SHA-256 from the release.
 rem
 rem --ssl-revoke-best-effort: where a proxy is the only way out, Windows can't
 rem reach the servers it asks whether a certificate was revoked, and curl fails

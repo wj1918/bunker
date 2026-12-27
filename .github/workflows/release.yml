@@ -245,7 +245,7 @@ jobs:
           (Get-Content README.md) -replace '\$VERSION = "v[^"]*"', ('$VERSION = "' + $env:TAG + '"') | Set-Content README.md
 
       # A Windows dry run also keeps the zip's SHA256SUMS.txt line, so the
-      # artifact can be served to install.ps1 as a BUNKER_BASE_URL mirror.
+      # artifact can be served to install.cmd as a BUNKER_BASE_URL mirror.
       # A release doesn't: its release job writes one file for both assets.
       - name: Prepare artifact
         shell: pwsh
@@ -419,7 +419,7 @@ jobs:
         with:
           path: artifacts
 
-      # One file for both: install.ps1 reads the Windows zip's line and
+      # One file for both: install.cmd reads the Windows zip's line and
       # install.sh the Linux binary's.
       - name: Generate checksums
         run: |
