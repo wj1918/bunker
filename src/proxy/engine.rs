@@ -629,7 +629,12 @@ const RESP_502: &[u8] =
     b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 const RESP_504: &[u8] =
     b"HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-const CONNECT_OK: &[u8] = b"HTTP/1.1 200 Connection Established\r\n\r\n";
+/// The reply that opens a CONNECT tunnel. HTTP/1.0 on purpose: Apple's
+/// `nc -X connect` (the welcome page's SSH instruction on macOS) accepts only
+/// an `HTTP/1.0 200` status line and refuses every `HTTP/1.1 200` with "Proxy
+/// error". curl, browsers and OpenBSD netcat take either version, and the
+/// reply has no headers or body for the version to change.
+const CONNECT_OK: &[u8] = b"HTTP/1.0 200 Connection established\r\n\r\n";
 const CONTINUE_100: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
 const RESP_413: &[u8] =
     b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";

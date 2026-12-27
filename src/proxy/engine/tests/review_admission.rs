@@ -689,7 +689,7 @@ fn run_connect_with_tunnel_idle(tunnel_idle_timeout: Duration) -> (String, Optio
 #[test]
 fn proxy_forward_passes_the_tunnel_idle_limit_only_when_set() {
     let (written, idle) = run_connect_with_tunnel_idle(Duration::ZERO);
-    assert!(written.starts_with("HTTP/1.1 200"), "{written}");
+    assert_eq!(written.as_bytes(), CONNECT_OK, "{written}");
     assert_eq!(idle, None);
     let (_, idle) = run_connect_with_tunnel_idle(Duration::from_secs(90));
     assert_eq!(idle, Some(Duration::from_secs(90)));

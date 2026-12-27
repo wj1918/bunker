@@ -515,7 +515,8 @@ fn connect_tunnel_carries_bytes_both_ways() {
         .unwrap();
     let mut established = [0u8; 39];
     client.read_exact(&mut established).unwrap();
-    assert_eq!(&established, b"HTTP/1.1 200 Connection Established\r\n\r\n");
+    // HTTP/1.0: Apple's `nc -X connect` refuses an HTTP/1.1 200 here.
+    assert_eq!(&established, b"HTTP/1.0 200 Connection established\r\n\r\n");
     // Inside the tunnel we talk to the origin directly, in origin-form.
     for _ in 0..3 {
         client
