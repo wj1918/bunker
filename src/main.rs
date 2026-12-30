@@ -25,7 +25,7 @@ use config::{customize_default_config, load_config, user_config_path, AllowlistO
 use dns::{bind_dns_socket, run_dns_server_on, DnsCache, DnsClient};
 use platform::net_discovery::{
     assume_slash_24, discover_all_lan_interfaces, discover_lan_interface, interface_for_ipv4,
-    lan_address, local_addresses,
+    lan_address, local_addresses, LanInterface,
 };
 
 use std::env;
@@ -98,12 +98,6 @@ async fn run() -> Result<(), BoxError> {
         ),
         Command::Firewall(_) | Command::Startup(_) => run_windows_command(&cli),
         Command::Dryrun => dryrun(config_path),
-        Command::Client(target) => {
-            let (config, _) = load_checked(config_path, false)?;
-            let settings = cli::client::Settings::from_config(&config, lan_address)?;
-            print!("{}", cli::client::render(target, &settings));
-            Ok(())
-        }
         Command::Run => {
             let result = serve(&cli).await;
             if let Err(e) = &result {
@@ -728,8 +722,12 @@ struct InitPlan {
     dns_upstreams: Vec<String>,
     allowed_source_ips: Option<Vec<String>>,
     allowlist_annotation: Option<String>,
-    /// `--no-dns`: write `dns.enabled: false`.
+    /// `--no-dns` (always on for loopback): write `dns.enabled: false`.
     dns_off: bool,
+    /// Override `logging.level` (loopback writes `debug`).
+    log_level: Option<String>,
+    /// Replace `dns.upstreams` with `[]` (loopback: serves no DNS).
+    clear_upstreams: bool,
 }
 
 impl InitPlan {
@@ -739,6 +737,8 @@ impl InitPlan {
             || !self.dns_upstreams.is_empty()
             || self.allowed_source_ips.is_some()
             || self.dns_off
+            || self.log_level.is_some()
+            || self.clear_upstreams
     }
 }
 
@@ -801,6 +801,8 @@ fn init_config(
         &plan.dns_upstreams,
         allowlist_override.as_ref(),
         plan.dns_off,
+        plan.log_level.as_deref(),
+        plan.clear_upstreams,
     );
 
     // Round-trip through the strict deserializer so we never write a file the
@@ -857,6 +859,36 @@ fn init_config(
     Ok(())
 }
 
+/// Build the `lan`-mode plan from an already-discovered interface. Split out of
+/// `build_init_plan` so the mapping (interface -> bind address, source-IP
+/// allowlist, annotation) is unit-testable without a real NIC; `build_init_plan`
+/// supplies `iface` from `discover_lan_interface()`. Explicit CLI addresses win
+/// over the interface's own address when given.
+fn lan_init_plan(
+    iface: &LanInterface,
+    cli_proxy_listen: Option<&str>,
+    cli_dns_listen: Option<&str>,
+    cli_dns_upstreams: &[String],
+    no_dns: bool,
+) -> InitPlan {
+    let bind_proxy = format!("{}:8080", iface.ip);
+    let bind_dns = format!("{}:53", iface.ip);
+    let annotation = format!(
+        "Set by `bunker init lan` from interface {} ({}).",
+        iface.name, iface.ip
+    );
+    InitPlan {
+        proxy_listen: Some(cli_proxy_listen.map(String::from).unwrap_or(bind_proxy)),
+        dns_listen: Some(cli_dns_listen.map(String::from).unwrap_or(bind_dns)),
+        dns_upstreams: cli_dns_upstreams.to_vec(),
+        allowed_source_ips: Some(vec![iface.cidr.clone()]),
+        allowlist_annotation: Some(annotation),
+        dns_off: no_dns,
+        log_level: None,
+        clear_upstreams: false,
+    }
+}
+
 fn build_init_plan(
     mode: InitMode,
     cli_proxy_listen: Option<&str>,
@@ -871,25 +903,22 @@ fn build_init_plan(
             dns_upstreams: cli_dns_upstreams.to_vec(),
             allowed_source_ips: None,
             allowlist_annotation: None,
-            dns_off: no_dns,
+            // Loopback is local-dev only: no DNS server, no upstreams, and
+            // debug logging to the console (the template logs to no file).
+            dns_off: true,
+            log_level: Some("debug".to_string()),
+            clear_upstreams: true,
         }),
         InitMode::Lan => {
             let iface =
                 discover_lan_interface().map_err(|e| -> BoxError { format!("{}", e).into() })?;
-            let bind_proxy = format!("{}:8080", iface.ip);
-            let bind_dns = format!("{}:53", iface.ip);
-            let annotation = format!(
-                "Set by `bunker init lan` from interface {} ({}).",
-                iface.name, iface.ip
-            );
-            Ok(InitPlan {
-                proxy_listen: Some(cli_proxy_listen.map(String::from).unwrap_or(bind_proxy)),
-                dns_listen: Some(cli_dns_listen.map(String::from).unwrap_or(bind_dns)),
-                dns_upstreams: cli_dns_upstreams.to_vec(),
-                allowed_source_ips: Some(vec![iface.cidr]),
-                allowlist_annotation: Some(annotation),
-                dns_off: no_dns,
-            })
+            Ok(lan_init_plan(
+                &iface,
+                cli_proxy_listen,
+                cli_dns_listen,
+                cli_dns_upstreams,
+                no_dns,
+            ))
         }
         InitMode::Custom => {
             let listen = cli_proxy_listen
@@ -920,6 +949,8 @@ fn build_init_plan(
                 allowed_source_ips: Some(entries),
                 allowlist_annotation: Some(annotation),
                 dns_off: no_dns,
+                log_level: None,
+                clear_upstreams: false,
             })
         }
     }
@@ -1148,17 +1179,61 @@ mod tests {
         assert_eq!(plan.dns_listen.as_deref(), Some("127.0.0.1:53"));
     }
 
-    /// `--no-dns`: loopback keeps the template's DNS address; custom needs
-    /// only --listen and writes DNS off on the proxy's IP, port 53.
+    /// `lan` mode binds the discovered interface: proxy/DNS on its IP, the
+    /// allowlist set to its CIDR, DNS on (the template's upstreams kept), and no
+    /// log-level override. `--no-dns` turns DNS off; explicit CLI addresses win.
+    #[test]
+    fn init_lan_binds_the_discovered_interface() {
+        let iface = LanInterface {
+            name: "eth0".to_string(),
+            ip: "192.168.5.42".parse().unwrap(),
+            cidr: "192.168.5.0/24".to_string(),
+        };
+        let plan = lan_init_plan(&iface, None, None, &[], false);
+        assert_eq!(plan.proxy_listen.as_deref(), Some("192.168.5.42:8080"));
+        assert_eq!(plan.dns_listen.as_deref(), Some("192.168.5.42:53"));
+        assert_eq!(
+            plan.allowed_source_ips,
+            Some(vec!["192.168.5.0/24".to_string()])
+        );
+        assert!(!plan.dns_off, "lan serves DNS by default");
+        assert!(!plan.clear_upstreams, "lan keeps the template's upstreams");
+        assert!(plan.log_level.is_none());
+        assert!(plan
+            .allowlist_annotation
+            .as_deref()
+            .unwrap()
+            .contains("eth0"));
+        // --no-dns turns DNS off but still binds the interface's IP:53.
+        let plan = lan_init_plan(&iface, None, None, &[], true);
+        assert!(plan.dns_off);
+        assert_eq!(plan.dns_listen.as_deref(), Some("192.168.5.42:53"));
+        // Explicit CLI addresses/upstreams win over the discovered interface.
+        let ups = vec!["9.9.9.9:53".to_string()];
+        let plan = lan_init_plan(
+            &iface,
+            Some("0.0.0.0:8080"),
+            Some("0.0.0.0:53"),
+            &ups,
+            false,
+        );
+        assert_eq!(plan.proxy_listen.as_deref(), Some("0.0.0.0:8080"));
+        assert_eq!(plan.dns_listen.as_deref(), Some("0.0.0.0:53"));
+        assert_eq!(plan.dns_upstreams, ups);
+    }
+
+    /// `--no-dns`: custom needs only --listen and writes DNS off on the proxy's
+    /// IP, port 53. Loopback always serves no DNS (local-dev default), with its
+    /// upstreams cleared and debug logging.
     #[test]
     fn init_no_dns_turns_dns_off() {
         let plan = build_init_plan(InitMode::Loopback, None, None, &[], true).unwrap();
         assert!(plan.dns_off && plan.has_overrides());
-        assert!(
-            !build_init_plan(InitMode::Loopback, None, None, &[], false)
-                .unwrap()
-                .dns_off
-        );
+        // Loopback is DNS-off either way.
+        let plan = build_init_plan(InitMode::Loopback, None, None, &[], false).unwrap();
+        assert!(plan.dns_off, "loopback always serves no DNS");
+        assert!(plan.clear_upstreams);
+        assert_eq!(plan.log_level.as_deref(), Some("debug"));
 
         let plan =
             build_init_plan(InitMode::Custom, Some("192.168.5.42:8080"), None, &[], true).unwrap();

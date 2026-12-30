@@ -7,9 +7,9 @@ rem
 rem No PowerShell: only what Windows 10 1803 and later ship. curl.exe downloads
 rem the release zip and SHA256SUMS.txt (it uses HTTPS_PROXY / HTTP_PROXY),
 rem certutil checks the zip's SHA-256 and tar unpacks it. bunker.exe goes to
-rem %LOCALAPPDATA%\Programs\Bunker and, with no config yet, `bunker init` writes
-rem %USERPROFILE%\.bunker\config.yaml. Your PATH is never changed: run bunker.exe
-rem by its full path, or add the folder to PATH yourself.
+rem %LOCALAPPDATA%\Programs\Bunker; it installs the binary only — run
+rem `bunker init` yourself afterwards to create a config. Your PATH is never
+rem changed: run bunker.exe by its full path, or add the folder to PATH yourself.
 rem The command prompt can't check an Authenticode signature: the zip is
 rem trusted on its SHA-256 from the release.
 rem
@@ -20,8 +20,7 @@ rem revocation server, as browsers do, but still rejects a certificate known to
 rem be revoked. The downloads below retry that way only on that error.
 rem
 rem Env: BUNKER_REPO (default wj1918/bunker), BUNKER_VERSION, BUNKER_BASE_URL
-rem      (a mirror holding the zip and SHA256SUMS.txt), BUNKER_INSTALL_DIR,
-rem      BUNKER_CONFIG, BUNKER_NO_INIT=1.
+rem      (a mirror holding the zip and SHA256SUMS.txt), BUNKER_INSTALL_DIR.
 setlocal EnableExtensions DisableDelayedExpansion
 
 rem ---- version: latest, or X.Y.Z / vX.Y.Z (-suffix allowed) ----
@@ -144,44 +143,16 @@ set "B_ONPATH="
 if /i "%B_FIRST%"=="%B_DEST%" set "B_ONPATH=1"
 if defined B_ONPATH (set "B_RUN=bunker") else (set B_RUN="%B_DEST%")
 
-rem ---- config: write one if there is none; never touch an existing one ----
-rem A normal user gets the DNS server off (--no-dns): binding port 53 needs
-rem an administrator. `lan` first; with no single LAN interface, `loopback`.
-set "B_CONF=%BUNKER_CONFIG%"
-if "%B_CONF%"=="" set "B_CONF=%USERPROFILE%\.bunker\config.yaml"
-set "B_CARG="
-if defined BUNKER_CONFIG set B_CARG=-c "%BUNKER_CONFIG%"
-set "B_MADE="
-set "B_DNSARG=--no-dns"
-if exist "%B_CONF%" (
-  echo bunker: keeping your config %B_CONF%
-  goto :config_done
-)
-if "%BUNKER_NO_INIT%"=="1" (
-  echo bunker: no config written ^(BUNKER_NO_INIT=1^)
-  goto :config_done
-)
-net session >nul 2>&1 && set "B_DNSARG="
-for %%m in (lan loopback) do (
-  if not defined B_MADE (
-    "%B_DEST%" init %%m %B_DNSARG% %B_CARG% >nul 2>&1 && set "B_MADE=%%m"
-  )
-)
-if not defined B_MADE (
-  echo bunker: warning: could not write a config; write one yourself ^(below^)
-  goto :config_done
-)
-if defined B_DNSARG (echo bunker: wrote %B_CONF% ^(%B_MADE%, DNS server off: not administrator^)) else (echo bunker: wrote %B_CONF% ^(%B_MADE%, DNS server on: administrator^))
-:config_done
+rem ---- config: none is written; create one yourself with `bunker init` ----
+set "B_CONF=%USERPROFILE%\.bunker\config.yaml"
 
 echo(
 if not defined B_ONPATH echo PATH was not changed. To type plain 'bunker', add %B_DIR% to your PATH yourself.
-if not exist "%B_CONF%" echo Config:    %B_RUN% init lan %B_CARG%          # write %B_CONF% (loopback^|lan^|custom)
-if defined B_MADE if defined B_DNSARG echo DNS:       off; to serve DNS too, set dns.enabled: true in %B_CONF%
-echo Check it:  %B_RUN% dryrun %B_CARG%
-echo Firewall:  %B_RUN% firewall add %B_CARG%      # to serve the LAN (one UAC prompt)
-echo Run it:    %B_RUN% %B_CARG%                   # runs %B_CONF%
-echo At login:  %B_RUN% startup add %B_CARG%
+echo Config:    %B_RUN% init              # write %B_CONF% (loopback^|lan^|custom)
+echo Check it:  %B_RUN% dryrun
+echo Firewall:  %B_RUN% firewall add      # to serve the LAN (one UAC prompt)
+echo Run it:    %B_RUN%                   # runs %B_CONF%
+echo At login:  %B_RUN% startup add
 
 endlocal
 exit /b 0

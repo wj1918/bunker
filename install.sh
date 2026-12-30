@@ -5,13 +5,11 @@
 #   curl -fsSL …/install.sh | sh -s -- 0.3.0     # pin a version (default: latest)
 #
 # Downloads one static binary (no libc dependency, tokio backend, so it runs on
-# any Linux kernel), verifies its SHA-256, and installs it to ~/.local/bin (or /usr/local/bin when
-# run as root). No package manager, no root needed. With no config yet, it
-# writes ~/.bunker/config.yaml (bunker init lan): DNS off as a normal user
-# (--no-dns, port 53 needs root), on as root. An existing config is kept.
+# any Linux kernel), verifies its SHA-256, and installs it to ~/.local/bin (or
+# /usr/local/bin when run as root). It installs the binary only — run
+# `bunker init` yourself afterwards to create a config.
 #
-# Env: BUNKER_REPO (default wj1918/bunker), BUNKER_VERSION, BUNKER_BASE_URL,
-#      BUNKER_CONFIG (write the config there), BUNKER_NO_INIT=1. POSIX sh.
+# Env: BUNKER_REPO (default wj1918/bunker), BUNKER_VERSION, BUNKER_BASE_URL. POSIX sh.
 set -eu
 
 REPO="${BUNKER_REPO:-wj1918/bunker}"
@@ -30,7 +28,7 @@ fetch() { # url dest [--progress]
 	else die "need curl or wget"; fi
 }
 
-case "$VERSION" in -h | --help) sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;; esac
+case "$VERSION" in -h | --help) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;; esac
 
 # ---- platform (one static binary, so OS+arch is all we need) ----
 [ "$(uname -s)" = Linux ] || die "Linux only (this is $(uname -s))"
@@ -86,31 +84,9 @@ case ":$PATH:" in
 	*) echo "note: $DIR is not on your PATH — add it:  export PATH=\"$DIR:\$PATH\"" ;;
 esac
 
-# ---- config: write one if there is none; never touch an existing one ----
-# A normal user can't bind port 53, so the DNS server is written off
-# (--no-dns); as root it is on. `lan`
-# first; on a machine with no single LAN interface, `loopback`.
-if [ -n "${BUNKER_CONFIG:-}" ]; then CONF="$BUNKER_CONFIG"; CARG="-c $BUNKER_CONFIG"
-else CONF="${HOME:-~}/.bunker/config.yaml"; CARG=""; fi
-if [ "$(id -u)" = 0 ]; then DNSARG=""; HOW="DNS server on (root)"
-else DNSARG="--no-dns"; HOW="DNS server off: not root"; fi
-MADE=""
-if [ -e "$CONF" ]; then
-	echo "bunker: keeping your config $CONF"
-elif [ "${BUNKER_NO_INIT:-}" = 1 ]; then
-	echo "bunker: no config written (BUNKER_NO_INIT=1)"
-else
-	for mode in lan loopback; do
-		# shellcheck disable=SC2086 # CARG and DNSARG are word lists
-		if out=$("$RUN" init "$mode" $DNSARG $CARG 2>&1); then MADE=$mode; break; fi
-	done
-	if [ -n "$MADE" ]; then echo "bunker: wrote $CONF ($MADE, $HOW)"
-	else echo "bunker: warning: could not write a config; run '$RUN init lan' yourself. bunker said: $out"; fi
-fi
-CS=""; [ -n "$CARG" ] && CS=" -c $BUNKER_CONFIG"
-
+# No config is written — create one yourself with `bunker init`.
+CONF="${HOME:-~}/.bunker/config.yaml"
 echo
-[ -e "$CONF" ] || echo "Config:    $RUN init lan$CS     # write $CONF (loopback|lan|custom)"
-[ -n "$MADE" ] && [ -n "$DNSARG" ] && echo "DNS:       off; to serve DNS too, set dns.enabled: true in $CONF (port 53 needs root)"
-echo "Check it:  $RUN dryrun$CS"
-echo "Run it:    $RUN$CS              # runs $CONF"
+echo "Config:    $RUN init     # write $CONF (loopback|lan|custom)"
+echo "Check it:  $RUN dryrun"
+echo "Run it:    $RUN              # runs $CONF (or: $RUN -c FILE)"

@@ -37,6 +37,11 @@ pub struct AllowlistOverride<'a> {
 /// * `disable_dns` — writes `dns.enabled: false` (`bunker init --no-dns`).
 ///   The rest of the `dns` section is kept, so turning it on later is one
 ///   edit.
+/// * `log_level` — when set, replaces the value on `logging.level` (the inline
+///   comment is kept).
+/// * `clear_upstreams` — replaces the whole `dns.upstreams` list with `[]`
+///   (used by `bunker init loopback`, which serves no DNS). Takes precedence
+///   over `dns_upstreams`.
 ///
 /// The output is not parsed here — callers that care about validity should
 /// run it through `serde_yaml_ng::from_str::<Config>`.
@@ -46,6 +51,8 @@ pub fn customize_default_config(
     dns_upstreams: &[String],
     allowed_source_ips: Option<&AllowlistOverride>,
     disable_dns: bool,
+    log_level: Option<&str>,
+    clear_upstreams: bool,
 ) -> String {
     let mut out = String::with_capacity(DEFAULT_CONFIG_YAML.len() + 64);
     let mut current_section: Option<&str> = None;
@@ -131,18 +138,41 @@ pub fn customize_default_config(
                     continue;
                 }
             }
-            if !dns_upstreams.is_empty() {
+            if clear_upstreams || !dns_upstreams.is_empty() {
                 let trimmed = line.trim_start();
                 let indent = line.len() - trimmed.len();
                 if indent == 2 && trimmed.starts_with("upstreams:") {
-                    out.push_str("  upstreams:\n");
-                    for upstream in dns_upstreams {
-                        out.push_str("    - \"");
-                        out.push_str(upstream);
-                        out.push_str("\"\n");
+                    if clear_upstreams {
+                        out.push_str("  upstreams: []\n");
+                    } else {
+                        out.push_str("  upstreams:\n");
+                        for upstream in dns_upstreams {
+                            out.push_str("    - \"");
+                            out.push_str(upstream);
+                            out.push_str("\"\n");
+                        }
                     }
                     suppressing_upstreams = true;
                     continue;
+                }
+            }
+        }
+
+        if section == Some("logging") {
+            if let Some(level) = log_level {
+                let trimmed = line.trim_start();
+                let indent = line.len() - trimmed.len();
+                if indent == 2 && trimmed.starts_with("level:") {
+                    let after = &trimmed["level:".len()..];
+                    if matches!(after.chars().next(), Some(' ') | Some('\t') | None) {
+                        match after.find('#') {
+                            Some(i) => {
+                                out.push_str(&format!("  level: {}   {}\n", level, &after[i..]))
+                            }
+                            None => out.push_str(&format!("  level: {}\n", level)),
+                        }
+                        continue;
+                    }
                 }
             }
         }
@@ -214,29 +244,6 @@ fn check_allowlist_entry(entry: &str) -> Result<(), String> {
 }
 
 impl Config {
-    /// What clients should reach without the proxy (`no_proxy`): local
-    /// names, plus the networks the allowlist names, whose traffic stays on
-    /// the LAN. Catch-all entries (`/0`) and loopback ones are left out.
-    /// Used by `bunker client`.
-    pub fn no_proxy_list(&self) -> Vec<String> {
-        let mut no_proxy: Vec<String> = ["localhost", "127.0.0.1", "::1"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        for entry in &self.proxy.security.allowed_source_ips {
-            let wide = entry.ends_with("/0");
-            let loopback = entry
-                .split('/')
-                .next()
-                .and_then(|ip| ip.parse::<std::net::IpAddr>().ok())
-                .is_some_and(|ip| ip.is_loopback());
-            if !wide && !loopback && !no_proxy.contains(entry) {
-                no_proxy.push(entry.clone());
-            }
-        }
-        no_proxy
-    }
-
     /// Reject settings that cannot work, at startup. Each of these used to be
     /// accepted and then quietly ignored at run time — an allowlist entry with
     /// a typo simply never matched, leaving its clients locked out (or, for
@@ -2240,7 +2247,7 @@ app:
 
     #[test]
     fn test_customize_default_config_no_overrides_is_passthrough() {
-        let out = customize_default_config(None, None, &[], None, false);
+        let out = customize_default_config(None, None, &[], None, false, None, false);
         // The rewriter always emits `\n` line separators, but the embedded
         // template (via `include_str!`) preserves whatever line endings the
         // file had on disk at compile time — which is `\r\n` when the repo
@@ -2262,7 +2269,8 @@ app:
             "the template ships DNS on"
         );
 
-        let out = customize_default_config(None, Some("192.0.2.5:53"), &[], None, true);
+        let out =
+            customize_default_config(None, Some("192.0.2.5:53"), &[], None, true, None, false);
         let cfg: Config = serde_yaml_ng::from_str(&out).expect("customized config must parse");
         let dns = cfg.dns.expect("dns section preserved");
         assert!(!dns.enabled);
@@ -2280,7 +2288,8 @@ app:
             "the file says why DNS is off"
         );
         // Exactly one line differs from the plain output.
-        let plain = customize_default_config(None, Some("192.0.2.5:53"), &[], None, false);
+        let plain =
+            customize_default_config(None, Some("192.0.2.5:53"), &[], None, false, None, false);
         let changed = plain
             .lines()
             .zip(out.lines())
@@ -2291,7 +2300,7 @@ app:
 
     #[test]
     fn test_customize_default_config_proxy_listen() {
-        let out = customize_default_config(Some("[::]:8080"), None, &[], None, false);
+        let out = customize_default_config(Some("[::]:8080"), None, &[], None, false, None, false);
         let cfg: Config = serde_yaml_ng::from_str(&out).expect("customized config must parse");
         assert_eq!(cfg.proxy.listen, "[::]:8080");
         // The DNS section should be untouched.
@@ -2301,7 +2310,7 @@ app:
 
     #[test]
     fn test_customize_default_config_dns_listen() {
-        let out = customize_default_config(None, Some("0.0.0.0:53"), &[], None, false);
+        let out = customize_default_config(None, Some("0.0.0.0:53"), &[], None, false, None, false);
         let cfg: Config = serde_yaml_ng::from_str(&out).expect("customized config must parse");
         // The proxy section should not have been touched.
         assert_eq!(cfg.proxy.listen, "127.0.0.1:8080");
@@ -2322,6 +2331,8 @@ app:
             &up(&["8.8.8.8:53", "1.1.1.1:53", "[2001:4860:4860::8888]:53"]),
             None,
             false,
+            None,
+            false,
         );
         let cfg: Config = serde_yaml_ng::from_str(&out).expect("customized config must parse");
         let dns = cfg.dns.expect("dns section preserved");
@@ -2333,7 +2344,8 @@ app:
 
     #[test]
     fn test_customize_default_config_dns_upstream_replaces_block() {
-        let out = customize_default_config(None, None, &up(&["9.9.9.9:53"]), None, false);
+        let out =
+            customize_default_config(None, None, &up(&["9.9.9.9:53"]), None, false, None, false);
         let cfg: Config = serde_yaml_ng::from_str(&out).expect("customized config must parse");
         let dns = cfg.dns.expect("dns section preserved");
         assert_eq!(dns.upstreams, vec!["9.9.9.9:53".to_string()]);
@@ -2354,12 +2366,40 @@ app:
             &up(&["[2001:4860:4860::8888]:53"]),
             None,
             false,
+            None,
+            false,
         );
         let cfg: Config = serde_yaml_ng::from_str(&out).expect("customized config must parse");
         assert_eq!(cfg.proxy.listen, "[::]:8443");
         let dns = cfg.dns.expect("dns section preserved");
         assert_eq!(dns.listen, "[::]:5353");
         assert_eq!(dns.upstreams, vec!["[2001:4860:4860::8888]:53".to_string()]);
+    }
+
+    #[test]
+    fn test_customize_default_config_loopback_overrides() {
+        // What `bunker init loopback` asks for: DNS server off, upstreams
+        // cleared, and the log level set to debug (the template already writes
+        // to no file).
+        let out = customize_default_config(None, None, &[], None, true, Some("debug"), true);
+        let cfg: Config = serde_yaml_ng::from_str(&out).expect("customized config must parse");
+        let dns = cfg.dns.expect("dns section preserved");
+        assert!(!dns.enabled, "dns disabled");
+        assert!(
+            dns.upstreams.is_empty(),
+            "upstreams cleared: {:?}",
+            dns.upstreams
+        );
+        assert!(out.contains("upstreams: []"), "upstreams rendered empty");
+        assert!(out.contains("level: debug"), "log level set to debug");
+        assert!(
+            out.contains("# EnvFilter"),
+            "level's inline comment preserved"
+        );
+        assert!(
+            !out.contains("- \"8.8.8.8:53\""),
+            "shipped upstreams removed"
+        );
     }
 
     #[test]
@@ -2370,6 +2410,8 @@ app:
             Some("[::]:8080"),
             Some("[::]:53"),
             &up(&["9.9.9.9:53"]),
+            None,
+            false,
             None,
             false,
         );
@@ -2386,7 +2428,7 @@ app:
             entries: &entries,
             annotation: Some("Set by `bunker --init lan` from interface eth0."),
         };
-        let out = customize_default_config(None, None, &[], Some(&override_), false);
+        let out = customize_default_config(None, None, &[], Some(&override_), false, None, false);
         let cfg: Config = serde_yaml_ng::from_str(&out).expect("customized config must parse");
         assert_eq!(
             cfg.proxy.security.allowed_source_ips,
@@ -2413,7 +2455,7 @@ app:
             entries: &entries,
             annotation: None,
         };
-        let out = customize_default_config(None, None, &[], Some(&override_), false);
+        let out = customize_default_config(None, None, &[], Some(&override_), false, None, false);
         let cfg: Config = serde_yaml_ng::from_str(&out).expect("customized config must parse");
         assert_eq!(
             cfg.proxy.security.allowed_source_ips,
@@ -2433,6 +2475,8 @@ app:
             Some("192.168.5.42:53"),
             &up(&["9.9.9.9:53"]),
             Some(&override_),
+            false,
+            None,
             false,
         );
         let cfg: Config = serde_yaml_ng::from_str(&out).expect("customized config must parse");

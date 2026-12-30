@@ -9,7 +9,6 @@
 //! Runtime settings come from the YAML file only. `--listen`, `--dns` and
 //! `--dns-upstream` shape the file `init` writes and are refused elsewhere.
 
-pub mod client;
 pub mod report;
 
 /// Preset chosen with `bunker init [mode]`.
@@ -85,7 +84,6 @@ pub enum Command {
     Run,
     Init(InitMode),
     Dryrun,
-    Client(Option<client::Target>),
     Firewall(Action),
     Startup(Action),
 }
@@ -97,15 +95,12 @@ pub enum Topic {
     Run,
     Init,
     Dryrun,
-    Client,
     Firewall,
     Startup,
 }
 
 /// Command names, in the order help lists them.
-const COMMANDS: [&str; 7] = [
-    "run", "init", "dryrun", "client", "firewall", "startup", "help",
-];
+const COMMANDS: [&str; 6] = ["run", "init", "dryrun", "firewall", "startup", "help"];
 
 impl Topic {
     fn from_command(name: &str) -> Option<Self> {
@@ -113,7 +108,6 @@ impl Topic {
             "run" => Self::Run,
             "init" => Self::Init,
             "dryrun" => Self::Dryrun,
-            "client" => Self::Client,
             "firewall" => Self::Firewall,
             "startup" => Self::Startup,
             _ => return None,
@@ -126,7 +120,6 @@ impl Topic {
             Self::Run => "run",
             Self::Init => "init",
             Self::Dryrun => "dryrun",
-            Self::Client => "client",
             Self::Firewall => "firewall",
             Self::Startup => "startup",
         }
@@ -202,7 +195,6 @@ enum Pending {
     Run,
     Init(Option<InitMode>),
     Dryrun,
-    Client(Option<client::Target>),
     Firewall(Option<Action>),
     Startup(Option<Action>),
     /// `bunker help [command]`.
@@ -215,7 +207,6 @@ impl Pending {
             Self::Run => Topic::Run,
             Self::Init(_) => Topic::Init,
             Self::Dryrun => Topic::Dryrun,
-            Self::Client(_) => Topic::Client,
             Self::Firewall(_) => Topic::Firewall,
             Self::Startup(_) => Topic::Startup,
             Self::Help(t) => t.unwrap_or(Topic::Main),
@@ -389,7 +380,6 @@ pub fn parse(args: &[String]) -> Result<Parsed, CliError> {
         Pending::Run => Command::Run,
         Pending::Init(mode) => Command::Init(mode.unwrap_or(InitMode::Loopback)),
         Pending::Dryrun => Command::Dryrun,
-        Pending::Client(target) => Command::Client(target),
         Pending::Firewall(Some(action)) => Command::Firewall(action),
         Pending::Startup(Some(action)) => Command::Startup(action),
         Pending::Firewall(None) => {
@@ -482,7 +472,6 @@ fn positional(
             "run" => Pending::Run,
             "init" => Pending::Init(None),
             "dryrun" => Pending::Dryrun,
-            "client" => Pending::Client(None),
             "firewall" => Pending::Firewall(None),
             "startup" => Pending::Startup(None),
             "help" => Pending::Help(None),
@@ -559,17 +548,6 @@ fn positional(
             Topic::Startup,
             "startup",
         )?)),
-        Pending::Client(None) => match client::Target::parse(word) {
-            Some(target) => Pending::Client(Some(target)),
-            None => {
-                let mut message = format!("unknown client target `{word}`.");
-                match suggest(word, &client::TARGETS) {
-                    Some(near) => message.push_str(&format!(" Did you mean `{near}`?")),
-                    None => message.push_str(&format!(" Targets: {}.", client::TARGETS.join(", "))),
-                }
-                return Err(CliError::new(message, Topic::Client));
-            }
-        },
         Pending::Run | Pending::Dryrun => return Err(unexpected(" (it takes no arguments)")),
         _ => return Err(unexpected("")),
     };
@@ -683,7 +661,6 @@ pub fn help(topic: Topic) -> String {
         Topic::Run => RUN_HELP.to_string(),
         Topic::Init => INIT_HELP.to_string(),
         Topic::Dryrun => DRYRUN_HELP.to_string(),
-        Topic::Client => client_help(),
         Topic::Firewall => FIREWALL_HELP.to_string(),
         Topic::Startup => STARTUP_HELP.to_string(),
     }
@@ -701,7 +678,6 @@ Commands:
   run                     Start the proxy (the default: a bare `bunker` runs)
   init [mode]             Write a config file: loopback (default), lan or custom
   dryrun                  Check the config and show what would run; starts nothing
-  client [target]         Print proxy settings to paste on a client machine
 ",
     );
     if cfg!(windows) {
@@ -728,7 +704,6 @@ Examples:
   bunker -c /path/to/config.yaml          # run with another config file
   bunker init lan                         # write a config for the LAN
   bunker dryrun                           # check the config
-  bunker client linux                     # settings for a Linux client
 ",
     );
     if cfg!(windows) {
@@ -808,28 +783,6 @@ Examples:
   bunker dryrun
   bunker dryrun -c /path/to/config.yaml
 ";
-
-fn client_help() -> String {
-    format!(
-        "\
-Usage: bunker client [target] [-c <path>]
-
-Print proxy settings to paste on a client machine, using the proxy (and
-DNS) address from the config. With no target, list the targets.
-
-Targets:
-{}
-When Bunker listens on 0.0.0.0 or ::, the settings use this machine's LAN
-address; check that clients can reach it.
-
-Examples:
-  bunker client
-  bunker client linux
-  bunker client git -c /path/to/config.yaml
-",
-        client::target_list()
-    )
-}
 
 const FIREWALL_HELP: &str = "\
 Usage: bunker firewall <action> [-c <path>]
@@ -944,11 +897,6 @@ mod tests {
         assert!(cli.no_dns);
         assert!(run("--no-dns init").no_dns, "the option may come first");
         assert_eq!(run("dryrun -c a.yaml").command, Command::Dryrun);
-        assert_eq!(run("client").command, Command::Client(None));
-        assert_eq!(
-            run("client git").command,
-            Command::Client(Some(client::Target::Git))
-        );
         assert_eq!(run("firewall add").command, Command::Firewall(Action::Add));
         assert_eq!(
             run("firewall remove others").command,
@@ -1052,7 +1000,6 @@ mod tests {
         assert_eq!(help_of("init --help"), Topic::Init);
         assert_eq!(help_of("--help init"), Topic::Init);
         assert_eq!(help_of("dryrun -h"), Topic::Dryrun);
-        assert_eq!(help_of("client -h"), Topic::Client);
         assert_eq!(help_of("firewall --help"), Topic::Firewall);
         assert_eq!(help_of("firewall add --help"), Topic::Firewall);
         assert_eq!(help_of("startup -h"), Topic::Startup);
@@ -1067,14 +1014,13 @@ mod tests {
             Topic::Run,
             Topic::Init,
             Topic::Dryrun,
-            Topic::Client,
             Topic::Firewall,
             Topic::Startup,
         ] {
             assert!(help(topic).starts_with("Usage: bunker"), "{topic:?}");
         }
         let main = help(Topic::Main);
-        for word in ["run", "init [mode]", "dryrun", "client [target]"] {
+        for word in ["run", "init [mode]", "dryrun"] {
             assert!(main.contains(word), "{word}");
         }
         // Every command line is indented the same (a `\` line continuation
@@ -1103,7 +1049,6 @@ mod tests {
         assert!(error("--versin").contains("Did you mean `--version`?"));
         assert!(error("init lna").contains("Did you mean `lan`?"));
         assert!(error("firewall ad").contains("Did you mean `add`?"));
-        assert!(error("client linx").contains("Did you mean `linux`?"));
         assert!(error("help firewal").contains("Did you mean `firewall`?"));
         // Nothing close: list the choices instead.
         assert!(error("frobnicate").contains("Commands: run, init"));

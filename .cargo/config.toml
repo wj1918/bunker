@@ -15,3 +15,11 @@
 # adding to them, so release builds must not set one.
 [target.'cfg(all(windows, target_env = "msvc"))']
 rustflags = ["-C", "target-feature=+crt-static"]
+
+# Short alias for the portable static Linux binary (the public release build),
+# so you never type the full triple:
+#   cargo musl   ->   target/x86_64-unknown-linux-musl/release/bunker
+# ("unknown" is just the triple's empty vendor field; it can't be dropped from
+# the target name itself.)
+[alias]
+musl = "build --release --target x86_64-unknown-linux-musl"
